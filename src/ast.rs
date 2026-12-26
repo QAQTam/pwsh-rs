@@ -135,8 +135,11 @@ pub enum AssignOp {
 pub enum AssignTarget {
     Env(String),
     Var(String),
+    TypedVar { cast: CastType, name: String },
     Member { var_name: String, property: String },
     Index { var_name: String, index: Expr },
+    StaticMember { target: Expr, property: String },
+    Multi(Vec<AssignTarget>),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -144,6 +147,11 @@ pub enum AssignRhs {
     Expr(Expr),
     Pipeline(Pipeline),
     Statement(Box<Statement>),
+    NestedAssign {
+        target: Box<AssignTarget>,
+        op: AssignOp,
+        value: Box<AssignRhs>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

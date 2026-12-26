@@ -370,18 +370,51 @@ impl Executor {
         Ok(())
     }
 
+    fn preflight_assign_target(&mut self, target: &AssignTarget) -> Result<(), String> {
+        match target {
+            AssignTarget::Env(_)
+            | AssignTarget::Var(_)
+            | AssignTarget::TypedVar { .. }
+            | AssignTarget::Member { .. } => Ok(()),
+            AssignTarget::Index { index, .. } => self.preflight_expr(index),
+            AssignTarget::StaticMember { target, property } => {
+                if let Expr::TypeLiteral(tname) = target {
+                    if !dotnet::registry().has_type(tname) {
+                        return Err(format!(
+                            ".NET static member access '[{}]::{}'",
+                            tname, property
+                        ));
+                    }
+                }
+                self.preflight_expr(target)
+            }
+            AssignTarget::Multi(targets) => {
+                for t in targets {
+                    self.preflight_assign_target(t)?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn preflight_assign_rhs(&mut self, value: &AssignRhs) -> Result<(), String> {
+        match value {
+            AssignRhs::Expr(e) => self.preflight_expr(e),
+            AssignRhs::Pipeline(p) => self.preflight_pipeline(p),
+            AssignRhs::Statement(s) => self.preflight_statement(s),
+            AssignRhs::NestedAssign { target, value, .. } => {
+                self.preflight_assign_target(target)?;
+                self.preflight_assign_rhs(value)
+            }
+        }
+    }
+
     fn preflight_pipeline(&mut self, pipeline: &Pipeline) -> Result<(), String> {
         for elem in &pipeline.elements {
             match &elem.kind {
                 ElementKind::Assign { target, value, .. } => {
-                    if let AssignTarget::Index { index, .. } = target {
-                        self.preflight_expr(index)?;
-                    }
-                    match value {
-                        AssignRhs::Expr(e) => self.preflight_expr(e)?,
-                        AssignRhs::Pipeline(p) => self.preflight_pipeline(p)?,
-                        AssignRhs::Statement(s) => self.preflight_statement(s)?,
-                    }
+                    self.preflight_assign_target(target)?;
+                    self.preflight_assign_rhs(value)?;
                 }
                 ElementKind::Exit { code } => {
                     if let Some(e) = code {
@@ -2560,6 +2593,22 @@ impl Executor {
             "ismacos" => Value::Bool(cfg!(target_os = "macos")),
             "iscoreclr" => Value::Bool(true),
             "psedition" => Value::String("Core".into()),
+            "psversiontable" => Value::Hashtable(vec![
+                ("PSVersion".into(), Value::String("7.7.0".into())),
+                ("PSEdition".into(), Value::String("Core".into())),
+                (
+                    "Platform".into(),
+                    Value::String(if cfg!(windows) { "Win32NT" } else { "Unix" }.into()),
+                ),
+                (
+                    "OS".into(),
+                    Value::String(format!("{} {}", std::env::consts::OS, std::env::consts::ARCH)),
+                ),
+                (
+                    "Engine".into(),
+                    Value::String(format!("pwsh-rs {}", env!("CARGO_PKG_VERSION"))),
+                ),
+            ]),
             "erroractionpreference" => self
                 .vars
                 .get("erroractionpreference")
@@ -2694,7 +2743,7 @@ impl Executor {
         if op == AssignOp::NullCoalesceSet {
             let cur_val = match target {
                 AssignTarget::Env(name) => self.resolve_env(name),
-                AssignTarget::Var(name) => self
+                AssignTarget::Var(name) | AssignTarget::TypedVar { name, .. } => self
                     .vars
                     .get(&name.to_ascii_lowercase())
                     .cloned()
@@ -2711,6 +2760,19 @@ impl Executor {
                         .map(|v| v.get_index(&idx))
                         .unwrap_or(Value::Null)
                 }
+                AssignTarget::StaticMember { target, property } => {
+                    let tname = self.resolve_static_target_type(target)?;
+                    if let Some(ty) = dotnet::registry().resolve(&tname) {
+                        let ctx = DotNetCtx {
+                            cwd: &self.cwd,
+                            env_map: &self.env_map,
+                        };
+                        ty.get_static_prop(property, &ctx).unwrap_or(Value::Null)
+                    } else {
+                        Value::Null
+                    }
+                }
+                AssignTarget::Multi(_) => Value::Null,
             };
             if !cur_val.is_null() {
                 return Ok(cur_val);
@@ -2728,8 +2790,22 @@ impl Executor {
                 self.exec_statement(stmt, Some(&mut vals), false)?;
                 collapse_values(vals)
             }
+            AssignRhs::NestedAssign {
+                target: inner_target,
+                op: inner_op,
+                value: inner_val,
+            } => self.exec_assign(inner_target, *inner_op, inner_val)?,
         };
 
+        self.assign_value_to_target(target, op, rhs_val)
+    }
+
+    fn assign_value_to_target(
+        &mut self,
+        target: &AssignTarget,
+        op: AssignOp,
+        rhs_val: Value,
+    ) -> Result<Value, String> {
         match target {
             AssignTarget::Env(name) => {
                 let key = name.to_ascii_uppercase();
@@ -2772,6 +2848,23 @@ impl Executor {
                 self.vars.insert(key, new_val.clone());
                 Ok(new_val)
             }
+            AssignTarget::TypedVar { cast, name } => {
+                let key = name.to_ascii_lowercase();
+                let raw_val = match op {
+                    AssignOp::Set | AssignOp::NullCoalesceSet => rhs_val,
+                    AssignOp::AddSet => {
+                        let cur = self.vars.get(&key).cloned().unwrap_or(Value::Null);
+                        eval_add(&cur, &rhs_val)?
+                    }
+                    AssignOp::SubSet => {
+                        let cur = self.vars.get(&key).cloned().unwrap_or(Value::Null);
+                        eval_sub(&cur, &rhs_val)?
+                    }
+                };
+                let new_val = self.cast_value(*cast, raw_val)?;
+                self.vars.insert(key, new_val.clone());
+                Ok(new_val)
+            }
             AssignTarget::Member { var_name, property } => {
                 let key = var_name.to_ascii_lowercase();
                 let cur = self
@@ -2806,6 +2899,50 @@ impl Executor {
                     set_container_index(container, &idx_val, new_val.clone());
                 }
                 Ok(new_val)
+            }
+            AssignTarget::StaticMember { target, property } => {
+                let tname = self.resolve_static_target_type(target)?;
+                let Some(ty) = dotnet::registry().resolve(&tname) else {
+                    return Err(format!(
+                        ".NET static member access '[{}]::{}'",
+                        tname, property
+                    ));
+                };
+                let ctx = DotNetCtx {
+                    cwd: &self.cwd,
+                    env_map: &self.env_map,
+                };
+                let new_val = match op {
+                    AssignOp::Set | AssignOp::NullCoalesceSet => rhs_val,
+                    AssignOp::AddSet => {
+                        let cur = ty.get_static_prop(property, &ctx).unwrap_or(Value::Null);
+                        eval_add(&cur, &rhs_val)?
+                    }
+                    AssignOp::SubSet => {
+                        let cur = ty.get_static_prop(property, &ctx).unwrap_or(Value::Null);
+                        eval_sub(&cur, &rhs_val)?
+                    }
+                };
+                match ty.set_static_prop(property, new_val.clone(), &ctx) {
+                    Ok(()) => Ok(new_val),
+                    Err(e) => self.handle_dotnet_error(e),
+                }
+            }
+            AssignTarget::Multi(targets) => {
+                let items = match &rhs_val {
+                    Value::Array(arr) => arr.clone(),
+                    other => vec![other.clone()],
+                };
+                let n = targets.len();
+                for (i, t) in targets.iter().enumerate() {
+                    let v = if n > 0 && i + 1 == n && items.len() > n {
+                        Value::Array(items[i..].to_vec())
+                    } else {
+                        items.get(i).cloned().unwrap_or(Value::Null)
+                    };
+                    self.assign_value_to_target(t, op, v)?;
+                }
+                Ok(rhs_val)
             }
         }
     }

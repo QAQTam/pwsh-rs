@@ -750,43 +750,6 @@ impl Parser {
     }
 
     fn parse_element(&mut self) -> Result<PipelineElement, String> {
-        // 1. Variable / env / member / index assignment: `$x = ...`, `$obj.Prop = ...`, `$arr[0] = ...`
-        if let Some((target, op, after_op_pos)) = self.try_parse_assign_lhs() {
-            self.pos = after_op_pos;
-            self.skip_newlines();
-            let starts_control_stmt = matches!(
-                self.peek(),
-                Some(Token::Word(w)) if !w.quoted && w.as_simple_literal().is_some_and(|s| {
-                    let l = s.to_ascii_lowercase();
-                    matches!(l.as_str(), "if" | "for" | "while" | "do" | "switch" | "try")
-                        || (l == "foreach" && matches!(self.peek_n(1), Some(Token::LParen)))
-                })
-            );
-            let rhs = if starts_control_stmt {
-                AssignRhs::Statement(Box::new(self.parse_statement()?))
-            } else if self.starts_expression() {
-                let checkpoint = self.pos;
-                let expr = self.parse_expr()?;
-                // If followed by `|`, parse the whole RHS as a pipeline (e.g. `$x = 1..5 | Measure-Object`)
-                if matches!(self.peek(), Some(Token::Pipe)) {
-                    self.pos = checkpoint;
-                    AssignRhs::Pipeline(self.parse_pipeline()?)
-                } else {
-                    AssignRhs::Expr(expr)
-                }
-            } else {
-                AssignRhs::Pipeline(self.parse_pipeline()?)
-            };
-            return Ok(PipelineElement {
-                kind: ElementKind::Assign {
-                    target,
-                    op,
-                    value: rhs,
-                },
-                redirections: Vec::new(),
-            });
-        }
-
         // `exit [expr]`
         if let Some(Token::Word(w)) = self.peek() {
             if !w.quoted && w.as_simple_literal().is_some_and(|s| s.eq_ignore_ascii_case("exit")) {
@@ -803,12 +766,33 @@ impl Parser {
             }
         }
 
-        // Expression mode vs Command mode
+        // Expression mode (including all assignment forms: `$x = ...`, `[int]$x = ...`,
+        // `[Console]::OutputEncoding = ...`, `$obj.Prop = ...`, `$ht['k'] = ...`, `$a, $b = 1, 2`,
+        // and right-associative chained assignments `$a = [Console]::OutputEncoding = ...`)
         if self.starts_expression() {
             let expr = self.parse_expr()?;
+            if let Some(op) = self.peek().and_then(token_to_assign_op) {
+                if is_assignable_expr(&expr) {
+                    let target = expr_to_assign_target(expr).unwrap();
+                    self.pos += 1;
+                    self.skip_newlines();
+                    let rhs = self.parse_assign_rhs()?;
+                    return Ok(PipelineElement {
+                        kind: ElementKind::Assign {
+                            target,
+                            op,
+                            value: rhs,
+                        },
+                        redirections: Vec::new(),
+                    });
+                }
+            }
             let redirections = self.parse_redirections()?;
             if !self.at_element_end() {
-                return Err(format!("unexpected trailing token {:?} after expression", self.peek()));
+                return Err(format!(
+                    "unexpected trailing token {:?} after expression",
+                    self.peek()
+                ));
             }
             return Ok(PipelineElement {
                 kind: ElementKind::Expr(expr),
@@ -894,84 +878,44 @@ impl Parser {
         })
     }
 
-    fn try_parse_assign_lhs(&mut self) -> Option<(AssignTarget, AssignOp, usize)> {
-        let save = self.pos;
-        let tok_to_op = |t: &Token| match t {
-            Token::Assign => Some(AssignOp::Set),
-            Token::AddAssign => Some(AssignOp::AddSet),
-            Token::SubAssign => Some(AssignOp::SubSet),
-            Token::QuestionQuestionAssign => Some(AssignOp::NullCoalesceSet),
-            _ => None,
-        };
-
-        let Token::Word(lhs) = self.peek()? else {
-            return None;
-        };
-        let base_target = extract_assign_target(lhs)?;
-
-        // Simple `$x = ...` or `$env:FOO = ...`
-        if let Some(op) = self.peek_n(1).and_then(tok_to_op) {
-            return Some((base_target, op, save + 2));
+    fn parse_assign_rhs(&mut self) -> Result<AssignRhs, String> {
+        let starts_control_stmt = matches!(
+            self.peek(),
+            Some(Token::Word(w)) if !w.quoted && w.as_simple_literal().is_some_and(|s| {
+                let l = s.to_ascii_lowercase();
+                matches!(l.as_str(), "if" | "for" | "while" | "do" | "switch" | "try")
+                    || (l == "foreach" && matches!(self.peek_n(1), Some(Token::LParen)))
+            })
+        );
+        if starts_control_stmt {
+            return Ok(AssignRhs::Statement(Box::new(self.parse_statement()?)));
         }
-
-        // Member or index assignment on a variable: `$obj.Prop = ...` or `$ht['k'] = ...`
-        if let AssignTarget::Var(var_name) = base_target {
-            if matches!(
-                self.tokens.get(save + 1),
-                Some(SpannedToken { kind: Token::Dot, spaced: false })
-            ) {
-                if let Some(SpannedToken {
-                    kind: Token::Word(prop_w),
-                    ..
-                }) = self.tokens.get(save + 2)
-                {
-                    if !prop_w.quoted {
-                        if let Some(prop) = prop_w.as_simple_literal() {
-                            if let Some(op) = self.peek_n(3).and_then(tok_to_op) {
-                                return Some((
-                                    AssignTarget::Member {
-                                        var_name,
-                                        property: prop.to_string(),
-                                    },
-                                    op,
-                                    save + 4,
-                                ));
-                            }
-                        }
-                    }
+        if self.starts_expression() {
+            let checkpoint = self.pos;
+            let expr = self.parse_expr()?;
+            // Support right-associative chained assignments:
+            // `$OutputEncoding = [Console]::InputEncoding = [Console]::OutputEncoding = [UTF8Encoding]::new()`
+            if let Some(op) = self.peek().and_then(token_to_assign_op) {
+                if is_assignable_expr(&expr) {
+                    let target = expr_to_assign_target(expr).unwrap();
+                    self.pos += 1;
+                    self.skip_newlines();
+                    let inner_rhs = self.parse_assign_rhs()?;
+                    return Ok(AssignRhs::NestedAssign {
+                        target: Box::new(target),
+                        op,
+                        value: Box::new(inner_rhs),
+                    });
                 }
             }
-            if matches!(
-                self.tokens.get(save + 1),
-                Some(SpannedToken { kind: Token::LBracket, spaced: false })
-            ) {
-                self.pos = save + 2;
-                let prev = self.allow_comma;
-                self.allow_comma = true;
-                let idx_res = self.parse_expr();
-                self.allow_comma = prev;
-                if let Ok(idx_expr) = idx_res {
-                    if matches!(self.peek(), Some(Token::RBracket)) {
-                        self.pos += 1;
-                        if let Some(op) = self.peek().and_then(tok_to_op) {
-                            let after = self.pos + 1;
-                            self.pos = save;
-                            return Some((
-                                AssignTarget::Index {
-                                    var_name,
-                                    index: idx_expr,
-                                },
-                                op,
-                                after,
-                            ));
-                        }
-                    }
-                }
-                self.pos = save;
+            // If followed by `|`, parse the whole RHS as a pipeline (e.g. `$x = 1..5 | Measure-Object`)
+            if matches!(self.peek(), Some(Token::Pipe)) {
+                self.pos = checkpoint;
+                return Ok(AssignRhs::Pipeline(self.parse_pipeline()?));
             }
+            return Ok(AssignRhs::Expr(expr));
         }
-
-        None
+        Ok(AssignRhs::Pipeline(self.parse_pipeline()?))
     }
 
     fn parse_command_arg(&mut self) -> Result<CommandArg, String> {
@@ -2053,13 +1997,61 @@ fn parse_ps_int(s: &str) -> Option<i64> {
     Some(if neg { signed.wrapping_neg() } else { signed })
 }
 
-fn extract_assign_target(word: &Word) -> Option<AssignTarget> {
-    if word.quoted || word.parts.len() != 1 {
-        return None;
+fn token_to_assign_op(t: &Token) -> Option<AssignOp> {
+    match t {
+        Token::Assign => Some(AssignOp::Set),
+        Token::AddAssign => Some(AssignOp::AddSet),
+        Token::SubAssign => Some(AssignOp::SubSet),
+        Token::QuestionQuestionAssign => Some(AssignOp::NullCoalesceSet),
+        _ => None,
     }
-    match &word.parts[0] {
-        WordPart::EnvVar(name) => Some(AssignTarget::Env(name.clone())),
-        WordPart::Var(name) => Some(AssignTarget::Var(name.clone())),
-        WordPart::Literal(_) | WordPart::SubExpr(_) | WordPart::UsingVar(_) => None,
+}
+
+fn is_assignable_expr(expr: &Expr) -> bool {
+    match expr {
+        Expr::Var(_) | Expr::EnvVar(_) | Expr::StaticMember { .. } => true,
+        Expr::Cast { expr, .. } => matches!(expr.as_ref(), Expr::Var(_)),
+        Expr::Member { target, .. } | Expr::Index { target, .. } => {
+            matches!(target.as_ref(), Expr::Var(_))
+        }
+        Expr::ArrayLiteral(items) => !items.is_empty() && items.iter().all(is_assignable_expr),
+        _ => false,
+    }
+}
+
+fn expr_to_assign_target(expr: Expr) -> Option<AssignTarget> {
+    match expr {
+        Expr::Var(name) => Some(AssignTarget::Var(name)),
+        Expr::EnvVar(name) => Some(AssignTarget::Env(name)),
+        Expr::Cast { type_name, expr } => match *expr {
+            Expr::Var(name) => Some(AssignTarget::TypedVar {
+                cast: type_name,
+                name,
+            }),
+            _ => None,
+        },
+        Expr::Member { target, property } => match *target {
+            Expr::Var(var_name) => Some(AssignTarget::Member { var_name, property }),
+            _ => None,
+        },
+        Expr::Index { target, index } => match *target {
+            Expr::Var(var_name) => Some(AssignTarget::Index {
+                var_name,
+                index: *index,
+            }),
+            _ => None,
+        },
+        Expr::StaticMember { target, property } => Some(AssignTarget::StaticMember {
+            target: *target,
+            property,
+        }),
+        Expr::ArrayLiteral(items) => {
+            let mut targets = Vec::with_capacity(items.len());
+            for item in items {
+                targets.push(expr_to_assign_target(item)?);
+            }
+            Some(AssignTarget::Multi(targets))
+        }
+        _ => None,
     }
 }

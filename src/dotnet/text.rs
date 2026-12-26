@@ -8,6 +8,12 @@ use super::{
     DotNetCtx, DotNetError, DotNetObject, DotNetRegistry, DotNetType, InvokeResult, wrap_obj,
 };
 
+pub fn make_utf8_encoding(emit_bom: bool) -> Value {
+    wrap_obj(EncodingObj {
+        kind: EncodingKind::Utf8 { emit_bom },
+    })
+}
+
 pub fn register(reg: &mut DotNetRegistry) {
     reg.register(EncodingType);
     reg.register(Utf8EncodingType);

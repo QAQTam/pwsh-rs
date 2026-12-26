@@ -8,6 +8,7 @@ use super::{DotNetCtx, DotNetError, DotNetRegistry, DotNetType};
 pub fn register(reg: &mut DotNetRegistry) {
     reg.register(EnvironmentType);
     reg.register(SpecialFolderType);
+    reg.register(ConsoleType);
 }
 
 struct EnvironmentType;
@@ -209,5 +210,100 @@ impl DotNetType for SpecialFolderType {
 
     fn get_static_prop(&self, prop: &str, _ctx: &DotNetCtx<'_>) -> Result<Value, DotNetError> {
         Ok(Value::String(prop.to_string()))
+    }
+}
+
+// --- [System.Console] ---
+
+struct ConsoleType;
+
+impl DotNetType for ConsoleType {
+    fn full_name(&self) -> &'static str {
+        "System.Console"
+    }
+
+    fn aliases(&self) -> &'static [&'static str] {
+        &["console"]
+    }
+
+    fn get_static_prop(&self, prop: &str, _ctx: &DotNetCtx<'_>) -> Result<Value, DotNetError> {
+        use std::io::IsTerminal;
+        match prop.to_ascii_lowercase().as_str() {
+            "outputencoding" | "inputencoding" => Ok(super::text::make_utf8_encoding(false)),
+            "isoutputredirected" => Ok(Value::Bool(!std::io::stdout().is_terminal())),
+            "isinputredirected" => Ok(Value::Bool(!std::io::stdin().is_terminal())),
+            "iserrorredirected" => Ok(Value::Bool(!std::io::stderr().is_terminal())),
+            "title" => Ok(Value::String(String::new())),
+            _ => Err(DotNetError::UnknownMember {
+                type_name: self.full_name().into(),
+                member: prop.into(),
+            }),
+        }
+    }
+
+    fn set_static_prop(
+        &self,
+        prop: &str,
+        _val: Value,
+        _ctx: &DotNetCtx<'_>,
+    ) -> Result<(), DotNetError> {
+        match prop.to_ascii_lowercase().as_str() {
+            "outputencoding" | "inputencoding" => {
+                crate::platform::init_console();
+                Ok(())
+            }
+            "title" | "foregroundcolor" | "backgroundcolor" | "treatcontrolcasinput" => Ok(()),
+            _ => Err(DotNetError::UnknownMember {
+                type_name: self.full_name().into(),
+                member: prop.into(),
+            }),
+        }
+    }
+
+    fn invoke_static(
+        &self,
+        method: &str,
+        args: &[Value],
+        _ctx: &DotNetCtx<'_>,
+    ) -> Result<Value, DotNetError> {
+        use std::io::Write;
+        match method.to_ascii_lowercase().as_str() {
+            "writeline" => {
+                let text = match args {
+                    [] => String::new(),
+                    [single] => single.to_ps_string(),
+                    [fmt, rest @ ..] => {
+                        crate::methods::format_ps_string(&fmt.to_ps_string(), rest)
+                            .unwrap_or_else(|_| fmt.to_ps_string())
+                    }
+                };
+                let _ = writeln!(std::io::stdout(), "{}", text);
+                let _ = std::io::stdout().flush();
+                Ok(Value::Null)
+            }
+            "write" => {
+                let text = match args {
+                    [] => String::new(),
+                    [single] => single.to_ps_string(),
+                    [fmt, rest @ ..] => {
+                        crate::methods::format_ps_string(&fmt.to_ps_string(), rest)
+                            .unwrap_or_else(|_| fmt.to_ps_string())
+                    }
+                };
+                let _ = write!(std::io::stdout(), "{}", text);
+                let _ = std::io::stdout().flush();
+                Ok(Value::Null)
+            }
+            "resetcolor" => Ok(Value::Null),
+            "clear" => {
+                let _ = write!(std::io::stdout(), "\x1b[2J\x1b[H");
+                let _ = std::io::stdout().flush();
+                Ok(Value::Null)
+            }
+            _ => Err(DotNetError::UnknownMember {
+                type_name: self.full_name().into(),
+                member: format!("{}()", method),
+            }),
+        }
     }
 }

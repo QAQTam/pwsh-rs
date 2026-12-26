@@ -302,3 +302,24 @@ fn ansi_coloring_respects_tty_clicolor_force_and_no_color() {
         nocolor_out
     );
 }
+
+#[test]
+fn fallback_rejects_self_recursion_instead_of_fork_bombing() {
+    let bin = pwsh_rs_bin();
+    // Pointing PWSH_RS_FALLBACK_BIN back to pwsh-rs itself (or hitting depth >= 1)
+    // must fail fast with a recursive fallback error instead of spawning infinitely.
+    let out = Command::new(&bin)
+        .args(["-NoProfile", "-Command", "Get-Process"])
+        .env("PS_FALLBACK", "1")
+        .env("PS_LOG", "0")
+        .env("PWSH_RS_FALLBACK_BIN", &bin)
+        .output()
+        .unwrap();
+    assert_ne!(out.status.code(), Some(0));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("recursive fallback"),
+        "expected recursive fallback guard error, got:\n{}",
+        stderr
+    );
+}

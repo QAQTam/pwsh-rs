@@ -112,3 +112,18 @@ fn dotnet_collections_and_typed_exceptions() {
     assert_eq!(code, 0, "stderr: {}", stderr);
     assert_eq!(stdout.trim(), "0|1|alpha,beta|k=99|ARG:missing param");
 }
+
+#[test]
+fn dotnet_console_static_chained_typed_and_multi_assign() {
+    let tmp = TempDir::new().unwrap();
+    let script = r#"
+        $OutputEncoding = [Console]::InputEncoding = [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+        [int]$n = '42'
+        $x, $y, $rest = 1, 2, 3, 4
+        $ver = $PSVersionTable.PSEdition
+        "$n|$x|$y|$($rest -join ',')|$ver|$($OutputEncoding.WebName)"
+    "#;
+    let (code, stdout, stderr) = run_ps(script, tmp.path());
+    assert_eq!(code, 0, "stderr: {}", stderr);
+    assert_eq!(stdout.trim(), "42|1|2|3,4|Core|utf-8");
+}

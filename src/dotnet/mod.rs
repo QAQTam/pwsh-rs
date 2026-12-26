@@ -97,6 +97,19 @@ pub trait DotNetType: Send + Sync {
         })
     }
 
+    /// Assign a static property or field: `[Type]::Prop = $val`.
+    fn set_static_prop(
+        &self,
+        prop: &str,
+        _val: Value,
+        _ctx: &DotNetCtx<'_>,
+    ) -> Result<(), DotNetError> {
+        Err(DotNetError::UnknownMember {
+            type_name: self.full_name().into(),
+            member: prop.into(),
+        })
+    }
+
     /// Invoke a static method: `[Type]::Method(args...)`.
     /// Calls `construct(args)` automatically when `method` is `"new"`.
     fn invoke_static(
