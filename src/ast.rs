@@ -258,6 +258,15 @@ pub enum Expr {
         args: Vec<Expr>,
         null_conditional: bool,
     },
+    StaticMember {
+        target: Box<Expr>,
+        property: String,
+    },
+    StaticMethodCall {
+        target: Box<Expr>,
+        method: String,
+        args: Vec<Expr>,
+    },
     PostfixStep {
         var_name: String,
         delta: i64,

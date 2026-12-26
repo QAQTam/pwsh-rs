@@ -72,6 +72,23 @@ impl OutDefaultFormatter {
                 out.extend_from_slice(val.to_ps_string().as_bytes());
                 out.extend_from_slice(eol.as_bytes());
             }
+            Value::DotNetObj(obj) => {
+                if let Ok(guard) = obj.lock() {
+                    if guard.is_automation_null() {
+                        return;
+                    }
+                    if let Some(items) = guard.as_items() {
+                        drop(guard);
+                        for item in &items {
+                            self.push_value(item, out);
+                        }
+                        return;
+                    }
+                }
+                self.finish(out);
+                out.extend_from_slice(val.to_ps_string().as_bytes());
+                out.extend_from_slice(eol.as_bytes());
+            }
             Value::Array(items) => {
                 for item in items {
                     self.push_value(item, out);

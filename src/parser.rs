@@ -993,7 +993,7 @@ impl Parser {
                 Ok(CommandArg::Expr(expr?))
             }
             Some(Token::Word(_)) => {
-                // If it's a variable/quoted string followed immediately by `.`, `?.`, `[`, or `?[`, parse as Expr!
+                // If it's a variable/quoted string followed immediately by `.`, `?.`, `[`, `?[`, or `::`, parse as Expr!
                 if matches!(
                     self.peek_n(1),
                     Some(
@@ -1001,6 +1001,7 @@ impl Parser {
                             | Token::QuestionDot
                             | Token::LBracket
                             | Token::QuestionLBracket
+                            | Token::ColonColon
                     )
                 ) && self.tokens.get(self.pos + 1).is_some_and(|t| !t.spaced)
                 {
@@ -1396,7 +1397,9 @@ impl Parser {
                 });
             }
             Some(Token::LBracket) => {
-                // Type literal (`[int]`, `[object[]]`, `[System.String]`) or type cast (`[int]$x`, `[object[]](1,2)`)
+                // Type literal (`[int]`, `[object[]]`, `[System.String]`),
+                // static member access (`[System.Math]::Sqrt(81)`, `[Encoding]::UTF8.GetBytes('a')`),
+                // type metadata (`[int].FullName`), or type cast (`[int]$x`, `[object[]](1,2)`)
                 let type_word = self.parse_type_name()?;
                 if self.starts_cast_operand() {
                     let cast = resolve_cast_type(&type_word)
@@ -1407,7 +1410,7 @@ impl Parser {
                         expr: Box::new(e),
                     });
                 }
-                return Ok(Expr::TypeLiteral(type_word));
+                return self.parse_postfix_from(Expr::TypeLiteral(type_word));
             }
             _ => {}
         }
@@ -1415,7 +1418,7 @@ impl Parser {
         self.parse_postfix()
     }
 
-    /// Parse `[TypeName]`, `[Namespace.TypeName]`, `[TypeName[]]`, `[System.Object[]]`.
+    /// Parse `[TypeName]`, `[Namespace.TypeName]`, `[TypeName[]]`, `[System.Object[]]`, or generic `[List[int]]`.
     fn parse_type_name(&mut self) -> Result<String, String> {
         self.expect(Token::LBracket)?;
         let mut full = String::new();
@@ -1429,14 +1432,29 @@ impl Parser {
                     return Ok(full);
                 }
                 Token::LBracket => {
-                    // Array rank specifier `[]` inside type name, e.g. `[object[]]`, `[int[]]`
-                    self.pos += 1;
-                    self.expect(Token::RBracket)?;
-                    full.push_str("[]");
+                    // Array rank specifier `[]` OR nested generic type parameter `[int]`
+                    if matches!(self.peek_n(1), Some(Token::RBracket)) {
+                        self.pos += 2;
+                        full.push_str("[]");
+                    } else {
+                        let inner = self.parse_type_name()?;
+                        full.push('[');
+                        full.push_str(&inner);
+                        full.push(']');
+                    }
                 }
                 Token::Dot => {
                     self.pos += 1;
                     full.push('.');
+                }
+                Token::Plus => {
+                    // Nested .NET type syntax e.g. `[System.Environment+SpecialFolder]`
+                    self.pos += 1;
+                    full.push('+');
+                }
+                Token::Comma => {
+                    self.pos += 1;
+                    full.push(',');
                 }
                 Token::Word(w) if !w.quoted => {
                     let s = w
@@ -1498,10 +1516,20 @@ impl Parser {
     }
 
     fn parse_postfix(&mut self) -> Result<Expr, String> {
-        let mut expr = self.parse_primary()?;
+        let expr = self.parse_primary()?;
+        self.parse_postfix_from(expr)
+    }
 
+    fn parse_postfix_from(&mut self, mut expr: Expr) -> Result<Expr, String> {
         loop {
             match self.peek_spanned() {
+                Some(SpannedToken {
+                    kind: Token::ColonColon,
+                    spaced: false,
+                }) => {
+                    self.pos += 1;
+                    expr = self.parse_static_member_suffix(expr)?;
+                }
                 Some(SpannedToken {
                     kind: Token::Dot,
                     spaced: false,
@@ -1599,6 +1627,43 @@ impl Parser {
         }
 
         Ok(expr)
+    }
+
+    fn parse_static_member_suffix(&mut self, target: Expr) -> Result<Expr, String> {
+        let name = match self.next() {
+            Some(SpannedToken {
+                kind: Token::Word(w),
+                ..
+            }) => w
+                .as_simple_literal()
+                .ok_or_else(|| "dynamic .NET static member access '::'".to_string())?
+                .to_string(),
+            other => {
+                return Err(format!(
+                    "expected static member name after '::', got {:?}",
+                    other
+                ));
+            }
+        };
+        if matches!(
+            self.peek_spanned(),
+            Some(SpannedToken {
+                kind: Token::LParen,
+                spaced: false
+            })
+        ) {
+            let args = self.parse_method_args()?;
+            Ok(Expr::StaticMethodCall {
+                target: Box::new(target),
+                method: name,
+                args,
+            })
+        } else {
+            Ok(Expr::StaticMember {
+                target: Box::new(target),
+                property: name,
+            })
+        }
     }
 
     fn parse_member_suffix(&mut self, target: Expr, null_conditional: bool) -> Result<Expr, String> {

@@ -29,7 +29,7 @@ fn fallback_is_disabled_by_default_and_logs_failures() {
 
     // 2. Unsupported commands fail fast (no fallback by default) and get recorded with precise buckets.
     let gap_commands = [
-        "[System.Math]::Sqrt(81)",
+        "[System.Net.IPAddress]::Loopback",
         "Get-Process",
         "Get-Process",
         "Get-ChildItem -Include *.rs",
@@ -116,14 +116,18 @@ fn fallback_can_be_opted_in_via_ps_fallback_env() {
     let log_path = tmp.path().join("events.jsonl");
 
     let out = Command::new(pwsh_rs_bin())
-        .args(["-NoProfile", "-Command", "[System.Math]::Sqrt(81)"])
+        .args([
+            "-NoProfile",
+            "-Command",
+            "([System.Net.IPAddress]::Loopback).ToString()",
+        ])
         .env("PS_FALLBACK", "1")
         .env("PS_LOG_PATH", &log_path)
         .output()
         .unwrap();
 
     assert_eq!(out.status.code(), Some(0));
-    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "9");
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "127.0.0.1");
 
     // Fallback event should still be logged so you can see what fell back!
     let stats = Command::new(pwsh_rs_bin())

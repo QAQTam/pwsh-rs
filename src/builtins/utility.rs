@@ -384,7 +384,33 @@ fn parse_date_input(raw: &str, tz: &TimeZone) -> Result<ZonedDateTime, String> {
             .to_zoned_datetime(tz.clone())
             .map_err(|e| format!("Get-Date timezone error: {}", e));
     }
+    // Support US slash dates like `11/1/2019` or `2019/11/1` (common in PowerShell scripts & tests)
+    if let Some(cd) = parse_slash_date(trimmed) {
+        return cd
+            .at(0, 0, 0, 0)
+            .to_zoned_datetime(tz.clone())
+            .map_err(|e| format!("Get-Date timezone error: {}", e));
+    }
     Err(format!("Get-Date cannot parse '{}'", raw))
+}
+
+fn parse_slash_date(s: &str) -> Option<jiff::civil::Date> {
+    let date_part = s.split_whitespace().next()?;
+    let parts: Vec<&str> = date_part.split('/').collect();
+    if parts.len() != 3 {
+        return None;
+    }
+    let a: i32 = parts[0].parse().ok()?;
+    let b: i32 = parts[1].parse().ok()?;
+    let c: i32 = parts[2].parse().ok()?;
+    let (y, m, d) = if a >= 1000 {
+        (a, b, c)
+    } else if c >= 1000 {
+        (c, a, b)
+    } else {
+        return None;
+    };
+    jiff::civil::Date::new(y as i16, m as i8, d as i8).ok()
 }
 
 fn format_dotnet_datetime(dt: &ZonedDateTime, fmt: &str) -> String {
@@ -664,7 +690,14 @@ fn run_start_sleep(args: &[EvalArg]) -> Result<BuiltinResult, String> {
     }
 
     if let Some(d) = duration {
-        thread::sleep(d);
+        let deadline = std::time::Instant::now() + d;
+        while std::time::Instant::now() < deadline {
+            if crate::proc_guard::is_interrupted() {
+                return Ok(BuiltinResult::empty(false));
+            }
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            thread::sleep(remaining.min(Duration::from_millis(50)));
+        }
     }
     Ok(BuiltinResult::empty(true))
 }

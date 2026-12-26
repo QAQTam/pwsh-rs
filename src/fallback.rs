@@ -38,6 +38,8 @@ pub fn run_fallback_with_env(
         }
     }
 
-    let status = cmd.status()?;
+    let mut child = cmd.spawn()?;
+    let _job = crate::proc_guard::ChildJobGuard::attach(&child);
+    let status = child.wait()?;
     Ok(status.code().unwrap_or(1))
 }

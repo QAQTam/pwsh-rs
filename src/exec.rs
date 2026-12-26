@@ -15,11 +15,13 @@ use crate::builtins::{
     wildcard_match_case,
 };
 use crate::coreutils::CoreutilsBridge;
+use crate::dotnet::{self, DotNetCtx, DotNetError, InvokeResult};
 use crate::i18n;
 use crate::methods;
 use crate::output::{OutDefaultFormatter, render_values_standalone};
 use crate::parser::{ParseOutcome, parse_script};
 use crate::platform;
+use crate::proc_guard;
 use crate::style;
 use crate::value::{Value, flatten_into_stream, ps_compare, ps_equals};
 
@@ -565,8 +567,40 @@ impl Executor {
                 args,
                 ..
             } => {
-                if !methods::is_supported_method(method) {
+                if !methods::is_supported_method(method)
+                    && !dotnet::is_known_dotnet_instance_method(method)
+                {
                     return Err(format!("method invocation '.{}()'", method));
+                }
+                self.preflight_expr(target)?;
+                for a in args {
+                    self.preflight_expr(a)?;
+                }
+                Ok(())
+            }
+            Expr::StaticMember { target, property } => {
+                if let Expr::TypeLiteral(tname) = target.as_ref() {
+                    if !dotnet::registry().has_type(tname) {
+                        return Err(format!(
+                            ".NET static member access '[{}]::{}'",
+                            tname, property
+                        ));
+                    }
+                }
+                self.preflight_expr(target)
+            }
+            Expr::StaticMethodCall {
+                target,
+                method,
+                args,
+            } => {
+                if let Expr::TypeLiteral(tname) = target.as_ref() {
+                    if !dotnet::registry().has_type(tname) {
+                        return Err(format!(
+                            ".NET static member access '[{}]::{}()'",
+                            tname, method
+                        ));
+                    }
                 }
                 self.preflight_expr(target)?;
                 for a in args {
@@ -596,6 +630,11 @@ impl Executor {
             .collect();
 
         for stmt in stmts {
+            if proc_guard::is_interrupted() {
+                self.terminated = true;
+                self.last_success = false;
+                break;
+            }
             if matches!(stmt, Statement::Trap { .. }) {
                 continue;
             }
@@ -699,10 +738,28 @@ impl Executor {
                 let items = match iter_val {
                     Value::Null => Vec::new(),
                     Value::Array(a) => a,
+                    Value::DotNetObj(ref obj) => {
+                        if let Ok(guard) = obj.lock() {
+                            if guard.is_automation_null() {
+                                Vec::new()
+                            } else if let Some(list) = guard.as_items() {
+                                list
+                            } else {
+                                vec![iter_val.clone()]
+                            }
+                        } else {
+                            vec![iter_val.clone()]
+                        }
+                    }
                     other => vec![other],
                 };
                 let key = var_name.to_ascii_lowercase();
                 for item in items {
+                    if proc_guard::is_interrupted() {
+                        self.terminated = true;
+                        self.last_success = false;
+                        break;
+                    }
                     self.vars.insert(key.clone(), item);
                     self.exec_statements(&body.statements, capture.as_deref_mut(), top_level)?;
                     if self.explicit_exit.is_some()
@@ -736,6 +793,11 @@ impl Executor {
                     self.exec_statement(i, capture.as_deref_mut(), top_level)?;
                 }
                 loop {
+                    if proc_guard::is_interrupted() {
+                        self.terminated = true;
+                        self.last_success = false;
+                        break;
+                    }
                     if self.explicit_exit.is_some()
                         || self.terminated
                         || self.return_signal
@@ -773,7 +835,15 @@ impl Executor {
                 Ok(())
             }
             Statement::While { cond, body } => {
-                while self.eval_expr(cond)?.is_truthy() {
+                loop {
+                    if proc_guard::is_interrupted() {
+                        self.terminated = true;
+                        self.last_success = false;
+                        break;
+                    }
+                    if !self.eval_expr(cond)?.is_truthy() {
+                        break;
+                    }
                     self.exec_statements(&body.statements, capture.as_deref_mut(), top_level)?;
                     if self.explicit_exit.is_some()
                         || self.terminated
@@ -802,6 +872,11 @@ impl Executor {
                 is_until,
             } => {
                 loop {
+                    if proc_guard::is_interrupted() {
+                        self.terminated = true;
+                        self.last_success = false;
+                        break;
+                    }
                     self.exec_statements(&body.statements, capture.as_deref_mut(), top_level)?;
                     if self.explicit_exit.is_some()
                         || self.terminated
@@ -1036,11 +1111,26 @@ impl Executor {
                 Ok(())
             }
             Statement::Throw(expr) => {
-                let msg = match expr {
-                    Some(e) => self.eval_expr(e)?.to_ps_string(),
-                    None => "ScriptHalted".into(),
+                let err_obj = match expr {
+                    Some(e) => {
+                        let v = self.eval_expr(e)?;
+                        if let Value::DotNetObj(ref obj) = v {
+                            if let Ok(guard) = obj.lock() {
+                                if let Some((tname, msg)) = guard.as_exception() {
+                                    make_typed_error_object(tname, msg)
+                                } else {
+                                    make_error_object(guard.to_ps_string())
+                                }
+                            } else {
+                                make_error_object(v.to_ps_string())
+                            }
+                        } else {
+                            make_error_object(v.to_ps_string())
+                        }
+                    }
+                    None => make_error_object("ScriptHalted".into()),
                 };
-                self.thrown = Some(make_error_object(msg));
+                self.thrown = Some(err_obj);
                 self.last_success = false;
                 Ok(())
             }
@@ -1464,11 +1554,19 @@ impl Executor {
                     proc_cmd.stdout(Stdio::inherit()).stderr(Stdio::inherit());
                     if stdin_bytes.is_empty() {
                         proc_cmd.stdin(Stdio::inherit());
-                        let status = proc_cmd
-                            .status()
+                        let mut child = proc_cmd
+                            .spawn()
                             .map_err(|e| format!("failed spawning '{}': {}", exe_path.display(), e))?;
+                        let _job = proc_guard::ChildJobGuard::attach(&child);
+                        let status = child
+                            .wait()
+                            .map_err(|e| format!("failed waiting for '{}': {}", exe_path.display(), e))?;
                         let code = status.code().unwrap_or(1);
                         self.last_exit_code = Some(code);
+                        if proc_guard::is_interrupted() {
+                            self.terminated = true;
+                            return Ok((Vec::new(), Vec::new(), false));
+                        }
                         if code != 0
                             && self.native_use_error_action_preference()
                             && self.error_action_is_stop()
@@ -1483,6 +1581,7 @@ impl Executor {
                         let mut child = proc_cmd
                             .spawn()
                             .map_err(|e| format!("failed spawning '{}': {}", exe_path.display(), e))?;
+                        let _job = proc_guard::ChildJobGuard::attach(&child);
                         if let Some(mut child_stdin) = child.stdin.take() {
                             let _ = child_stdin.write_all(&stdin_bytes);
                         }
@@ -1491,6 +1590,10 @@ impl Executor {
                             .map_err(|e| format!("failed waiting for '{}': {}", exe_path.display(), e))?;
                         let code = status.code().unwrap_or(1);
                         self.last_exit_code = Some(code);
+                        if proc_guard::is_interrupted() {
+                            self.terminated = true;
+                            return Ok((Vec::new(), Vec::new(), false));
+                        }
                         if code != 0
                             && self.native_use_error_action_preference()
                             && self.error_action_is_stop()
@@ -1513,6 +1616,7 @@ impl Executor {
                 let mut child = proc_cmd
                     .spawn()
                     .map_err(|e| format!("failed spawning '{}': {}", exe_path.display(), e))?;
+                let _job = proc_guard::ChildJobGuard::attach(&child);
 
                 if !stdin_bytes.is_empty() {
                     if let Some(mut child_stdin) = child.stdin.take() {
@@ -1598,6 +1702,22 @@ impl Executor {
                                     let v = self.eval_expr(e)?;
                                     match v {
                                         Value::Array(items) => vals.extend(items),
+                                        Value::DotNetObj(obj) => {
+                                            let action = obj.lock().ok().map(|guard| {
+                                                if guard.is_automation_null() {
+                                                    None
+                                                } else if let Some(items) = guard.as_items() {
+                                                    Some(Ok(items))
+                                                } else {
+                                                    Some(Err(()))
+                                                }
+                                            });
+                                            match action {
+                                                Some(None) => {}
+                                                Some(Some(Ok(items))) => vals.extend(items),
+                                                _ => vals.push(Value::DotNetObj(obj)),
+                                            }
+                                        }
                                         other => vals.push(other),
                                     }
                                     continue;
@@ -1799,7 +1919,63 @@ impl Executor {
                         return Ok(Value::Array(out));
                     }
                 }
+                if let Value::DotNetObj(ref obj_arc) = t {
+                    if method.eq_ignore_ascii_case("gettype") {
+                        return methods::invoke_method(&t, method, &evaled_args);
+                    }
+                    let res = obj_arc
+                        .lock()
+                        .map_err(|_| "DotNetObj lock poisoned".to_string())?
+                        .invoke(method, &evaled_args);
+                    return match res {
+                        Ok(InvokeResult::Value(v)) => Ok(v),
+                        Ok(InvokeResult::ReturnSelf) => Ok(Value::DotNetObj(std::sync::Arc::clone(obj_arc))),
+                        Err(e) => self.handle_dotnet_error(e),
+                    };
+                }
                 methods::invoke_method(&t, method, &evaled_args)
+            }
+            Expr::StaticMember { target, property } => {
+                let type_name = self.resolve_static_target_type(target)?;
+                let Some(ty) = dotnet::registry().resolve(&type_name) else {
+                    return Err(format!(
+                        ".NET static member access '[{}]::{}'",
+                        type_name, property
+                    ));
+                };
+                let ctx = DotNetCtx {
+                    cwd: &self.cwd,
+                    env_map: &self.env_map,
+                };
+                match ty.get_static_prop(property, &ctx) {
+                    Ok(v) => Ok(v),
+                    Err(e) => self.handle_dotnet_error(e),
+                }
+            }
+            Expr::StaticMethodCall {
+                target,
+                method,
+                args,
+            } => {
+                let type_name = self.resolve_static_target_type(target)?;
+                let mut evaled_args = Vec::with_capacity(args.len());
+                for a in args {
+                    evaled_args.push(self.eval_expr(a)?);
+                }
+                let Some(ty) = dotnet::registry().resolve(&type_name) else {
+                    return Err(format!(
+                        ".NET static member access '[{}]::{}()'",
+                        type_name, method
+                    ));
+                };
+                let ctx = DotNetCtx {
+                    cwd: &self.cwd,
+                    env_map: &self.env_map,
+                };
+                match ty.invoke_static(method, &evaled_args, &ctx) {
+                    Ok(v) => Ok(v),
+                    Err(e) => self.handle_dotnet_error(e),
+                }
             }
             Expr::PostfixStep { var_name, delta } => {
                 let key = var_name.to_ascii_lowercase();
@@ -1842,6 +2018,30 @@ impl Executor {
                 Ok(Value::Int(if *prefix { next } else { cur }))
             }
             Expr::Binary { op, lhs, rhs } => self.eval_binary(*op, lhs, rhs),
+        }
+    }
+
+    fn resolve_static_target_type(&mut self, target: &Expr) -> Result<String, String> {
+        if let Expr::TypeLiteral(name) = target {
+            return Ok(name.clone());
+        }
+        let val = self.eval_expr(target)?;
+        match val {
+            Value::Type(t) => Ok(t),
+            other => Ok(other.ps_type_info().1.to_string()),
+        }
+    }
+
+    fn handle_dotnet_error(&mut self, err: DotNetError) -> Result<Value, String> {
+        match err {
+            DotNetError::RuntimeException { type_name, message } => {
+                self.thrown = Some(make_typed_error_object(&type_name, message));
+                self.last_success = false;
+                Ok(Value::Null)
+            }
+            other => Err(other
+                .to_fallback_reason()
+                .unwrap_or_else(|| ".NET static member access".into())),
         }
     }
 
@@ -2002,6 +2202,17 @@ impl Executor {
                         .map(|v| v.to_ps_string())
                         .collect::<Vec<_>>()
                         .join(&sep),
+                    Value::DotNetObj(ref obj) => {
+                        if let Some(items) = obj.lock().ok().and_then(|g| g.as_items()) {
+                            items
+                                .iter()
+                                .map(|v| v.to_ps_string())
+                                .collect::<Vec<_>>()
+                                .join(&sep)
+                        } else {
+                            lhs.to_ps_string()
+                        }
+                    }
                     other => other.to_ps_string(),
                 };
                 Ok(Value::String(joined))
@@ -2074,7 +2285,7 @@ impl Executor {
                         "ignorepatternwhitespace" => ignore_ws = true,
                         "multiline" => multiline = true,
                         "singleline" => singleline = true,
-                        "cultureinvariant" => {}
+                        "cultureinvariant" | "explicitcapture" => {}
                         other => return Err(format!("unsupported -split option '{}'", other)),
                     }
                 }
@@ -2977,6 +3188,23 @@ fn error_matches_catch_types(err: &Value, types: &[String]) -> bool {
         if etype == lower || etype_short == short || msg.contains(short) {
             return true;
         }
+        // Standard .NET exception inheritance hierarchy
+        if short == "argumentexception"
+            && matches!(
+                etype_short,
+                "argumentnullexception" | "argumentoutofrangeexception"
+            )
+        {
+            return true;
+        }
+        if short == "ioexception"
+            && matches!(
+                etype_short,
+                "filenotfoundexception" | "directorynotfoundexception"
+            )
+        {
+            return true;
+        }
     }
     false
 }
@@ -2989,6 +3217,11 @@ fn set_object_property(obj: &mut Value, prop: &str, new_val: Value) {
                 *slot = new_val;
             } else {
                 entries.push((prop.to_string(), new_val));
+            }
+        }
+        Value::DotNetObj(inner) => {
+            if let Ok(mut guard) = inner.lock() {
+                let _ = guard.set_prop(prop, new_val);
             }
         }
         _ => {}
@@ -3013,6 +3246,11 @@ fn set_container_index(container: &mut Value, idx: &Value, new_val: Value) {
                 if pos >= 0 && pos < len {
                     items[pos as usize] = new_val;
                 }
+            }
+        }
+        Value::DotNetObj(inner) => {
+            if let Ok(mut guard) = inner.lock() {
+                let _ = guard.set_index(idx, new_val);
             }
         }
         _ => {}
@@ -3050,6 +3288,17 @@ fn make_regex_match_object(full_text: &str, caps: &regex::Captures<'_>) -> Value
 fn ps_is_type(val: &Value, type_val: &Value) -> bool {
     let raw = type_val.to_ps_string().to_ascii_lowercase();
     let short = raw.rsplit('.').next().unwrap_or(&raw);
+    if let Value::DotNetObj(obj) = val {
+        if let Ok(guard) = obj.lock() {
+            if guard.is_automation_null() {
+                return false;
+            }
+            if short == "object" {
+                return true;
+            }
+            return guard.is_instance_of(&raw);
+        }
+    }
     match short {
         "object" => !val.is_null(),
         "int" | "int32" | "int64" | "long" | "byte" | "sbyte" | "int16" | "uint32" | "uint64" => {

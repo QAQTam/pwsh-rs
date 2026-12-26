@@ -8,6 +8,7 @@ use pwsh_rs::fallback::run_fallback;
 use pwsh_rs::i18n;
 use pwsh_rs::parser::{ParseOutcome, parse_script};
 use pwsh_rs::platform;
+use pwsh_rs::proc_guard;
 use pwsh_rs::repl::run_repl;
 use pwsh_rs::style;
 use pwsh_rs::telemetry::{EventOutcome, record_event, run_stats};
@@ -15,6 +16,7 @@ use pwsh_rs::telemetry::{EventOutcome, record_event, run_stats};
 fn main() -> ExitCode {
     let start = Instant::now();
     platform::init_console();
+    proc_guard::install_ctrl_handler(false);
 
     let raw_args: Vec<String> = env::args().skip(1).collect();
     let trace = env_flag_true("PWSH_RS_TRACE");

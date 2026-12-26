@@ -5,6 +5,7 @@ use crate::exec::{ExecOutcome, Executor};
 use crate::fallback::run_fallback_with_env;
 use crate::i18n;
 use crate::parser::{ParseOutcome, parse_script};
+use crate::proc_guard;
 use crate::style;
 use crate::telemetry::{EventOutcome, StatsOptions, record_event, run_stats};
 
@@ -14,6 +15,7 @@ pub fn run_repl(
     trace: bool,
     fallback_enabled: bool,
 ) -> i32 {
+    proc_guard::install_ctrl_handler(true);
     let color_out = style::stdout_color_enabled();
     let color_err = style::stderr_color_enabled();
 
@@ -28,6 +30,7 @@ pub fn run_repl(
     let mut pending = String::new();
 
     loop {
+        proc_guard::clear_interrupted();
         if pending.is_empty() {
             let ps = style::paint("PS ", style::BRIGHT_CYAN, color_out);
             let arrow_color = if executor.last_success() {
@@ -45,6 +48,13 @@ pub fn run_repl(
         line_buf.clear();
         match reader.read_line(&mut line_buf) {
             Ok(0) => {
+                // On Windows, Ctrl+C while blocked in ReadConsoleW can return Ok(0) (ERROR_OPERATION_ABORTED).
+                // Distinguish Ctrl+C cancellation from true EOF so REPL stays alive!
+                if proc_guard::take_interrupted() {
+                    pending.clear();
+                    println!();
+                    continue;
+                }
                 // EOF (Ctrl+Z / closed stdin)
                 if !pending.trim().is_empty() {
                     if let Some(code) = eval_repl_input(
@@ -58,8 +68,23 @@ pub fn run_repl(
                 }
                 return 0;
             }
-            Ok(_) => {}
+            Ok(_) => {
+                if proc_guard::take_interrupted() {
+                    pending.clear();
+                    println!();
+                    continue;
+                }
+            }
             Err(e) => {
+                // ERROR_OPERATION_ABORTED (995) or Interrupted means Ctrl+C cancelled input
+                if proc_guard::take_interrupted()
+                    || e.kind() == io::ErrorKind::Interrupted
+                    || e.raw_os_error() == Some(995)
+                {
+                    pending.clear();
+                    println!();
+                    continue;
+                }
                 let msg = i18n::err_stdin_read(&e);
                 eprintln!("{}", style::paint(&msg, style::ERROR, color_err));
                 return 1;
@@ -113,6 +138,7 @@ fn eval_repl_input(
     fallback_enabled: bool,
 ) -> Option<i32> {
     let start = Instant::now();
+    proc_guard::clear_interrupted();
 
     match parse_script(input) {
         ParseOutcome::Ast(ast) => match executor.execute_script(&ast) {

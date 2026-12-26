@@ -44,6 +44,7 @@ pub enum Token {
     Question,               // ?
     QuestionQuestion,       // ??
     Colon,                  // :
+    ColonColon,             // ::
     Redir {
         stream: RedirStream,
         append: bool,
@@ -207,12 +208,17 @@ pub fn tokenize(input: &str) -> LexOutcome {
             continue;
         }
         if ch == ']' {
-            // If immediately followed by `::`, it's a .NET static member access -> fallback!
-            if i + 2 < chars.len() && chars[i + 1] == ':' && chars[i + 2] == ':' {
-                return LexOutcome::Fallback(".NET static member access '::'".into());
-            }
             tokens.push(SpannedToken { kind: Token::RBracket, spaced });
             i += 1;
+            continue;
+        }
+        // Static member access operator `::` (e.g. `[System.Math]::Sqrt(81)`, `$type::MaxValue`)
+        if ch == ':' && i + 1 < chars.len() && chars[i + 1] == ':' {
+            tokens.push(SpannedToken {
+                kind: Token::ColonColon,
+                spaced,
+            });
+            i += 2;
             continue;
         }
         if ch == ',' {
@@ -377,10 +383,10 @@ pub fn tokenize(input: &str) -> LexOutcome {
             continue;
         }
 
-        // If immediately preceded by `.` or `?.` (member/method access), lex only a single identifier so `$a.b.c()` chains cleanly!
+        // If immediately preceded by `.`, `?.`, or `::`, lex only a single identifier so chains like `[Encoding]::UTF8.GetBytes()` parse cleanly!
         if matches!(
             tokens.last().map(|t| &t.kind),
-            Some(Token::Dot | Token::QuestionDot)
+            Some(Token::Dot | Token::QuestionDot | Token::ColonColon)
         ) && !spaced
             && (ch.is_ascii_alphabetic() || ch == '_')
         {
@@ -450,9 +456,12 @@ fn is_member_target_prev(tokens: &[SpannedToken]) -> bool {
             {
                 return true;
             }
-            // Chained member access: `... . Prop` or `... ?. Prop` followed by another `.` / `?.`
+            // Chained member access: `... . Prop`, `... ?. Prop`, or `[Type]::Prop` followed by `.` / `?.`
             if tokens.len() >= 2
-                && matches!(tokens[tokens.len() - 2].kind, Token::Dot | Token::QuestionDot)
+                && matches!(
+                    tokens[tokens.len() - 2].kind,
+                    Token::Dot | Token::QuestionDot | Token::ColonColon
+                )
             {
                 return true;
             }

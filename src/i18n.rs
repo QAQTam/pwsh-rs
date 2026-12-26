@@ -168,6 +168,13 @@ pub fn format_unsupported_in(reason: &str, lang: Lang) -> String {
     }
 
     // 6. .NET static member access
+    if let Some(rest) = reason.strip_prefix(".NET static member access '") {
+        let target = rest.split('\'').next().unwrap_or("::");
+        return match lang {
+            Lang::ZhCn => format!("pwsh-rs: 暂不支持 .NET 静态成员调用 '{}'", target),
+            Lang::En => format!("pwsh-rs: unsupported .NET static member access '{}'", target),
+        };
+    }
     if reason.contains(".NET static member access") {
         return match lang {
             Lang::ZhCn => "pwsh-rs: 暂不支持 .NET 静态成员调用（'::'）".into(),

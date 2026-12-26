@@ -1,5 +1,6 @@
 use std::cmp::Ordering;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 /// Structured filesystem item (corresponds to System.IO.FileInfo / DirectoryInfo).
@@ -50,13 +51,22 @@ pub enum Value {
     ScriptBlock(crate::ast::Script),
     /// PowerShell type literal (e.g. `[int]`, `[object[]]`, `[string]`).
     Type(String),
+    /// Emulated .NET object instance (`[StringBuilder]`, `[ArrayList]`, `[DateTime]`, `[DBNull]`, etc.).
+    DotNetObj(Arc<Mutex<dyn crate::dotnet::DotNetObject>>),
     /// Raw stdout bytes from external native processes (preserved faithfully without re-formatting).
     RawBytes(Vec<u8>),
 }
 
 impl Value {
     pub fn is_null(&self) -> bool {
-        matches!(self, Value::Null)
+        match self {
+            Value::Null => true,
+            Value::DotNetObj(obj) => obj
+                .try_lock()
+                .map(|g| g.is_automation_null())
+                .unwrap_or(false),
+            _ => false,
+        }
     }
 
     pub fn is_numeric(&self) -> bool {
@@ -83,6 +93,7 @@ impl Value {
             | Value::MatchInfo(_)
             | Value::ScriptBlock(_)
             | Value::Type(_) => true,
+            Value::DotNetObj(obj) => obj.lock().map(|g| g.is_truthy()).unwrap_or(true),
             Value::RawBytes(b) => !b.is_empty(),
         }
     }
@@ -152,6 +163,10 @@ impl Value {
             Value::MatchInfo(m) => m.display_line(),
             Value::ScriptBlock(_) => "<ScriptBlock>".into(),
             Value::Type(t) => t.clone(),
+            Value::DotNetObj(obj) => obj
+                .lock()
+                .map(|g| g.to_ps_string())
+                .unwrap_or_default(),
             Value::RawBytes(b) => String::from_utf8_lossy(b).into_owned(),
         }
     }
@@ -184,6 +199,10 @@ impl Value {
             Value::MatchInfo(_) => ("MatchInfo", "Microsoft.PowerShell.Commands.MatchInfo"),
             Value::ScriptBlock(_) => ("ScriptBlock", "System.Management.Automation.ScriptBlock"),
             Value::Type(_) => ("RuntimeType", "System.RuntimeType"),
+            Value::DotNetObj(obj) => obj
+                .lock()
+                .map(|g| (g.short_name(), g.type_name()))
+                .unwrap_or(("Object", "System.Object")),
             Value::RawBytes(_) => ("Byte[]", "System.Byte[]"),
         }
     }
@@ -320,6 +339,7 @@ impl Value {
                 }
                 _ => Value::Null,
             },
+            Value::DotNetObj(obj) => obj.lock().map(|g| g.get_prop(prop)).unwrap_or(Value::Null),
             _ => Value::Null,
         }
     }
@@ -363,6 +383,7 @@ impl Value {
                 let key = idx.to_ps_string();
                 self.get_property(&key)
             }
+            Value::DotNetObj(obj) => obj.lock().map(|g| g.get_index(idx)).unwrap_or(Value::Null),
             _ => Value::Null,
         }
     }
@@ -443,6 +464,10 @@ impl Value {
             }
             Value::ScriptBlock(_) => serde_json::Value::String("<ScriptBlock>".into()),
             Value::Type(t) => serde_json::Value::String(t.clone()),
+            Value::DotNetObj(obj) => obj
+                .lock()
+                .map(|g| g.to_json_value(depth))
+                .unwrap_or(serde_json::Value::Null),
             Value::RawBytes(b) => {
                 serde_json::Value::String(String::from_utf8_lossy(b).into_owned())
             }
@@ -533,9 +558,29 @@ pub fn ps_compare(lhs: &Value, rhs: &Value, case_sensitive: bool) -> Option<Orde
 }
 
 pub fn ps_equals(lhs: &Value, rhs: &Value, case_sensitive: bool) -> bool {
+    if lhs.is_null() && rhs.is_null() {
+        return true;
+    }
+    if lhs.is_null() || rhs.is_null() {
+        return false;
+    }
     match (lhs, rhs) {
-        (Value::Null, Value::Null) => true,
-        (Value::Null, _) | (_, Value::Null) => false,
+        (Value::DotNetObj(a), Value::DotNetObj(b)) => {
+            if Arc::ptr_eq(a, b) {
+                return true;
+            }
+            a.lock()
+                .map(|ga| ga.ps_equals(rhs, case_sensitive))
+                .unwrap_or(false)
+        }
+        (Value::DotNetObj(a), _) => a
+            .lock()
+            .map(|ga| ga.ps_equals(rhs, case_sensitive))
+            .unwrap_or(false),
+        (_, Value::DotNetObj(b)) => b
+            .lock()
+            .map(|gb| gb.ps_equals(lhs, case_sensitive))
+            .unwrap_or(false),
         (Value::Bool(a), b) => *a == b.is_truthy(),
         _ => ps_compare(lhs, rhs, case_sensitive) == Some(Ordering::Equal),
     }
@@ -549,6 +594,21 @@ pub fn flatten_into_stream(val: Value, stream: &mut Vec<Value>) {
             for item in items {
                 stream.push(item);
             }
+        }
+        Value::DotNetObj(ref obj) => {
+            if let Ok(guard) = obj.lock() {
+                if guard.is_automation_null() {
+                    return;
+                }
+                if let Some(items) = guard.as_items() {
+                    drop(guard);
+                    for item in items {
+                        stream.push(item);
+                    }
+                    return;
+                }
+            }
+            stream.push(val);
         }
         other => stream.push(other),
     }
