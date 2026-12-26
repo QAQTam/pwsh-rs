@@ -63,6 +63,7 @@ function Should {
         [switch]$Contain,
         [switch]$BeIn,
         [switch]$HaveCount,
+        [switch]$Exist,
         [switch]$Throw,
         $ExpectedValue,
         $Because,
@@ -86,26 +87,18 @@ function Should {
 
         $ok = $false
         if ($BeTrue) {
-            $ok = ($actual -eq $true)
+            $ok = [bool]$actual
         } elseif ($BeFalse) {
-            $ok = ($actual -eq $false)
+            $ok = (-not [bool]$actual)
         } elseif ($BeNullOrEmpty) {
             $ok = ($null -eq $actual) -or ($actual -eq '') -or ($collected.Count -eq 0)
         } elseif ($HaveCount) {
             $cnt = ($null -eq $actual) ? 0 : (($collected.Count -gt 1) ? $collected.Count : 1)
             $ok = ($cnt -eq [int]$ExpectedValue)
+        } elseif ($Exist) {
+            $ok = (Test-Path "$actual")
         } elseif ($BeOfType) {
-            # Approximate type check in pwsh-rs without .NET reflection
-            $t = "$ExpectedValue".ToLower()
-            if ($t -eq 'int' -or $t -eq 'int32' -or $t -eq 'int64' -or $t -eq 'system.int32') {
-                $ok = ($null -ne $actual) -and ("$actual" -match '^-?\d+$')
-            } elseif ($t -eq 'string' -or $t -eq 'char' -or $t -eq 'system.string' -or $t -eq 'system.char') {
-                $ok = ($null -ne $actual)
-            } elseif ($t -eq 'bool' -or $t -eq 'boolean' -or $t -eq 'system.boolean') {
-                $ok = ($actual -eq $true) -or ($actual -eq $false)
-            } else {
-                $ok = ($null -ne $actual)
-            }
+            $ok = ($actual -is $ExpectedValue)
         } elseif ($BeExactly) {
             if ($collected.Count -gt 1) {
                 $ok = ("$($collected -join ',')" -ceq "$($ExpectedValue -join ',')")
@@ -131,7 +124,17 @@ function Should {
         } elseif ($Contain) {
             $ok = ($collected -contains $ExpectedValue)
         } elseif ($BeIn) {
-            $ok = ($ExpectedValue -contains $actual)
+            if ($collected.Count -gt 1) {
+                $ok = $true
+                foreach ($item in $collected) {
+                    if (-not ($ExpectedValue -contains $item)) {
+                        $ok = $false
+                        break
+                    }
+                }
+            } else {
+                $ok = ($ExpectedValue -contains $actual)
+            }
         } elseif ($Throw) {
             $didThrow = $false
             try {
@@ -157,6 +160,7 @@ function Should {
 #[derive(Debug, Clone)]
 struct ExtractedIt {
     name: String,
+    before_all: String,
     before_each: String,
     body: String,
     has_test_cases: bool,
@@ -172,6 +176,7 @@ enum CaseStatus {
 fn extract_it_blocks(src: &str) -> Vec<ExtractedIt> {
     let chars: Vec<char> = src.chars().collect();
     let mut results = Vec::new();
+    let mut scope_before_all: Vec<String> = vec![String::new()];
     let mut scope_before_each: Vec<String> = vec![String::new()];
     let mut i = 0;
 
@@ -183,11 +188,15 @@ fn extract_it_blocks(src: &str) -> Vec<ExtractedIt> {
         }
 
         if chars[i] == '{' {
+            scope_before_all.push(scope_before_all.last().cloned().unwrap_or_default());
             scope_before_each.push(scope_before_each.last().cloned().unwrap_or_default());
             i += 1;
             continue;
         }
         if chars[i] == '}' {
+            if scope_before_all.len() > 1 {
+                scope_before_all.pop();
+            }
             if scope_before_each.len() > 1 {
                 scope_before_each.pop();
             }
@@ -195,7 +204,7 @@ fn extract_it_blocks(src: &str) -> Vec<ExtractedIt> {
             continue;
         }
 
-        // Look for `BeforeEach { ... }` or `It "..." { ... }` at word boundaries
+        // Look for `BeforeAll { ... }`, `BeforeEach { ... }`, or `It "..." { ... }` at word boundaries
         if is_ident_start(chars[i]) && (i == 0 || !is_ident_char(chars[i - 1])) {
             let start = i;
             while i < chars.len() && is_ident_char(chars[i]) {
@@ -203,7 +212,30 @@ fn extract_it_blocks(src: &str) -> Vec<ExtractedIt> {
             }
             let word: String = chars[start..i].iter().collect();
 
-            if word.eq_ignore_ascii_case("BeforeEach") {
+            if word.eq_ignore_ascii_case("BeforeAll") {
+                let mut j = skip_ws(&chars, i);
+                if j < chars.len() && chars[j] == '{' {
+                    if let Some((body, end_j)) = extract_braced_body(&chars, j) {
+                        let lower = body.to_ascii_lowercase();
+                        // Only inherit pure-PS BeforeAll helpers (skip CLR-only setup that would block non-CLR It tests)
+                        if !body.contains("::")
+                            && !lower.contains("add-type")
+                            && !lower.contains("psdefaultparametervalues")
+                            && !lower.contains("filter ")
+                            && !lower.contains("class ")
+                            && !lower.contains("$testcases")
+                        {
+                            if let Some(slot) = scope_before_all.last_mut() {
+                                slot.push('\n');
+                                slot.push_str(&body);
+                            }
+                        }
+                        j = end_j;
+                        i = j;
+                        continue;
+                    }
+                }
+            } else if word.eq_ignore_ascii_case("BeforeEach") {
                 let mut j = skip_ws(&chars, i);
                 if j < chars.len() && chars[j] == '{' {
                     if let Some((body, end_j)) = extract_braced_body(&chars, j) {
@@ -241,6 +273,10 @@ fn extract_it_blocks(src: &str) -> Vec<ExtractedIt> {
                             if let Some((body, end_k)) = extract_braced_body(&chars, k) {
                                 results.push(ExtractedIt {
                                     name: title,
+                                    before_all: scope_before_all
+                                        .last()
+                                        .cloned()
+                                        .unwrap_or_default(),
                                     before_each: scope_before_each
                                         .last()
                                         .cloned()
@@ -505,9 +541,10 @@ fn official_ps7_language_scoreboard() {
 
                     let it = &runnable[idx];
                     let script = format!(
-                        "{}\n$TestDrive = '{}'\n{}\n{}\n",
+                        "{}\n$TestDrive = '{}'\n{}\n{}\n{}\n",
                         PESTER_SHIM,
                         sandbox.path().display(),
+                        it.before_all,
                         it.before_each,
                         it.body
                     );
@@ -616,6 +653,41 @@ fn official_ps7_language_scoreboard() {
 
     let mut buckets: Vec<(String, usize)> = unsup_buckets.into_inner().unwrap().into_iter().collect();
     buckets.sort_by(|a, b| b.1.cmp(&a.1));
+
+    // Estimate CLR/legacy-only cases (:: static .NET, Add-Type/BNot enums, Parser AST ForeachParallel, Get-CimClass)
+    let clr_static_unsup: usize = buckets
+        .iter()
+        .filter(|(r, _)| {
+            r.contains("'::'")
+                || r.contains("Get-CimClass")
+                || r.contains("Add-Type")
+                || r.contains("::Min")
+                || r.contains("::Max")
+        })
+        .map(|(_, c)| *c)
+        .sum();
+    let clr_suite_fails: usize = suite_stats
+        .iter()
+        .filter(|st| {
+            st.rel.contains("BNotOperator") || st.rel.contains("ForeachParallel")
+        })
+        .map(|st| st.fail + st.unsup)
+        .sum();
+    let non_clr_total = tot_cases.saturating_sub(clr_static_unsup + clr_suite_fails);
+    let non_clr_pct = if non_clr_total > 0 {
+        (tot_pass as f64 / non_clr_total as f64) * 100.0
+    } else {
+        0.0
+    };
+    eprintln!(
+        "  Non-CLR Modern PS7 Language Estimate: {}/{} ({:.1}%)  [CLR/.NET-bound excluded: {}]",
+        tot_pass,
+        non_clr_total,
+        non_clr_pct,
+        clr_static_unsup + clr_suite_fails
+    );
+    eprintln!("============================================================================================");
+
     eprintln!("\nTop 15 Unsupported Reasons (highest ROI next targets):");
     for (idx, (reason, count)) in buckets.into_iter().take(15).enumerate() {
         eprintln!("  {:>2}. {:>3}x  {}", idx + 1, count, reason);

@@ -140,7 +140,10 @@ pub fn preflight(
                 if a.starts_with('-') {
                     if is_param(a, &["-name", "-recurse", "-file", "-directory", "-force"]) {
                         i += 1;
-                    } else if is_param(a, &["-path", "-literalpath", "-filter", "-depth"]) {
+                    } else if is_param(
+                        a,
+                        &["-path", "-literalpath", "-filter", "-depth", "-erroraction", "-ea"],
+                    ) {
                         i += 2;
                     } else {
                         return Err(format!("Get-ChildItem parameter '{}'", a));
@@ -199,7 +202,7 @@ pub fn preflight(
                 if a.starts_with('-') {
                     if is_param(a, &["-recurse", "-force"]) {
                         i += 1;
-                    } else if is_param(a, &["-path", "-literalpath"]) {
+                    } else if is_param(a, &["-path", "-literalpath", "-erroraction", "-ea"]) {
                         i += 2;
                     } else {
                         return Err(format!("Remove-Item parameter '{}'", a));
@@ -370,6 +373,16 @@ fn run_test_path(args: &[String], cwd: &Path) -> Result<BuiltinResult, String> {
     };
     if p.contains('*') || p.contains('?') {
         return Err("Test-Path wildcard".into());
+    }
+    // Support PowerShell `Env:\VAR` provider syntax
+    if p.len() >= 4 && p[..4].eq_ignore_ascii_case("env:") {
+        let var_name = p[4..].trim_start_matches(['\\', '/']);
+        let exists = if var_name.is_empty() {
+            true
+        } else {
+            std::env::var_os(var_name).is_some()
+        };
+        return Ok(BuiltinResult::values(vec![Value::Bool(exists)]));
     }
     let full = resolve_path(cwd, &p);
     let exists = match path_type.as_deref() {
@@ -673,6 +686,7 @@ fn run_get_child_item(args: &[String], cwd: &Path) -> Result<BuiltinResult, Stri
     let mut dirs_only = false;
     let mut force = false;
     let mut max_depth: Option<usize> = None;
+    let mut ea_mode = String::new();
 
     let mut i = 0;
     while i < args.len() {
@@ -705,6 +719,9 @@ fn run_get_child_item(args: &[String], cwd: &Path) -> Result<BuiltinResult, Stri
             max_depth = Some(d);
             recurse = true;
             i += 2;
+        } else if is_param(a, &["-erroraction", "-ea"]) && i + 1 < args.len() {
+            ea_mode = args[i + 1].to_ascii_lowercase();
+            i += 2;
         } else if !a.starts_with('-') && path_arg.is_none() {
             path_arg = Some(a.clone());
             i += 1;
@@ -724,6 +741,9 @@ fn run_get_child_item(args: &[String], cwd: &Path) -> Result<BuiltinResult, Stri
         None => cwd.to_path_buf(),
     };
     if !root_raw.exists() {
+        if matches!(ea_mode.as_str(), "silentlycontinue" | "ignore") {
+            return Ok(BuiltinResult::empty(true));
+        }
         return Ok(BuiltinResult::error(format!(
             "{}{eol}",
             i18n::err_path_not_found("Get-ChildItem", &root_raw)
@@ -927,6 +947,7 @@ fn run_remove_item(args: &[String], cwd: &Path) -> Result<BuiltinResult, String>
     let eol = eol();
     let mut path_arg: Option<String> = None;
     let mut recurse = false;
+    let mut silent = false;
     let mut i = 0;
     while i < args.len() {
         let a = &args[i];
@@ -937,6 +958,12 @@ fn run_remove_item(args: &[String], cwd: &Path) -> Result<BuiltinResult, String>
             i += 1;
         } else if is_param(a, &["-path", "-literalpath"]) && i + 1 < args.len() {
             path_arg = Some(args[i + 1].clone());
+            i += 2;
+        } else if is_param(a, &["-erroraction", "-ea"]) && i + 1 < args.len() {
+            silent = matches!(
+                args[i + 1].to_ascii_lowercase().as_str(),
+                "silentlycontinue" | "ignore"
+            );
             i += 2;
         } else if !a.starts_with('-') && path_arg.is_none() {
             path_arg = Some(a.clone());
@@ -953,6 +980,9 @@ fn run_remove_item(args: &[String], cwd: &Path) -> Result<BuiltinResult, String>
     }
     let full = resolve_path(cwd, &raw);
     if !full.exists() {
+        if silent {
+            return Ok(BuiltinResult::empty(true));
+        }
         return Ok(BuiltinResult::error(format!(
             "{}{eol}",
             i18n::err_path_not_found("Remove-Item", &full)

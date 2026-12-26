@@ -48,6 +48,8 @@ pub enum Value {
     PathInfo(String),
     MatchInfo(MatchInfo),
     ScriptBlock(crate::ast::Script),
+    /// PowerShell type literal (e.g. `[int]`, `[object[]]`, `[string]`).
+    Type(String),
     /// Raw stdout bytes from external native processes (preserved faithfully without re-formatting).
     RawBytes(Vec<u8>),
 }
@@ -79,7 +81,8 @@ impl Value {
             | Value::FsEntry(_)
             | Value::PathInfo(_)
             | Value::MatchInfo(_)
-            | Value::ScriptBlock(_) => true,
+            | Value::ScriptBlock(_)
+            | Value::Type(_) => true,
             Value::RawBytes(b) => !b.is_empty(),
         }
     }
@@ -148,17 +151,86 @@ impl Value {
             Value::PathInfo(p) => p.clone(),
             Value::MatchInfo(m) => m.display_line(),
             Value::ScriptBlock(_) => "<ScriptBlock>".into(),
+            Value::Type(t) => t.clone(),
             Value::RawBytes(b) => String::from_utf8_lossy(b).into_owned(),
+        }
+    }
+
+    /// Returns `(short_name, full_name)` matching PowerShell `.GetType()` metadata.
+    pub fn ps_type_info(&self) -> (&'static str, &'static str) {
+        match self {
+            Value::Null => ("Null", "System.Object"),
+            Value::Bool(_) => ("Boolean", "System.Boolean"),
+            Value::Int(n) => {
+                if *n >= i32::MIN as i64 && *n <= i32::MAX as i64 {
+                    ("Int32", "System.Int32")
+                } else {
+                    ("Int64", "System.Int64")
+                }
+            }
+            Value::Float(_) => ("Double", "System.Double"),
+            Value::String(_) => ("String", "System.String"),
+            Value::Array(_) => ("Object[]", "System.Object[]"),
+            Value::Object(_) => ("PSCustomObject", "System.Management.Automation.PSCustomObject"),
+            Value::Hashtable(_) => ("Hashtable", "System.Collections.Hashtable"),
+            Value::FsEntry(e) => {
+                if e.is_dir {
+                    ("DirectoryInfo", "System.IO.DirectoryInfo")
+                } else {
+                    ("FileInfo", "System.IO.FileInfo")
+                }
+            }
+            Value::PathInfo(_) => ("PathInfo", "System.Management.Automation.PathInfo"),
+            Value::MatchInfo(_) => ("MatchInfo", "Microsoft.PowerShell.Commands.MatchInfo"),
+            Value::ScriptBlock(_) => ("ScriptBlock", "System.Management.Automation.ScriptBlock"),
+            Value::Type(_) => ("RuntimeType", "System.RuntimeType"),
+            Value::RawBytes(_) => ("Byte[]", "System.Byte[]"),
         }
     }
 
     /// Case-insensitive property lookup matching PowerShell object semantics.
     pub fn get_property(&self, prop: &str) -> Value {
         let lower = prop.to_ascii_lowercase();
+        if lower == "psobject" {
+            let props = match self {
+                Value::Object(entries) | Value::Hashtable(entries) => entries
+                    .iter()
+                    .map(|(k, v)| {
+                        Value::Object(vec![
+                            ("Name".into(), Value::String(k.clone())),
+                            ("Value".into(), v.clone()),
+                        ])
+                    })
+                    .collect(),
+                _ => Vec::new(),
+            };
+            let (_, full) = self.ps_type_info();
+            return Value::Object(vec![
+                ("Properties".into(), Value::Array(props)),
+                (
+                    "TypeNames".into(),
+                    Value::Array(vec![Value::String(full.into())]),
+                ),
+            ]);
+        }
         match self {
-            Value::Null => Value::Null,
+            Value::Null => match lower.as_str() {
+                "count" | "length" => Value::Int(0),
+                _ => Value::Null,
+            },
             Value::String(s) => match lower.as_str() {
                 "length" => Value::Int(s.encode_utf16().count() as i64),
+                "count" => Value::Int(1),
+                "guid" if s.len() == 36 => Value::String(s.clone()),
+                _ => Value::Null,
+            },
+            Value::Int(_) | Value::Float(_) | Value::Bool(_) => match lower.as_str() {
+                "count" | "length" => Value::Int(1),
+                _ => Value::Null,
+            },
+            Value::Type(t) => match lower.as_str() {
+                "fullname" => Value::String(t.clone()),
+                "name" => Value::String(t.rsplit('.').next().unwrap_or(t).to_string()),
                 _ => Value::Null,
             },
             Value::Array(items) => match lower.as_str() {
@@ -252,8 +324,15 @@ impl Value {
         }
     }
 
-    /// Index access `$val[idx]` with PowerShell negative index support.
+    /// Index access `$val[idx]` with PowerShell negative index and array slice `$val[0..2]` support.
     pub fn get_index(&self, idx: &Value) -> Value {
+        if let Value::Array(indices) = idx {
+            let mut out = Vec::with_capacity(indices.len());
+            for sub in indices {
+                out.push(self.get_index(sub));
+            }
+            return Value::Array(out);
+        }
         match self {
             Value::Array(items) => {
                 let Some(i) = idx.to_i64() else {
@@ -363,6 +442,7 @@ impl Value {
                 }
             }
             Value::ScriptBlock(_) => serde_json::Value::String("<ScriptBlock>".into()),
+            Value::Type(t) => serde_json::Value::String(t.clone()),
             Value::RawBytes(b) => {
                 serde_json::Value::String(String::from_utf8_lossy(b).into_owned())
             }

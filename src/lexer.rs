@@ -320,8 +320,8 @@ pub fn tokenize(input: &str) -> LexOutcome {
             }
         }
 
-        // Standalone ':' (ternary operator) when followed by whitespace/delimiter
-        if ch == ':' && is_delim_or_end(&chars, i + 1) && spaced {
+        // Standalone ':' (ternary operator) when preceded by whitespace (supports both ` : 2` and ` :2`)
+        if ch == ':' && spaced {
             tokens.push(SpannedToken { kind: Token::Colon, spaced });
             i += 1;
             continue;
@@ -340,18 +340,18 @@ pub fn tokenize(input: &str) -> LexOutcome {
             i += 1;
             continue;
         }
-        if ch == '*' && is_delim_or_end(&chars, i + 1) {
+        if ch == '*' && (is_delim_or_end(&chars, i + 1) || (!spaced && is_expr_prev(&tokens))) {
             tokens.push(SpannedToken { kind: Token::Star, spaced });
             i += 1;
             continue;
         }
-        if ch == '%' && is_delim_or_end(&chars, i + 1) {
+        if ch == '%' && (is_delim_or_end(&chars, i + 1) || (!spaced && is_expr_prev(&tokens))) {
             // Note: `%` is both modulo operator AND ForEach-Object alias! Parser disambiguates by mode.
             tokens.push(SpannedToken { kind: Token::Percent, spaced });
             i += 1;
             continue;
         }
-        if ch == '/' && is_delim_or_end(&chars, i + 1) {
+        if ch == '/' && (is_delim_or_end(&chars, i + 1) || (!spaced && is_expr_prev(&tokens))) {
             tokens.push(SpannedToken { kind: Token::Slash, spaced });
             i += 1;
             continue;
@@ -833,13 +833,17 @@ fn try_lex_var(chars: &[char], i: usize) -> Result<Option<(WordPart, usize)>, St
             k += 1;
         }
         if rest.is_empty() {
-            return Err(format!("empty scoped variable name ${}:", scope));
+            // In PowerShell, `$name:` followed by non-identifier char is `$name` + literal `:`
+            return Ok(Some((WordPart::Var(name), j)));
         }
         if scope == "env" {
             return Ok(Some((WordPart::EnvVar(rest), k)));
         }
         if scope == "using" {
             return Ok(Some((WordPart::UsingVar(rest), k)));
+        }
+        if matches!(scope.as_str(), "local" | "script" | "private" | "global") {
+            return Ok(Some((WordPart::Var(rest), k)));
         }
         return Err(format!("unsupported variable scope '${}:{}'", scope, rest));
     }

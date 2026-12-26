@@ -29,6 +29,12 @@ pub enum SwitchPattern {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct CatchClause {
+    pub types: Vec<String>,
+    pub body: Script,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub enum Statement {
     Chain(Chain),
     Param(Vec<ParamDef>),
@@ -61,13 +67,18 @@ pub enum Statement {
         regex: bool,
         wildcard: bool,
         case_sensitive: bool,
+        file: bool,
         expr: Expr,
         clauses: Vec<(SwitchPattern, Script)>,
     },
     Try {
         try_body: Script,
-        catch_body: Option<Script>,
+        catches: Vec<CatchClause>,
         finally_body: Option<Script>,
+    },
+    Trap {
+        types: Vec<String>,
+        body: Script,
     },
     Throw(Option<Expr>),
     Return(Option<Expr>),
@@ -124,18 +135,35 @@ pub enum AssignOp {
 pub enum AssignTarget {
     Env(String),
     Var(String),
+    Member { var_name: String, property: String },
+    Index { var_name: String, index: Expr },
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum AssignRhs {
     Expr(Expr),
     Pipeline(Pipeline),
+    Statement(Box<Statement>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InvokeMode {
+    Normal,
+    Call,      // &
+    DotSource, // .
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum CommandTarget {
+    Word(Word),
+    ScriptBlock(Script),
+    Expr(Expr),
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct CommandNode {
-    pub call_operator: bool,
-    pub name: Word,
+    pub invoke_mode: InvokeMode,
+    pub target: CommandTarget,
     pub args: Vec<CommandArg>,
 }
 
@@ -182,6 +210,7 @@ pub enum Expr {
     ArraySubExpr(Script),
     Hashtable(Vec<(String, Expr)>),
     ScriptBlock(Script),
+    TypeLiteral(String),
     SubExpr(Script),
     Paren(Box<Chain>),
     Cast {
@@ -210,6 +239,11 @@ pub enum Expr {
         target: Box<Expr>,
         property: String,
     },
+    DynamicMember {
+        target: Box<Expr>,
+        property: Box<Expr>,
+        null_conditional: bool,
+    },
     Index {
         target: Box<Expr>,
         index: Box<Expr>,
@@ -232,11 +266,18 @@ pub enum Expr {
         var_name: String,
         delta: i64,
     },
+    MemberStep {
+        var_name: String,
+        property: String,
+        delta: i64,
+        prefix: bool,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CastType {
     Int,
+    Byte,
     Double,
     String,
     Bool,
@@ -244,7 +285,12 @@ pub enum CastType {
     Void,
     PSCustomObject,
     Ordered,
+    Hashtable,
     Array,
+    ObjectArray,
+    IntArray,
+    StringArray,
+    Object,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -290,11 +336,14 @@ pub enum BinaryOp {
     NotContains(bool),
     In(bool),
     NotIn(bool),
-    // String / Array ops
+    // String / Array / Type ops
     Replace(bool),
     Split(bool),
     Join,
     Format, // -f
+    Is,
+    IsNot,
+    As,
 }
 
 /// A word composed of literal and expandable parts (used in both command arguments and interpolated strings).

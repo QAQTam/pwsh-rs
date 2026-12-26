@@ -88,6 +88,44 @@ pub fn preflight(kind: BuiltinKind, raw_args: &[Option<String>]) -> Result<(), S
             }
             Ok(())
         }
+        BuiltinKind::GetAlias => {
+            let mut i = 0;
+            while i < raw_args.len() {
+                if let Some(a) = &raw_args[i] {
+                    if a.starts_with('-') {
+                        if is_param(a, &["-name", "-erroraction", "-ea"]) {
+                            i += 2;
+                            continue;
+                        }
+                        return Err(format!("Get-Alias parameter '{}'", a));
+                    }
+                }
+                i += 1;
+            }
+            Ok(())
+        }
+        BuiltinKind::NewGuid => {
+            if !raw_args.is_empty() {
+                return Err("New-Guid with parameters".into());
+            }
+            Ok(())
+        }
+        BuiltinKind::InvokeExpression => {
+            let mut i = 0;
+            while i < raw_args.len() {
+                if let Some(a) = &raw_args[i] {
+                    if a.starts_with('-') {
+                        if is_param(a, &["-command"]) {
+                            i += 2;
+                            continue;
+                        }
+                        return Err(format!("Invoke-Expression parameter '{}'", a));
+                    }
+                }
+                i += 1;
+            }
+            Ok(())
+        }
         _ => unreachable!(),
     }
 }
@@ -203,6 +241,8 @@ pub fn run(
             let joined = format!("{}{}{}", prefix, pieces.join(&sep), suffix);
             Ok(BuiltinResult::values(vec![Value::String(joined)]))
         }
+        BuiltinKind::GetAlias => run_get_alias(args),
+        BuiltinKind::NewGuid => Ok(BuiltinResult::values(vec![Value::String(generate_uuid_v4())])),
         _ => unreachable!(),
     }
 }
@@ -367,6 +407,9 @@ fn canonical_builtin_name(kind: BuiltinKind) -> &'static str {
         BuiltinKind::JoinString => "Join-String",
         BuiltinKind::RefreshEnv => "refreshenv",
         BuiltinKind::GetCommand => "Get-Command",
+        BuiltinKind::GetAlias => "Get-Alias",
+        BuiltinKind::NewGuid => "New-Guid",
+        BuiltinKind::InvokeExpression => "Invoke-Expression",
         BuiltinKind::GetContent => "Get-Content",
         BuiltinKind::SetContent => "Set-Content",
         BuiltinKind::AddContent => "Add-Content",
@@ -403,4 +446,170 @@ fn canonical_builtin_name(kind: BuiltinKind) -> &'static str {
         BuiltinKind::GroupObject => "Group-Object",
         BuiltinKind::TeeObject => "Tee-Object",
     }
+}
+
+fn run_get_alias(args: &[EvalArg]) -> Result<BuiltinResult, String> {
+    let mut names: Vec<String> = Vec::new();
+    let mut silent = false;
+    let mut i = 0;
+    while i < args.len() {
+        if let Some(s) = args[i].as_str() {
+            if is_param(&s, &["-name"]) && i + 1 < args.len() {
+                if let Some(list) = args[i + 1].as_str_list() {
+                    names.extend(list);
+                }
+                i += 2;
+                continue;
+            }
+            if is_param(&s, &["-erroraction", "-ea"]) && i + 1 < args.len() {
+                if let Some(mode) = args[i + 1].as_str() {
+                    silent = matches!(
+                        mode.to_ascii_lowercase().as_str(),
+                        "silentlycontinue" | "ignore"
+                    );
+                }
+                i += 2;
+                continue;
+            }
+        }
+        if let Some(list) = args[i].as_str_list() {
+            names.extend(list);
+        }
+        i += 1;
+    }
+
+    const BUILTIN_ALIASES: &[(&str, &str)] = &[
+        ("?", "Where-Object"),
+        ("%", "ForEach-Object"),
+        ("ac", "Add-Content"),
+        ("cat", "Get-Content"),
+        ("cd", "Set-Location"),
+        ("chdir", "Set-Location"),
+        ("clc", "Clear-Content"),
+        ("copy", "Copy-Item"),
+        ("cp", "Copy-Item"),
+        ("cpi", "Copy-Item"),
+        ("del", "Remove-Item"),
+        ("dir", "Get-ChildItem"),
+        ("echo", "Write-Output"),
+        ("erase", "Remove-Item"),
+        ("foreach", "ForEach-Object"),
+        ("gal", "Get-Alias"),
+        ("gc", "Get-Content"),
+        ("gci", "Get-ChildItem"),
+        ("gcm", "Get-Command"),
+        ("gi", "Get-Item"),
+        ("gl", "Get-Location"),
+        ("group", "Group-Object"),
+        ("ls", "Get-ChildItem"),
+        ("md", "New-Item"),
+        ("measure", "Measure-Object"),
+        ("mi", "Move-Item"),
+        ("mkdir", "New-Item"),
+        ("move", "Move-Item"),
+        ("mv", "Move-Item"),
+        ("ni", "New-Item"),
+        ("popd", "Pop-Location"),
+        ("pushd", "Push-Location"),
+        ("pwd", "Get-Location"),
+        ("rd", "Remove-Item"),
+        ("ren", "Rename-Item"),
+        ("ri", "Remove-Item"),
+        ("rm", "Remove-Item"),
+        ("rmdir", "Remove-Item"),
+        ("rni", "Rename-Item"),
+        ("rvpa", "Resolve-Path"),
+        ("sc", "Set-Content"),
+        ("select", "Select-Object"),
+        ("sl", "Set-Location"),
+        ("sleep", "Start-Sleep"),
+        ("sls", "Select-String"),
+        ("sort", "Sort-Object"),
+        ("tee", "Tee-Object"),
+        ("type", "Get-Content"),
+        ("where", "Where-Object"),
+        ("write", "Write-Output"),
+    ];
+
+    let make_alias_obj = |alias: &str, def: &str| {
+        Value::Object(vec![
+            ("CommandType".into(), Value::String("Alias".into())),
+            ("Name".into(), Value::String(alias.into())),
+            ("Definition".into(), Value::String(def.into())),
+            ("ResolvedCommandName".into(), Value::String(def.into())),
+        ])
+    };
+
+    if names.is_empty() {
+        let all = BUILTIN_ALIASES
+            .iter()
+            .map(|(a, d)| make_alias_obj(a, d))
+            .collect();
+        return Ok(BuiltinResult::values(all));
+    }
+
+    let mut out = Vec::new();
+    let mut err = String::new();
+    let mut all_ok = true;
+    for q in names {
+        let mut matched = false;
+        for (a, d) in BUILTIN_ALIASES {
+            if super::wildcard_match(&q, a) {
+                out.push(make_alias_obj(a, d));
+                matched = true;
+            }
+        }
+        if !matched {
+            all_ok = false;
+            if !silent {
+                err.push_str(&format!(
+                    "Get-Alias: This command cannot find a matching alias because an alias with the name '{}' does not exist.{}",
+                    q,
+                    eol()
+                ));
+            }
+        }
+    }
+
+    Ok(BuiltinResult {
+        values: out,
+        stderr: err.into_bytes(),
+        success: all_ok || silent,
+    })
+}
+
+fn generate_uuid_v4() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+
+    let splitmix = |mut x: u64| -> u64 {
+        x = x.wrapping_add(0x9e3779b97f4a7c15);
+        x = (x ^ (x >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94d049bb133111eb);
+        x ^ (x >> 31)
+    };
+
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let pid = std::process::id() as u64;
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+
+    let hi = splitmix(nanos ^ (pid << 32) ^ seq);
+    let lo = splitmix(hi ^ (seq.wrapping_mul(0x517cc1b727220a95)));
+
+    let mut b = [0u8; 16];
+    b[..8].copy_from_slice(&hi.to_le_bytes());
+    b[8..].copy_from_slice(&lo.to_le_bytes());
+    // RFC 4122 version 4 & variant 1
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]
+    )
 }

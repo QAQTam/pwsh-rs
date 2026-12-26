@@ -337,18 +337,19 @@ impl Executor {
             }
             Statement::Try {
                 try_body,
-                catch_body,
+                catches,
                 finally_body,
             } => {
                 self.preflight_script(try_body)?;
-                if let Some(cb) = catch_body {
-                    self.preflight_script(cb)?;
+                for c in catches {
+                    self.preflight_script(&c.body)?;
                 }
                 if let Some(fb) = finally_body {
                     self.preflight_script(fb)?;
                 }
                 Ok(())
             }
+            Statement::Trap { body, .. } => self.preflight_script(body),
             Statement::Throw(expr) | Statement::Return(expr) => {
                 if let Some(e) = expr {
                     self.preflight_expr(e)?;
@@ -370,10 +371,16 @@ impl Executor {
     fn preflight_pipeline(&mut self, pipeline: &Pipeline) -> Result<(), String> {
         for elem in &pipeline.elements {
             match &elem.kind {
-                ElementKind::Assign { value, .. } => match value {
-                    AssignRhs::Expr(e) => self.preflight_expr(e)?,
-                    AssignRhs::Pipeline(p) => self.preflight_pipeline(p)?,
-                },
+                ElementKind::Assign { target, value, .. } => {
+                    if let AssignTarget::Index { index, .. } = target {
+                        self.preflight_expr(index)?;
+                    }
+                    match value {
+                        AssignRhs::Expr(e) => self.preflight_expr(e)?,
+                        AssignRhs::Pipeline(p) => self.preflight_pipeline(p)?,
+                        AssignRhs::Statement(s) => self.preflight_statement(s)?,
+                    }
+                }
                 ElementKind::Exit { code } => {
                     if let Some(e) = code {
                         self.preflight_expr(e)?;
@@ -381,25 +388,39 @@ impl Executor {
                 }
                 ElementKind::Expr(e) => self.preflight_expr(e)?,
                 ElementKind::Command(cmd) => {
-                    self.preflight_word(&cmd.name)?;
                     // Preflight nested expressions and script blocks in args
                     for arg in &cmd.args {
                         self.preflight_command_arg(arg)?;
                     }
 
-                    // Allow `& $scriptBlock` (invoking a ScriptBlock stored in a variable)
-                    if cmd.call_operator
-                        && !cmd.name.quoted
-                        && matches!(cmd.name.parts.as_slice(), [WordPart::Var(_)])
-                    {
-                        continue;
+                    match &cmd.target {
+                        CommandTarget::ScriptBlock(sb) => {
+                            self.preflight_script(sb)?;
+                            continue;
+                        }
+                        CommandTarget::Expr(e) => {
+                            self.preflight_expr(e)?;
+                            continue;
+                        }
+                        CommandTarget::Word(w) => {
+                            self.preflight_word(w)?;
+                            // Allow `& $scriptBlock` or `. $scriptBlock`
+                            if cmd.invoke_mode != InvokeMode::Normal
+                                && !w.quoted
+                                && matches!(w.parts.as_slice(), [WordPart::Var(_)])
+                            {
+                                continue;
+                            }
+                        }
                     }
 
-                    let cmd_name = cmd
-                        .name
-                        .as_simple_literal()
-                        .map(|s| s.to_string())
-                        .unwrap_or_default();
+                    let cmd_name = match &cmd.target {
+                        CommandTarget::Word(w) => w
+                            .as_simple_literal()
+                            .map(|s| s.to_string())
+                            .unwrap_or_default(),
+                        _ => unreachable!(),
+                    };
                     if cmd_name.is_empty() {
                         return Err("dynamic command name".into());
                     }
@@ -492,7 +513,8 @@ impl Executor {
             | Expr::Float(_)
             | Expr::Var(_)
             | Expr::EnvVar(_)
-            | Expr::UsingVar(_) => Ok(()),
+            | Expr::UsingVar(_)
+            | Expr::TypeLiteral(_) => Ok(()),
             Expr::String(w) => self.preflight_word(w),
             Expr::ArrayLiteral(items) => {
                 for e in items {
@@ -527,6 +549,12 @@ impl Executor {
                 self.preflight_expr(then_expr)?;
                 self.preflight_expr(else_expr)
             }
+            Expr::DynamicMember {
+                target, property, ..
+            } => {
+                self.preflight_expr(target)?;
+                self.preflight_expr(property)
+            }
             Expr::Index { target, index } | Expr::NullIndex { target, index } => {
                 self.preflight_expr(target)?;
                 self.preflight_expr(index)
@@ -546,7 +574,7 @@ impl Executor {
                 }
                 Ok(())
             }
-            Expr::PostfixStep { .. } | Expr::PrefixStep { .. } => Ok(()),
+            Expr::PostfixStep { .. } | Expr::PrefixStep { .. } | Expr::MemberStep { .. } => Ok(()),
         }
     }
 
@@ -558,8 +586,61 @@ impl Executor {
         mut capture: Option<&mut Vec<Value>>,
         top_level: bool,
     ) -> Result<(), String> {
+        // Collect `trap` handlers active in this script block scope
+        let traps: Vec<(&[String], &Script)> = stmts
+            .iter()
+            .filter_map(|s| match s {
+                Statement::Trap { types, body } => Some((types.as_slice(), body)),
+                _ => None,
+            })
+            .collect();
+
         for stmt in stmts {
+            if matches!(stmt, Statement::Trap { .. }) {
+                continue;
+            }
             self.exec_statement(stmt, capture.as_deref_mut(), top_level)?;
+
+            if let Some(err_val) = self.thrown.as_ref().cloned() {
+                if let Some((_, trap_body)) = traps.iter().find(|(types, _)| {
+                    types.is_empty() || error_matches_catch_types(&err_val, types)
+                }) {
+                    self.thrown = None;
+                    let prev_under = self.vars.insert("_".into(), err_val.clone());
+                    let prev_loop = std::mem::replace(&mut self.loop_signal, LoopSignal::None);
+                    let trap_res = self.exec_statements(
+                        &trap_body.statements,
+                        capture.as_deref_mut(),
+                        top_level,
+                    );
+                    match prev_under {
+                        Some(old) => {
+                            self.vars.insert("_".into(), old);
+                        }
+                        None => {
+                            self.vars.remove("_");
+                        }
+                    }
+                    let trap_sig = std::mem::replace(&mut self.loop_signal, prev_loop);
+                    trap_res?;
+                    match trap_sig {
+                        LoopSignal::Continue => {
+                            // `continue` inside trap suppresses error and resumes next statement
+                            continue;
+                        }
+                        LoopSignal::Break => {
+                            // `break` inside trap rethrows the error out of this block
+                            self.thrown = Some(err_val);
+                            break;
+                        }
+                        LoopSignal::None => {
+                            // Normal trap completion handles error and continues in PowerShell
+                            continue;
+                        }
+                    }
+                }
+            }
+
             if self.explicit_exit.is_some()
                 || self.terminated
                 || self.return_signal
@@ -751,13 +832,25 @@ impl Executor {
                 regex,
                 wildcard,
                 case_sensitive,
+                file,
                 expr,
                 clauses,
             } => {
-                let target_val = self.eval_expr(expr)?;
-                let items = match target_val {
-                    Value::Array(arr) => arr,
-                    other => vec![other],
+                let items = if *file {
+                    let raw_path = self.eval_expr(expr)?.to_ps_string();
+                    let full = resolve_path(&self.cwd, &raw_path);
+                    let content = std::fs::read_to_string(&full).map_err(|e| {
+                        format!("switch -File failed reading '{}': {}", full.display(), e)
+                    })?;
+                    content
+                        .lines()
+                        .map(|l| Value::String(l.to_string()))
+                        .collect()
+                } else {
+                    match self.eval_expr(expr)? {
+                        Value::Array(arr) => arr,
+                        other => vec![other],
+                    }
                 };
                 let prev_under = self.vars.get("_").cloned();
                 for item in items {
@@ -773,11 +866,27 @@ impl Executor {
                             SwitchPattern::Value(pat_expr) => {
                                 let pval = self.eval_expr(pat_expr)?;
                                 let is_match = if *regex {
-                                    let re = RegexBuilder::new(&pval.to_ps_string())
+                                    let re = match RegexBuilder::new(&pval.to_ps_string())
                                         .case_insensitive(!*case_sensitive)
                                         .build()
-                                        .map_err(|e| format!("switch -Regex error: {}", e))?;
-                                    re.is_match(&item.to_ps_string())
+                                    {
+                                        Ok(r) => r,
+                                        Err(e) => {
+                                            self.thrown = Some(make_typed_error_object(
+                                                "InvalidRegularExpression",
+                                                format!("Invalid regular expression: {}", e),
+                                            ));
+                                            self.last_success = false;
+                                            break;
+                                        }
+                                    };
+                                    let text = item.to_ps_string();
+                                    if let Some(caps) = re.captures(&text) {
+                                        self.populate_regex_matches(&re, &caps);
+                                        true
+                                    } else {
+                                        false
+                                    }
                                 } else if *wildcard {
                                     wildcard_match_case(
                                         &pval.to_ps_string(),
@@ -795,8 +904,16 @@ impl Executor {
                                         capture.as_deref_mut(),
                                         top_level,
                                     )?;
-                                    if self.loop_signal == LoopSignal::Break {
+                                    if matches!(
+                                        self.loop_signal,
+                                        LoopSignal::Break | LoopSignal::Continue
+                                    ) {
+                                        let was_break = self.loop_signal == LoopSignal::Break;
                                         self.loop_signal = LoopSignal::None;
+                                        if was_break {
+                                            break;
+                                        }
+                                        // `continue` in switch moves to the next input item
                                         break;
                                     }
                                     if self.explicit_exit.is_some()
@@ -838,17 +955,19 @@ impl Executor {
                 }
                 Ok(())
             }
+            Statement::Trap { .. } => Ok(()),
             Statement::Try {
                 try_body,
-                catch_body,
+                catches,
                 finally_body,
             } => {
-                if catch_body.is_some() {
+                let has_catches = !catches.is_empty();
+                if has_catches {
                     self.try_depth += 1;
                 }
                 let try_res =
                     self.exec_statements(&try_body.statements, capture.as_deref_mut(), top_level);
-                if catch_body.is_some() {
+                if has_catches {
                     self.try_depth = self.try_depth.saturating_sub(1);
                 }
                 try_res?;
@@ -868,10 +987,13 @@ impl Executor {
                 };
 
                 if let Some(err_val) = err_to_catch {
-                    if let Some(cb) = catch_body {
+                    let matched_catch = catches.iter().find(|c| {
+                        c.types.is_empty() || error_matches_catch_types(&err_val, &c.types)
+                    });
+                    if let Some(cb) = matched_catch {
                         let prev_under = self.vars.insert("_".into(), err_val);
                         let res = self.exec_statements(
-                            &cb.statements,
+                            &cb.body.statements,
                             capture.as_deref_mut(),
                             top_level,
                         );
@@ -885,7 +1007,7 @@ impl Executor {
                         }
                         res?;
                     } else {
-                        // No catch block: re-arm the error so it propagates after `finally`
+                        // No matching catch block: re-arm the error so it propagates after `finally`
                         self.thrown = Some(err_val);
                     }
                 }
@@ -1069,68 +1191,7 @@ impl Executor {
     ) -> Result<(Vec<Value>, Vec<u8>, bool), String> {
         match &elem.kind {
             ElementKind::Assign { target, op, value } => {
-                // Short-circuit `??=` when target is already non-null!
-                if *op == AssignOp::NullCoalesceSet {
-                    let is_null = match target {
-                        AssignTarget::Env(name) => self.resolve_env(name).is_null(),
-                        AssignTarget::Var(name) => self
-                            .vars
-                            .get(&name.to_ascii_lowercase())
-                            .is_none_or(|v| v.is_null()),
-                    };
-                    if !is_null {
-                        return Ok((Vec::new(), Vec::new(), true));
-                    }
-                }
-
-                let rhs_val = match value {
-                    AssignRhs::Expr(e) => self.eval_expr(e)?,
-                    AssignRhs::Pipeline(p) => {
-                        let vals = self.execute_pipeline(p, false)?;
-                        collapse_values(vals)
-                    }
-                };
-                match target {
-                    AssignTarget::Env(name) => {
-                        let key = name.to_ascii_uppercase();
-                        let new_val = match op {
-                            AssignOp::Set | AssignOp::NullCoalesceSet => rhs_val,
-                            AssignOp::AddSet => {
-                                let cur = self.resolve_env(name);
-                                eval_add(&cur, &rhs_val)?
-                            }
-                            AssignOp::SubSet => return Err("'-=' on env var".into()),
-                        };
-                        match new_val {
-                            Value::Null => {
-                                self.env_map.remove(&key);
-                            }
-                            other => {
-                                let s = other.to_ps_string();
-                                if s.is_empty() {
-                                    self.env_map.remove(&key);
-                                } else {
-                                    self.env_map.insert(key, (name.clone(), s));
-                                }
-                            }
-                        }
-                    }
-                    AssignTarget::Var(name) => {
-                        let key = name.to_ascii_lowercase();
-                        let new_val = match op {
-                            AssignOp::Set | AssignOp::NullCoalesceSet => rhs_val,
-                            AssignOp::AddSet => {
-                                let cur = self.vars.get(&key).cloned().unwrap_or(Value::Null);
-                                eval_add(&cur, &rhs_val)?
-                            }
-                            AssignOp::SubSet => {
-                                let cur = self.vars.get(&key).cloned().unwrap_or(Value::Null);
-                                eval_sub(&cur, &rhs_val)?
-                            }
-                        };
-                        self.vars.insert(key, new_val);
-                    }
-                }
+                let _ = self.exec_assign(target, *op, value)?;
                 Ok((Vec::new(), Vec::new(), true))
             }
             ElementKind::Exit { code } => {
@@ -1142,8 +1203,13 @@ impl Executor {
                 Ok((Vec::new(), Vec::new(), exit_code == 0))
             }
             ElementKind::Expr(expr) => {
-                // Standalone `$i++` / `++$i` mutates the variable without emitting to pipeline output!
-                if matches!(expr, Expr::PostfixStep { .. } | Expr::PrefixStep { .. }) {
+                // Standalone `$i++` / `++$i` / `$obj.Prop++` mutates without emitting to pipeline output!
+                if matches!(
+                    expr,
+                    Expr::PostfixStep { .. }
+                        | Expr::PrefixStep { .. }
+                        | Expr::MemberStep { .. }
+                ) {
                     let _ = self.eval_expr(expr)?;
                     return Ok((Vec::new(), Vec::new(), true));
                 }
@@ -1153,15 +1219,35 @@ impl Executor {
                 Ok((stream, Vec::new(), true))
             }
             ElementKind::Command(cmd) => {
-                let expanded_name = self.expand_word(&cmd.name)?;
                 let mut eval_args = Vec::with_capacity(cmd.args.len());
                 for arg in &cmd.args {
                     eval_args.push(self.eval_command_arg(arg)?);
                 }
 
-                // Invoke `& $scriptBlock` natively!
+                // Direct ScriptBlock invocation: `& { ... }` (child scope) or `. { ... }` (dot-source current scope)
+                if let CommandTarget::ScriptBlock(ref sb) = cmd.target {
+                    let vals = if cmd.invoke_mode == InvokeMode::DotSource {
+                        self.call_ps1_script_dot_source(sb, &eval_args, input)?
+                    } else {
+                        self.call_ps1_script(sb, &eval_args, input)?
+                    };
+                    let ok = self.thrown.is_none() && !self.terminated;
+                    return Ok((vals, Vec::new(), ok));
+                }
+
+                let expanded_name = match &cmd.target {
+                    CommandTarget::Word(w) => self.expand_word(w)?,
+                    CommandTarget::Expr(e) => self.eval_expr(e)?,
+                    CommandTarget::ScriptBlock(_) => unreachable!(),
+                };
+
+                // Invoke `& $scriptBlock` or `. $scriptBlock` natively!
                 if let Value::ScriptBlock(sb) = expanded_name {
-                    let vals = self.call_ps1_script(&sb, &eval_args, input)?;
+                    let vals = if cmd.invoke_mode == InvokeMode::DotSource {
+                        self.call_ps1_script_dot_source(&sb, &eval_args, input)?
+                    } else {
+                        self.call_ps1_script(&sb, &eval_args, input)?
+                    };
                     let ok = self.thrown.is_none() && !self.terminated;
                     return Ok((vals, Vec::new(), ok));
                 }
@@ -1197,6 +1283,32 @@ impl Executor {
                         }
                         return Ok((res.values, res.stderr, res.success));
                     }
+                    if builtin == BuiltinKind::InvokeExpression {
+                        let mut code_str: Option<String> = None;
+                        let mut i = 0;
+                        while i < eval_args.len() {
+                            if let Some(s) = eval_args[i].as_str() {
+                                if s.eq_ignore_ascii_case("-command") && i + 1 < eval_args.len() {
+                                    code_str = eval_args[i + 1].as_str();
+                                    i += 2;
+                                    continue;
+                                }
+                            }
+                            if code_str.is_none() {
+                                code_str = eval_args[i].as_str();
+                            }
+                            i += 1;
+                        }
+                        let code = code_str.unwrap_or_default();
+                        let parsed = match parse_script(&code) {
+                            ParseOutcome::Ast(s) => s,
+                            ParseOutcome::Fallback(r) => return Err(r),
+                        };
+                        self.preflight_script(&parsed)?;
+                        let vals = self.call_ps1_script_dot_source(&parsed, &[], input)?;
+                        let ok = self.thrown.is_none() && !self.terminated;
+                        return Ok((vals, Vec::new(), ok));
+                    }
 
                     let overlapped = CoreutilsBridge::is_overlapped_alias(&cmd_name);
                     let eval_raw_flags: Vec<Option<String>> =
@@ -1225,7 +1337,15 @@ impl Executor {
                             self.dir_stack = dir_stack;
 
                             let res = res?;
-                            if !res.success && self.error_action_is_stop() {
+                            let cmd_ea_stop = eval_args.windows(2).any(|w| {
+                                w[0].as_str().is_some_and(|k| {
+                                    k.eq_ignore_ascii_case("-erroraction")
+                                        || k.eq_ignore_ascii_case("-ea")
+                                }) && w[1]
+                                    .as_str()
+                                    .is_some_and(|v| v.eq_ignore_ascii_case("stop"))
+                            });
+                            if !res.success && (self.error_action_is_stop() || cmd_ea_stop) {
                                 self.terminated = true;
                                 self.last_error_msg =
                                     Some(String::from_utf8_lossy(&res.stderr).trim().to_string());
@@ -1301,7 +1421,11 @@ impl Executor {
                     };
                     let ps1_eval_args: Vec<EvalArg> =
                         str_args.into_iter().map(|s| EvalArg::Value(Value::String(s))).collect();
-                    let vals = self.call_ps1_script(&script_ast, &ps1_eval_args, input)?;
+                    let vals = if cmd.invoke_mode == InvokeMode::DotSource {
+                        self.call_ps1_script_dot_source(&script_ast, &ps1_eval_args, input)?
+                    } else {
+                        self.call_ps1_script(&script_ast, &ps1_eval_args, input)?
+                    };
                     let ok = self.thrown.is_none() && !self.terminated;
                     return Ok((vals, Vec::new(), ok));
                 }
@@ -1464,7 +1588,32 @@ impl Executor {
             }
             Expr::ArraySubExpr(script) => {
                 let mut vals = Vec::new();
-                self.exec_statements(&script.statements, Some(&mut vals), false)?;
+                for stmt in &script.statements {
+                    // PowerShell `@($null)` / `@([object[]]$null)` preserves a single `$null` element,
+                    // while `@()` stays empty and `@([void]1)` emits nothing!
+                    if let Statement::Chain(c) = stmt {
+                        if c.rest.is_empty() && c.first.elements.len() == 1 && c.first.elements[0].redirections.is_empty() {
+                            if let ElementKind::Expr(ref e) = c.first.elements[0].kind {
+                                if !matches!(e, Expr::Cast { type_name: CastType::Void, .. }) {
+                                    let v = self.eval_expr(e)?;
+                                    match v {
+                                        Value::Array(items) => vals.extend(items),
+                                        other => vals.push(other),
+                                    }
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                    self.exec_statement(stmt, Some(&mut vals), false)?;
+                    if self.explicit_exit.is_some()
+                        || self.terminated
+                        || self.return_signal
+                        || self.thrown.is_some()
+                    {
+                        break;
+                    }
+                }
                 Ok(Value::Array(vals))
             }
             Expr::SubExpr(script) => {
@@ -1473,6 +1622,16 @@ impl Executor {
                 Ok(collapse_values(vals))
             }
             Expr::Paren(chain) => {
+                // In PowerShell, parenthesized assignment `($a = 1)` both assigns AND evaluates to the assigned value!
+                if chain.rest.is_empty()
+                    && chain.first.elements.len() == 1
+                    && chain.first.elements[0].redirections.is_empty()
+                {
+                    if let ElementKind::Assign { target, op, value } = &chain.first.elements[0].kind
+                    {
+                        return self.exec_assign(target, *op, value);
+                    }
+                }
                 let vals = self.execute_chain(chain, false)?;
                 Ok(collapse_values(vals))
             }
@@ -1484,6 +1643,7 @@ impl Executor {
                 Ok(Value::Hashtable(entries))
             }
             Expr::ScriptBlock(s) => Ok(Value::ScriptBlock(s.clone())),
+            Expr::TypeLiteral(name) => Ok(Value::Type(name.clone())),
             Expr::Cast { type_name, expr } => {
                 let val = self.eval_expr(expr)?;
                 self.cast_value(*type_name, val)
@@ -1551,6 +1711,18 @@ impl Executor {
                     Ok(t.get_property(property))
                 }
             }
+            Expr::DynamicMember {
+                target,
+                property,
+                null_conditional,
+            } => {
+                let t = self.eval_expr(target)?;
+                if *null_conditional && t.is_null() {
+                    return Ok(Value::Null);
+                }
+                let prop_name = self.eval_expr(property)?.to_ps_string();
+                Ok(t.get_property(&prop_name))
+            }
             Expr::Index { target, index } => {
                 let t = self.eval_expr(target)?;
                 let i = self.eval_expr(index)?;
@@ -1595,6 +1767,38 @@ impl Executor {
                 if *null_conditional && t.is_null() {
                     return Ok(Value::Null);
                 }
+                // PowerShell 7 intrinsic collection methods `.Where({ ... })` and `.ForEach({ ... })`
+                if method.eq_ignore_ascii_case("where") {
+                    if let Some(Value::ScriptBlock(sb)) = evaled_args.first() {
+                        let items = match t {
+                            Value::Null => Vec::new(),
+                            Value::Array(a) => a,
+                            other => vec![other],
+                        };
+                        let mut kept = Vec::new();
+                        for item in items {
+                            let res = self.eval_block_with_item(sb, &item)?;
+                            if collapse_values(res).is_truthy() {
+                                kept.push(item);
+                            }
+                        }
+                        return Ok(Value::Array(kept));
+                    }
+                }
+                if method.eq_ignore_ascii_case("foreach") {
+                    if let Some(Value::ScriptBlock(sb)) = evaled_args.first() {
+                        let items = match t {
+                            Value::Null => Vec::new(),
+                            Value::Array(a) => a,
+                            other => vec![other],
+                        };
+                        let mut out = Vec::new();
+                        for item in items {
+                            out.extend(self.eval_block_with_item(sb, &item)?);
+                        }
+                        return Ok(Value::Array(out));
+                    }
+                }
                 methods::invoke_method(&t, method, &evaled_args)
             }
             Expr::PostfixStep { var_name, delta } => {
@@ -1617,6 +1821,25 @@ impl Executor {
                 let next = cur + delta;
                 self.vars.insert(key, Value::Int(next));
                 Ok(Value::Int(next))
+            }
+            Expr::MemberStep {
+                var_name,
+                property,
+                delta,
+                prefix,
+            } => {
+                let key = var_name.to_ascii_lowercase();
+                let cur = self
+                    .vars
+                    .get(&key)
+                    .map(|v| v.get_property(property))
+                    .and_then(|v| v.to_i64())
+                    .unwrap_or(0);
+                let next = cur + delta;
+                if let Some(obj) = self.vars.get_mut(&key) {
+                    set_object_property(obj, property, Value::Int(next));
+                }
+                Ok(Value::Int(if *prefix { next } else { cur }))
             }
             Expr::Binary { op, lhs, rhs } => self.eval_binary(*op, lhs, rhs),
         }
@@ -1663,7 +1886,12 @@ impl Executor {
                 let a = lhs.to_f64().ok_or("invalid LHS for '/'")?;
                 let b = rhs.to_f64().ok_or("invalid RHS for '/'")?;
                 if b == 0.0 {
-                    return Err("division by zero".into());
+                    self.thrown = Some(make_typed_error_object(
+                        "System.DivideByZeroException",
+                        "Attempted to divide by zero.".into(),
+                    ));
+                    self.last_success = false;
+                    return Ok(Value::Null);
                 }
                 let q = a / b;
                 if q.fract() == 0.0 && q.abs() < i64::MAX as f64 {
@@ -1673,7 +1901,15 @@ impl Executor {
                 }
             }
             BinaryOp::Mod => match (lhs.to_i64(), rhs.to_i64()) {
-                (Some(a), Some(b)) if b != 0 => Ok(Value::Int(a % b)),
+                (Some(_), Some(0)) => {
+                    self.thrown = Some(make_typed_error_object(
+                        "System.DivideByZeroException",
+                        "Attempted to divide by zero.".into(),
+                    ));
+                    self.last_success = false;
+                    Ok(Value::Null)
+                }
+                (Some(a), Some(b)) => Ok(Value::Int(a % b)),
                 _ => Err("invalid operands for '%'".into()),
             },
             BinaryOp::BitAnd => match (lhs.to_i64(), rhs.to_i64()) {
@@ -1779,26 +2015,75 @@ impl Executor {
                     ),
                     other => (other.clone(), 0, String::new()),
                 };
-                if matches!(pat_val, Value::ScriptBlock(_)) {
-                    return Err("scriptblock predicate in -split".into());
+
+                // ScriptBlock predicate: `"a::b::c::d" -split { $_ -eq 'b' -or $_ -eq 'C' }, $max`
+                if let Value::ScriptBlock(sb) = pat_val {
+                    let inputs = match lhs {
+                        Value::Array(items) => items,
+                        other => vec![other],
+                    };
+                    let mut out = Vec::new();
+                    for item in inputs {
+                        let s = item.to_ps_string();
+                        if max_substrings == 1 || max_substrings == -1 {
+                            out.push(Value::String(s));
+                            continue;
+                        }
+                        let chars: Vec<char> = s.chars().collect();
+                        let mut match_indices = Vec::new();
+                        for (ci, &ch) in chars.iter().enumerate() {
+                            let ch_val = Value::String(ch.to_string());
+                            let pred_out = self.eval_block_with_item(&sb, &ch_val)?;
+                            if collapse_values(pred_out).is_truthy() {
+                                match_indices.push(ci);
+                            }
+                        }
+                        let selected: &[usize] = if max_substrings > 1 {
+                            let lim = (max_substrings as usize).saturating_sub(1);
+                            &match_indices[..lim.min(match_indices.len())]
+                        } else if max_substrings < -1 {
+                            let lim = (max_substrings.unsigned_abs() as usize).saturating_sub(1);
+                            let start = match_indices.len().saturating_sub(lim);
+                            &match_indices[start..]
+                        } else {
+                            &match_indices[..]
+                        };
+                        let mut last = 0usize;
+                        for &idx in selected {
+                            out.push(Value::String(chars[last..idx].iter().collect()));
+                            last = idx + 1;
+                        }
+                        out.push(Value::String(chars[last..].iter().collect()));
+                    }
+                    return Ok(Value::Array(out));
                 }
+
                 let mut pat = pat_val.to_ps_string();
                 let mut case_insensitive = !cs;
                 let mut ignore_ws = false;
                 let mut multiline = false;
                 let mut singleline = false;
                 let mut simple_match = false;
+                let mut explicit_regex = false;
                 for opt in opts_str.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()) {
                     match opt.to_ascii_lowercase().as_str() {
                         "simplematch" => simple_match = true,
+                        "regexmatch" => explicit_regex = true,
                         "ignorecase" => case_insensitive = true,
                         "casesensitive" => case_insensitive = false,
                         "ignorepatternwhitespace" => ignore_ws = true,
                         "multiline" => multiline = true,
                         "singleline" => singleline = true,
-                        "regexmatch" | "cultureinvariant" => {}
+                        "cultureinvariant" => {}
                         other => return Err(format!("unsupported -split option '{}'", other)),
                     }
+                }
+                if simple_match && (explicit_regex || ignore_ws || multiline || singleline) {
+                    self.thrown = Some(make_error_object(
+                        "SimpleMatch cannot be combined with RegexMatch or regex options".into(),
+                    ));
+                    self.last_success = false;
+                    return Ok(Value::Null);
                 }
                 if simple_match {
                     pat = regex::escape(&pat);
@@ -1825,17 +2110,48 @@ impl Executor {
                 Ok(Value::Array(out))
             }
             BinaryOp::Replace(cs) => {
-                let (pat, repl) = match &rhs {
+                let (pat, repl_val) = match &rhs {
                     Value::Array(arr) => (
                         arr.first().map(|v| v.to_ps_string()).unwrap_or_default(),
-                        arr.get(1).map(|v| v.to_ps_string()).unwrap_or_default(),
+                        arr.get(1).cloned().unwrap_or(Value::String(String::new())),
                     ),
-                    other => (other.to_ps_string(), String::new()),
+                    other => (other.to_ps_string(), Value::String(String::new())),
                 };
                 let re = RegexBuilder::new(&pat)
                     .case_insensitive(!cs)
                     .build()
                     .map_err(|e| format!("invalid -replace regex '{}': {}", pat, e))?;
+
+                // PowerShell 7 ScriptBlock substitution callback: `"ID 000123" -replace "\b0+", { "X" * $_.Value.Length }`
+                if let Value::ScriptBlock(sb) = repl_val {
+                    let mut replace_one = |s: &str| -> Result<String, String> {
+                        let mut result = String::with_capacity(s.len());
+                        let mut last_end = 0usize;
+                        for caps in re.captures_iter(s) {
+                            let m = caps.get(0).unwrap();
+                            result.push_str(&s[last_end..m.start()]);
+                            let match_obj = make_regex_match_object(s, &caps);
+                            let out_vals = self.eval_block_with_item(&sb, &match_obj)?;
+                            let replacement = collapse_values(out_vals).to_ps_string();
+                            result.push_str(&replacement);
+                            last_end = m.end();
+                        }
+                        result.push_str(&s[last_end..]);
+                        Ok(result)
+                    };
+                    return match lhs {
+                        Value::Array(items) => {
+                            let mut out = Vec::with_capacity(items.len());
+                            for item in items {
+                                out.push(Value::String(replace_one(&item.to_ps_string())?));
+                            }
+                            Ok(Value::Array(out))
+                        }
+                        other => Ok(Value::String(replace_one(&other.to_ps_string())?)),
+                    };
+                }
+
+                let repl = repl_val.to_ps_string();
                 match lhs {
                     Value::Array(items) => Ok(Value::Array(
                         items
@@ -1852,6 +2168,28 @@ impl Executor {
                             .into_owned(),
                     )),
                 }
+            }
+            BinaryOp::Is => Ok(Value::Bool(ps_is_type(&lhs, &rhs))),
+            BinaryOp::IsNot => Ok(Value::Bool(!ps_is_type(&lhs, &rhs))),
+            BinaryOp::As => Ok(self.ps_as_type(&lhs, &rhs)),
+            BinaryOp::Match(cs) | BinaryOp::NotMatch(cs) if !matches!(lhs, Value::Array(_)) => {
+                let pat = rhs.to_ps_string();
+                let re = RegexBuilder::new(&pat)
+                    .case_insensitive(!cs)
+                    .build()
+                    .map_err(|e| format!("invalid regex '{}': {}", pat, e))?;
+                let text = lhs.to_ps_string();
+                let hit = if let Some(caps) = re.captures(&text) {
+                    self.populate_regex_matches(&re, &caps);
+                    true
+                } else {
+                    false
+                };
+                Ok(Value::Bool(if matches!(op, BinaryOp::NotMatch(_)) {
+                    !hit
+                } else {
+                    hit
+                }))
             }
             BinaryOp::Contains(cs) | BinaryOp::NotContains(cs) => {
                 let hit = match &lhs {
@@ -2076,6 +2414,10 @@ impl Executor {
                 .to_i64()
                 .map(Value::Int)
                 .ok_or_else(|| format!("cannot cast {:?} to [int]", val)),
+            CastType::Byte => val
+                .to_i64()
+                .map(|n| Value::Int(n & 0xff))
+                .ok_or_else(|| format!("cannot cast {:?} to [byte]", val)),
             CastType::Double => val
                 .to_f64()
                 .map(Value::Float)
@@ -2097,16 +2439,268 @@ impl Executor {
                 Value::Hashtable(entries) => Ok(Value::Object(entries)),
                 other => Ok(other),
             },
-            CastType::Ordered => match val {
+            CastType::Ordered | CastType::Hashtable => match val {
                 Value::Hashtable(entries) | Value::Object(entries) => Ok(Value::Hashtable(entries)),
                 other => Ok(other),
             },
-            CastType::Array => match val {
+            CastType::Array | CastType::ObjectArray => match val {
+                Value::Null => Ok(Value::Null),
                 Value::Array(a) => Ok(Value::Array(a)),
-                Value::Null => Ok(Value::Array(Vec::new())),
                 other => Ok(Value::Array(vec![other])),
             },
+            CastType::IntArray => match val {
+                Value::Null => Ok(Value::Null),
+                Value::Array(items) => {
+                    let mut out = Vec::with_capacity(items.len());
+                    for item in items {
+                        out.push(self.cast_value(CastType::Int, item)?);
+                    }
+                    Ok(Value::Array(out))
+                }
+                other => Ok(Value::Array(vec![self.cast_value(CastType::Int, other)?])),
+            },
+            CastType::StringArray => match val {
+                Value::Null => Ok(Value::Null),
+                Value::Array(items) => Ok(Value::Array(
+                    items
+                        .into_iter()
+                        .map(|v| Value::String(v.to_ps_string()))
+                        .collect(),
+                )),
+                other => Ok(Value::Array(vec![Value::String(other.to_ps_string())])),
+            },
+            CastType::Object => Ok(val),
         }
+    }
+
+    fn exec_assign(
+        &mut self,
+        target: &AssignTarget,
+        op: AssignOp,
+        value: &AssignRhs,
+    ) -> Result<Value, String> {
+        // Short-circuit `??=` when target is already non-null!
+        if op == AssignOp::NullCoalesceSet {
+            let cur_val = match target {
+                AssignTarget::Env(name) => self.resolve_env(name),
+                AssignTarget::Var(name) => self
+                    .vars
+                    .get(&name.to_ascii_lowercase())
+                    .cloned()
+                    .unwrap_or(Value::Null),
+                AssignTarget::Member { var_name, property } => self
+                    .vars
+                    .get(&var_name.to_ascii_lowercase())
+                    .map(|v| v.get_property(property))
+                    .unwrap_or(Value::Null),
+                AssignTarget::Index { var_name, index } => {
+                    let idx = self.eval_expr(index)?;
+                    self.vars
+                        .get(&var_name.to_ascii_lowercase())
+                        .map(|v| v.get_index(&idx))
+                        .unwrap_or(Value::Null)
+                }
+            };
+            if !cur_val.is_null() {
+                return Ok(cur_val);
+            }
+        }
+
+        let rhs_val = match value {
+            AssignRhs::Expr(e) => self.eval_expr(e)?,
+            AssignRhs::Pipeline(p) => {
+                let vals = self.execute_pipeline(p, false)?;
+                collapse_values(vals)
+            }
+            AssignRhs::Statement(stmt) => {
+                let mut vals = Vec::new();
+                self.exec_statement(stmt, Some(&mut vals), false)?;
+                collapse_values(vals)
+            }
+        };
+
+        match target {
+            AssignTarget::Env(name) => {
+                let key = name.to_ascii_uppercase();
+                let new_val = match op {
+                    AssignOp::Set | AssignOp::NullCoalesceSet => rhs_val,
+                    AssignOp::AddSet => {
+                        let cur = self.resolve_env(name);
+                        eval_add(&cur, &rhs_val)?
+                    }
+                    AssignOp::SubSet => return Err("'-=' on env var".into()),
+                };
+                match &new_val {
+                    Value::Null => {
+                        self.env_map.remove(&key);
+                    }
+                    other => {
+                        let s = other.to_ps_string();
+                        if s.is_empty() {
+                            self.env_map.remove(&key);
+                        } else {
+                            self.env_map.insert(key, (name.clone(), s));
+                        }
+                    }
+                }
+                Ok(new_val)
+            }
+            AssignTarget::Var(name) => {
+                let key = name.to_ascii_lowercase();
+                let new_val = match op {
+                    AssignOp::Set | AssignOp::NullCoalesceSet => rhs_val,
+                    AssignOp::AddSet => {
+                        let cur = self.vars.get(&key).cloned().unwrap_or(Value::Null);
+                        eval_add(&cur, &rhs_val)?
+                    }
+                    AssignOp::SubSet => {
+                        let cur = self.vars.get(&key).cloned().unwrap_or(Value::Null);
+                        eval_sub(&cur, &rhs_val)?
+                    }
+                };
+                self.vars.insert(key, new_val.clone());
+                Ok(new_val)
+            }
+            AssignTarget::Member { var_name, property } => {
+                let key = var_name.to_ascii_lowercase();
+                let cur = self
+                    .vars
+                    .get(&key)
+                    .map(|v| v.get_property(property))
+                    .unwrap_or(Value::Null);
+                let new_val = match op {
+                    AssignOp::Set | AssignOp::NullCoalesceSet => rhs_val,
+                    AssignOp::AddSet => eval_add(&cur, &rhs_val)?,
+                    AssignOp::SubSet => eval_sub(&cur, &rhs_val)?,
+                };
+                if let Some(obj) = self.vars.get_mut(&key) {
+                    set_object_property(obj, property, new_val.clone());
+                }
+                Ok(new_val)
+            }
+            AssignTarget::Index { var_name, index } => {
+                let idx_val = self.eval_expr(index)?;
+                let key = var_name.to_ascii_lowercase();
+                let cur = self
+                    .vars
+                    .get(&key)
+                    .map(|v| v.get_index(&idx_val))
+                    .unwrap_or(Value::Null);
+                let new_val = match op {
+                    AssignOp::Set | AssignOp::NullCoalesceSet => rhs_val,
+                    AssignOp::AddSet => eval_add(&cur, &rhs_val)?,
+                    AssignOp::SubSet => eval_sub(&cur, &rhs_val)?,
+                };
+                if let Some(container) = self.vars.get_mut(&key) {
+                    set_container_index(container, &idx_val, new_val.clone());
+                }
+                Ok(new_val)
+            }
+        }
+    }
+
+    /// Populate PowerShell's `$matches` hashtable following .NET regex group numbering:
+    /// `0` = full match, `1..` = unnamed groups in order, named groups stored by name.
+    fn populate_regex_matches(&mut self, re: &regex::Regex, caps: &regex::Captures<'_>) {
+        let mut entries: Vec<(String, Value)> = Vec::new();
+        if let Some(m0) = caps.get(0) {
+            entries.push(("0".into(), Value::String(m0.as_str().to_string())));
+        }
+        let mut unnamed_idx = 1usize;
+        for (i, name_opt) in re.capture_names().enumerate().skip(1) {
+            if let Some(gm) = caps.get(i) {
+                match name_opt {
+                    Some(name) => {
+                        entries.push((name.to_string(), Value::String(gm.as_str().to_string())));
+                    }
+                    None => {
+                        entries.push((
+                            unnamed_idx.to_string(),
+                            Value::String(gm.as_str().to_string()),
+                        ));
+                        unnamed_idx += 1;
+                    }
+                }
+            } else if name_opt.is_none() {
+                unnamed_idx += 1;
+            }
+        }
+        self.vars.insert("matches".into(), Value::Hashtable(entries));
+    }
+
+    fn ps_as_type(&self, val: &Value, type_val: &Value) -> Value {
+        let tname = type_val.to_ps_string().to_ascii_lowercase();
+        match tname.as_str() {
+            "int" | "int32" | "int64" | "long" | "system.int32" | "system.int64" => {
+                val.to_i64().map(Value::Int).unwrap_or(Value::Null)
+            }
+            "double" | "float" | "system.double" => {
+                val.to_f64().map(Value::Float).unwrap_or(Value::Null)
+            }
+            "string" | "system.string" => Value::String(val.to_ps_string()),
+            "bool" | "boolean" | "system.boolean" => Value::Bool(val.is_truthy()),
+            "char" | "system.char" => self.cast_value(CastType::Char, val.clone()).unwrap_or(Value::Null),
+            "hashtable" | "system.collections.hashtable" => match val {
+                Value::Hashtable(e) | Value::Object(e) => Value::Hashtable(e.clone()),
+                _ => Value::Null,
+            },
+            "pscustomobject" | "psobject" | "system.management.automation.pscustomobject" => {
+                match val {
+                    Value::Hashtable(e) | Value::Object(e) => Value::Object(e.clone()),
+                    _ => Value::Null,
+                }
+            }
+            "array" | "object[]" | "system.array" | "system.object[]" => match val {
+                Value::Array(a) => Value::Array(a.clone()),
+                Value::Null => Value::Null,
+                other => Value::Array(vec![other.clone()]),
+            },
+            "datetime" | "system.datetime" => {
+                let s = val.to_ps_string();
+                if s.parse::<jiff::civil::DateTime>().is_ok()
+                    || s.parse::<jiff::civil::Date>().is_ok()
+                    || s.parse::<jiff::Timestamp>().is_ok()
+                {
+                    Value::String(s)
+                } else {
+                    Value::Null
+                }
+            }
+            _ => Value::Null,
+        }
+    }
+
+    /// Execute a script block or `.ps1` in the caller's current scope (dot-sourcing `. { ... }`).
+    fn call_ps1_script_dot_source(
+        &mut self,
+        script: &Script,
+        args: &[EvalArg],
+        input: &[Value],
+    ) -> Result<Vec<Value>, String> {
+        let saved_return = std::mem::replace(&mut self.return_signal, false);
+        let mut out = Vec::new();
+        let start_idx = if let Some(Statement::Param(params)) = script.statements.first() {
+            if let Err(e) = self.bind_params(params, args) {
+                self.return_signal = saved_return;
+                return Err(e);
+            }
+            1
+        } else {
+            if !args.is_empty() {
+                let pos_vals: Vec<Value> = args.iter().map(eval_arg_to_value).collect();
+                self.vars.insert("args".into(), Value::Array(pos_vals));
+            }
+            0
+        };
+
+        if !input.is_empty() {
+            self.vars.insert("input".into(), Value::Array(input.to_vec()));
+        }
+
+        let res = self.exec_statements(&script.statements[start_idx..], Some(&mut out), false);
+        self.return_signal = saved_return;
+        res?;
+        Ok(out)
     }
 
     fn bind_params(&mut self, params: &[ParamDef], args: &[EvalArg]) -> Result<(), String> {
@@ -2349,13 +2943,135 @@ fn ps_regex_split(text: &str, re: &regex::Regex, max_substrings: i64) -> Vec<Str
 }
 
 fn make_error_object(msg: String) -> Value {
+    make_typed_error_object("System.Management.Automation.RuntimeException", msg)
+}
+
+fn make_typed_error_object(type_name: &str, msg: String) -> Value {
     Value::Object(vec![
         ("Message".into(), Value::String(msg.clone())),
+        ("ErrorType".into(), Value::String(type_name.into())),
+        ("FullyQualifiedErrorId".into(), Value::String(type_name.into())),
         (
             "Exception".into(),
-            Value::Object(vec![("Message".into(), Value::String(msg))]),
+            Value::Object(vec![
+                ("Message".into(), Value::String(msg)),
+                ("TypeName".into(), Value::String(type_name.into())),
+            ]),
         ),
     ])
+}
+
+fn error_matches_catch_types(err: &Value, types: &[String]) -> bool {
+    let msg = err.get_property("Message").to_ps_string().to_ascii_lowercase();
+    let etype = err.get_property("ErrorType").to_ps_string().to_ascii_lowercase();
+    let etype_short = etype.rsplit('.').next().unwrap_or(&etype);
+    for t in types {
+        let lower = t.to_ascii_lowercase();
+        let short = lower.rsplit('.').next().unwrap_or(&lower);
+        if matches!(
+            short,
+            "exception" | "systemexception" | "runtimeexception" | "errorrecord" | "object"
+        ) {
+            return true;
+        }
+        if etype == lower || etype_short == short || msg.contains(short) {
+            return true;
+        }
+    }
+    false
+}
+
+fn set_object_property(obj: &mut Value, prop: &str, new_val: Value) {
+    match obj {
+        Value::Object(entries) | Value::Hashtable(entries) => {
+            if let Some((_, slot)) = entries.iter_mut().find(|(k, _)| k.eq_ignore_ascii_case(prop))
+            {
+                *slot = new_val;
+            } else {
+                entries.push((prop.to_string(), new_val));
+            }
+        }
+        _ => {}
+    }
+}
+
+fn set_container_index(container: &mut Value, idx: &Value, new_val: Value) {
+    match container {
+        Value::Hashtable(entries) | Value::Object(entries) => {
+            let key = idx.to_ps_string();
+            if let Some((_, slot)) = entries.iter_mut().find(|(k, _)| k.eq_ignore_ascii_case(&key))
+            {
+                *slot = new_val;
+            } else {
+                entries.push((key, new_val));
+            }
+        }
+        Value::Array(items) => {
+            if let Some(i) = idx.to_i64() {
+                let len = items.len() as i64;
+                let pos = if i < 0 { len + i } else { i };
+                if pos >= 0 && pos < len {
+                    items[pos as usize] = new_val;
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn make_regex_match_object(full_text: &str, caps: &regex::Captures<'_>) -> Value {
+    let m0 = caps.get(0).unwrap();
+    let val_str = m0.as_str().to_string();
+    let char_index = full_text[..m0.start()].chars().count() as i64;
+    let char_len = val_str.encode_utf16().count() as i64;
+    let groups: Vec<Value> = (0..caps.len())
+        .map(|i| {
+            let g_str = caps
+                .get(i)
+                .map(|m| m.as_str().to_string())
+                .unwrap_or_default();
+            let g_len = g_str.encode_utf16().count() as i64;
+            Value::Object(vec![
+                ("Value".into(), Value::String(g_str)),
+                ("Length".into(), Value::Int(g_len)),
+                ("Success".into(), Value::Bool(caps.get(i).is_some())),
+            ])
+        })
+        .collect();
+    Value::Object(vec![
+        ("Value".into(), Value::String(val_str)),
+        ("Index".into(), Value::Int(char_index)),
+        ("Length".into(), Value::Int(char_len)),
+        ("Success".into(), Value::Bool(true)),
+        ("Groups".into(), Value::Array(groups)),
+    ])
+}
+
+fn ps_is_type(val: &Value, type_val: &Value) -> bool {
+    let raw = type_val.to_ps_string().to_ascii_lowercase();
+    let short = raw.rsplit('.').next().unwrap_or(&raw);
+    match short {
+        "object" => !val.is_null(),
+        "int" | "int32" | "int64" | "long" | "byte" | "sbyte" | "int16" | "uint32" | "uint64" => {
+            matches!(val, Value::Int(_))
+        }
+        "double" | "float" | "single" | "decimal" => matches!(val, Value::Float(_)),
+        "string" => matches!(val, Value::String(_)),
+        "char" => matches!(val, Value::String(s) if s.chars().count() == 1),
+        "bool" | "boolean" => matches!(val, Value::Bool(_)),
+        "array" | "object[]" | "int[]" | "int32[]" | "string[]" => matches!(val, Value::Array(_)),
+        "hashtable" | "idictionary" | "ordereddictionary" => matches!(val, Value::Hashtable(_)),
+        "pscustomobject" | "psobject" => matches!(val, Value::Object(_)),
+        "scriptblock" => matches!(val, Value::ScriptBlock(_)),
+        "type" | "runtimetype" => matches!(val, Value::Type(_)),
+        "fileinfo" => matches!(val, Value::FsEntry(e) if !e.is_dir),
+        "directoryinfo" => matches!(val, Value::FsEntry(e) if e.is_dir),
+        "filesysteminfo" => matches!(val, Value::FsEntry(_)),
+        _ => {
+            let (s, f) = val.ps_type_info();
+            s.eq_ignore_ascii_case(short) || f.eq_ignore_ascii_case(&raw)
+        }
+    }
 }
 
 impl ScriptBlockRunner for Executor {

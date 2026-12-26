@@ -109,6 +109,7 @@ impl Parser {
                         "do" => return self.parse_do(),
                         "switch" => return self.parse_switch(),
                         "try" => return self.parse_try(),
+                        "trap" => return self.parse_trap(),
                         "throw" => return self.parse_throw(),
                         "return" => return self.parse_return(),
                         "param" => return Ok(Statement::Param(self.parse_param_block()?)),
@@ -121,7 +122,7 @@ impl Parser {
                             self.pos += 1;
                             return Ok(Statement::Continue);
                         }
-                        "filter" | "class" | "enum" | "using" | "trap" | "." => {
+                        "filter" | "class" | "enum" | "using" => {
                             return Err(format!("keyword '{}' delegated to pwsh", lit));
                         }
                         _ => {}
@@ -290,6 +291,7 @@ impl Parser {
         let mut regex = false;
         let mut wildcard = false;
         let mut case_sensitive = false;
+        let mut file = false;
 
         while let Some(Token::Word(w)) = self.peek() {
             if !w.quoted {
@@ -314,6 +316,11 @@ impl Parser {
                             self.pos += 1;
                             continue;
                         }
+                        "-file" => {
+                            file = true;
+                            self.pos += 1;
+                            continue;
+                        }
                         other if other.starts_with('-') => {
                             return Err(format!("switch parameter '{}'", lit));
                         }
@@ -324,7 +331,11 @@ impl Parser {
             break;
         }
 
-        let expr = self.parse_paren_expr()?;
+        let expr = if file && !matches!(self.peek(), Some(Token::LParen)) {
+            self.parse_postfix()?
+        } else {
+            self.parse_paren_expr()?
+        };
         self.skip_newlines();
         self.expect(Token::LBrace)?;
         self.skip_separators();
@@ -359,6 +370,7 @@ impl Parser {
             regex,
             wildcard,
             case_sensitive,
+            file,
             expr,
             clauses,
         })
@@ -369,29 +381,35 @@ impl Parser {
         self.skip_newlines();
         let try_body = self.parse_braced_script()?;
 
-        let mut catch_body = None;
+        let mut catches = Vec::new();
         let mut finally_body = None;
 
-        self.skip_newlines();
-        if let Some(Token::Word(w)) = self.peek() {
-            if !w.quoted && w.as_simple_literal().is_some_and(|s| s.eq_ignore_ascii_case("catch")) {
-                self.pos += 1;
-                self.skip_newlines();
-                // Skip optional typed catch `[ExceptionType]` list
-                while matches!(self.peek(), Some(Token::LBracket)) {
-                    self.pos += 1;
-                    while !matches!(self.peek(), Some(Token::RBracket) | None) {
-                        self.pos += 1;
-                    }
-                    self.expect(Token::RBracket)?;
-                    self.skip_newlines();
-                    if matches!(self.peek(), Some(Token::Comma)) {
-                        self.pos += 1;
-                        self.skip_newlines();
-                    }
-                }
-                catch_body = Some(self.parse_braced_script()?);
+        loop {
+            self.skip_newlines();
+            let is_catch = matches!(
+                self.peek(),
+                Some(Token::Word(w))
+                    if !w.quoted
+                        && w.as_simple_literal()
+                            .is_some_and(|s| s.eq_ignore_ascii_case("catch"))
+            );
+            if !is_catch {
+                break;
             }
+            self.pos += 1;
+            self.skip_newlines();
+            let mut types = Vec::new();
+            while matches!(self.peek(), Some(Token::LBracket)) {
+                let tname = self.parse_type_name()?;
+                types.push(tname);
+                self.skip_newlines();
+                if matches!(self.peek(), Some(Token::Comma)) {
+                    self.pos += 1;
+                    self.skip_newlines();
+                }
+            }
+            let body = self.parse_braced_script()?;
+            catches.push(CatchClause { types, body });
         }
 
         self.skip_newlines();
@@ -403,15 +421,27 @@ impl Parser {
             }
         }
 
-        if catch_body.is_none() && finally_body.is_none() {
+        if catches.is_empty() && finally_body.is_none() {
             return Err("try statement requires catch or finally block".into());
         }
 
         Ok(Statement::Try {
             try_body,
-            catch_body,
+            catches,
             finally_body,
         })
+    }
+
+    fn parse_trap(&mut self) -> Result<Statement, String> {
+        self.pos += 1; // consume 'trap'
+        self.skip_newlines();
+        let mut types = Vec::new();
+        while matches!(self.peek(), Some(Token::LBracket)) {
+            types.push(self.parse_type_name()?);
+            self.skip_newlines();
+        }
+        let body = self.parse_braced_script()?;
+        Ok(Statement::Trap { types, body })
     }
 
     fn parse_throw(&mut self) -> Result<Statement, String> {
@@ -466,10 +496,11 @@ impl Parser {
             let mut cast: Option<CastType> = None;
             let mut is_switch = false;
 
-            // Optional attributes like `[Parameter(...)]` and type casts like `[int]`, `[switch]`
+            // Optional attributes like `[Parameter(...)]` and type casts like `[int]`, `[switch]`, `[object[]]`
             while matches!(self.peek(), Some(Token::LBracket)) {
+                let save = self.pos;
                 self.pos += 1;
-                let type_word = match self.next() {
+                let _type_word = match self.next() {
                     Some(SpannedToken {
                         kind: Token::Word(w),
                         ..
@@ -495,20 +526,14 @@ impl Parser {
                     self.skip_newlines();
                     continue;
                 }
-                self.expect(Token::RBracket)?;
+                self.pos = save;
+                let full_type = self.parse_type_name()?;
                 self.skip_newlines();
 
-                match type_word.to_ascii_lowercase().as_str() {
-                    "switch" => is_switch = true,
-                    "int" | "int32" | "int64" | "long" => cast = Some(CastType::Int),
-                    "double" | "float" => cast = Some(CastType::Double),
-                    "string" => cast = Some(CastType::String),
-                    "bool" => cast = Some(CastType::Bool),
-                    "pscustomobject" => cast = Some(CastType::PSCustomObject),
-                    "ordered" => cast = Some(CastType::Ordered),
-                    "array" => cast = Some(CastType::Array),
-                    "object" => {}
-                    other => return Err(format!("unsupported type cast '[{}]'", other)),
+                if full_type.eq_ignore_ascii_case("switch") {
+                    is_switch = true;
+                } else if let Some(ct) = resolve_cast_type(&full_type) {
+                    cast = Some(ct);
                 }
             }
 
@@ -725,40 +750,41 @@ impl Parser {
     }
 
     fn parse_element(&mut self) -> Result<PipelineElement, String> {
-        // Assignment: `$x = ...`, `$env:FOO = ...`, `$x += ...`, `$x -= ...`, `$x ??= ...`
-        if let (Some(Token::Word(lhs)), Some(op_tok)) = (self.peek(), self.peek_n(1)) {
-            let assign_op = match op_tok {
-                Token::Assign => Some(AssignOp::Set),
-                Token::AddAssign => Some(AssignOp::AddSet),
-                Token::SubAssign => Some(AssignOp::SubSet),
-                Token::QuestionQuestionAssign => Some(AssignOp::NullCoalesceSet),
-                _ => None,
-            };
-            if let (Some(target), Some(op)) = (extract_assign_target(lhs), assign_op) {
-                self.pos += 2; // consume lhs and op
-                self.skip_newlines();
-                let rhs = if self.starts_expression() {
-                    let checkpoint = self.pos;
-                    let expr = self.parse_expr()?;
-                    // If followed by `|`, parse the whole RHS as a pipeline (e.g. `$x = 1..5 | Measure-Object`)
-                    if matches!(self.peek(), Some(Token::Pipe)) {
-                        self.pos = checkpoint;
-                        AssignRhs::Pipeline(self.parse_pipeline()?)
-                    } else {
-                        AssignRhs::Expr(expr)
-                    }
-                } else {
+        // 1. Variable / env / member / index assignment: `$x = ...`, `$obj.Prop = ...`, `$arr[0] = ...`
+        if let Some((target, op, after_op_pos)) = self.try_parse_assign_lhs() {
+            self.pos = after_op_pos;
+            self.skip_newlines();
+            let starts_control_stmt = matches!(
+                self.peek(),
+                Some(Token::Word(w)) if !w.quoted && w.as_simple_literal().is_some_and(|s| {
+                    let l = s.to_ascii_lowercase();
+                    matches!(l.as_str(), "if" | "for" | "while" | "do" | "switch" | "try")
+                        || (l == "foreach" && matches!(self.peek_n(1), Some(Token::LParen)))
+                })
+            );
+            let rhs = if starts_control_stmt {
+                AssignRhs::Statement(Box::new(self.parse_statement()?))
+            } else if self.starts_expression() {
+                let checkpoint = self.pos;
+                let expr = self.parse_expr()?;
+                // If followed by `|`, parse the whole RHS as a pipeline (e.g. `$x = 1..5 | Measure-Object`)
+                if matches!(self.peek(), Some(Token::Pipe)) {
+                    self.pos = checkpoint;
                     AssignRhs::Pipeline(self.parse_pipeline()?)
-                };
-                return Ok(PipelineElement {
-                    kind: ElementKind::Assign {
-                        target,
-                        op,
-                        value: rhs,
-                    },
-                    redirections: Vec::new(),
-                });
-            }
+                } else {
+                    AssignRhs::Expr(expr)
+                }
+            } else {
+                AssignRhs::Pipeline(self.parse_pipeline()?)
+            };
+            return Ok(PipelineElement {
+                kind: ElementKind::Assign {
+                    target,
+                    op,
+                    value: rhs,
+                },
+                redirections: Vec::new(),
+            });
         }
 
         // `exit [expr]`
@@ -790,20 +816,43 @@ impl Parser {
             });
         }
 
-        // Command mode: optional `&` call operator
-        let call_operator = if matches!(self.peek(), Some(Token::Ampersand)) {
+        // Command mode: optional `&` (call) or `.` (dot-source) invocation operator
+        let invoke_mode = if matches!(self.peek(), Some(Token::Ampersand)) {
             self.pos += 1;
-            true
+            InvokeMode::Call
+        } else if matches!(
+            self.peek(),
+            Some(Token::Word(w)) if !w.quoted && w.as_simple_literal() == Some(".")
+        ) && !self.peek_n(1).is_none_or(|t| {
+            matches!(
+                t,
+                Token::Semi | Token::Newline | Token::Pipe | Token::RParen | Token::RBrace
+            )
+        }) {
+            self.pos += 1;
+            InvokeMode::DotSource
         } else {
-            false
+            InvokeMode::Normal
         };
 
-        let cmd_name = match self.next() {
-            Some(SpannedToken { kind: Token::Word(w), .. }) => w,
-            Some(SpannedToken { kind: Token::Question, .. }) => Word::literal("?"),
-            Some(SpannedToken { kind: Token::Percent, .. }) => Word::literal("%"),
-            Some(tok) => return Err(format!("unexpected command token {:?}", tok.kind)),
-            None => return Err("unexpected end of script".into()),
+        let target = match self.peek() {
+            Some(Token::LBrace) if invoke_mode != InvokeMode::Normal => {
+                CommandTarget::ScriptBlock(self.parse_braced_script()?)
+            }
+            Some(Token::LParen | Token::DollarLParen) if invoke_mode != InvokeMode::Normal => {
+                CommandTarget::Expr(self.parse_postfix()?)
+            }
+            _ => match self.next() {
+                Some(SpannedToken { kind: Token::Word(w), .. }) => CommandTarget::Word(w),
+                Some(SpannedToken { kind: Token::Question, .. }) => {
+                    CommandTarget::Word(Word::literal("?"))
+                }
+                Some(SpannedToken { kind: Token::Percent, .. }) => {
+                    CommandTarget::Word(Word::literal("%"))
+                }
+                Some(tok) => return Err(format!("unexpected command token {:?}", tok.kind)),
+                None => return Err("unexpected end of script".into()),
+            },
         };
 
         let mut args = Vec::new();
@@ -837,12 +886,92 @@ impl Parser {
 
         Ok(PipelineElement {
             kind: ElementKind::Command(CommandNode {
-                call_operator,
-                name: cmd_name,
+                invoke_mode,
+                target,
                 args,
             }),
             redirections,
         })
+    }
+
+    fn try_parse_assign_lhs(&mut self) -> Option<(AssignTarget, AssignOp, usize)> {
+        let save = self.pos;
+        let tok_to_op = |t: &Token| match t {
+            Token::Assign => Some(AssignOp::Set),
+            Token::AddAssign => Some(AssignOp::AddSet),
+            Token::SubAssign => Some(AssignOp::SubSet),
+            Token::QuestionQuestionAssign => Some(AssignOp::NullCoalesceSet),
+            _ => None,
+        };
+
+        let Token::Word(lhs) = self.peek()? else {
+            return None;
+        };
+        let base_target = extract_assign_target(lhs)?;
+
+        // Simple `$x = ...` or `$env:FOO = ...`
+        if let Some(op) = self.peek_n(1).and_then(tok_to_op) {
+            return Some((base_target, op, save + 2));
+        }
+
+        // Member or index assignment on a variable: `$obj.Prop = ...` or `$ht['k'] = ...`
+        if let AssignTarget::Var(var_name) = base_target {
+            if matches!(
+                self.tokens.get(save + 1),
+                Some(SpannedToken { kind: Token::Dot, spaced: false })
+            ) {
+                if let Some(SpannedToken {
+                    kind: Token::Word(prop_w),
+                    ..
+                }) = self.tokens.get(save + 2)
+                {
+                    if !prop_w.quoted {
+                        if let Some(prop) = prop_w.as_simple_literal() {
+                            if let Some(op) = self.peek_n(3).and_then(tok_to_op) {
+                                return Some((
+                                    AssignTarget::Member {
+                                        var_name,
+                                        property: prop.to_string(),
+                                    },
+                                    op,
+                                    save + 4,
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            if matches!(
+                self.tokens.get(save + 1),
+                Some(SpannedToken { kind: Token::LBracket, spaced: false })
+            ) {
+                self.pos = save + 2;
+                let prev = self.allow_comma;
+                self.allow_comma = true;
+                let idx_res = self.parse_expr();
+                self.allow_comma = prev;
+                if let Ok(idx_expr) = idx_res {
+                    if matches!(self.peek(), Some(Token::RBracket)) {
+                        self.pos += 1;
+                        if let Some(op) = self.peek().and_then(tok_to_op) {
+                            let after = self.pos + 1;
+                            self.pos = save;
+                            return Some((
+                                AssignTarget::Index {
+                                    var_name,
+                                    index: idx_expr,
+                                },
+                                op,
+                                after,
+                            ));
+                        }
+                    }
+                }
+                self.pos = save;
+            }
+        }
+
+        None
     }
 
     fn parse_command_arg(&mut self) -> Result<CommandArg, String> {
@@ -854,6 +983,14 @@ impl Parser {
             Some(Token::LParen | Token::DollarLParen | Token::AtLParen | Token::AtLBrace) => {
                 let expr = self.parse_postfix()?;
                 Ok(CommandArg::Expr(expr))
+            }
+            Some(Token::LBracket) => {
+                // Allow type literals (`Should -BeOfType [int]`) or casts (`Write-Output [int]42`) as command args
+                let prev = self.allow_comma;
+                self.allow_comma = false;
+                let expr = self.parse_unary();
+                self.allow_comma = prev;
+                Ok(CommandArg::Expr(expr?))
             }
             Some(Token::Word(_)) => {
                 // If it's a variable/quoted string followed immediately by `.`, `?.`, `[`, or `?[`, parse as Expr!
@@ -1169,22 +1306,48 @@ impl Parser {
             Some(Token::PlusPlus) => {
                 self.pos += 1;
                 let e = self.parse_postfix()?;
-                if let Expr::Var(v) = e {
-                    return Ok(Expr::PrefixStep {
-                        var_name: v,
-                        delta: 1,
-                    });
+                match e {
+                    Expr::Var(v) => {
+                        return Ok(Expr::PrefixStep {
+                            var_name: v,
+                            delta: 1,
+                        });
+                    }
+                    Expr::Member { target, property } => {
+                        if let Expr::Var(v) = *target {
+                            return Ok(Expr::MemberStep {
+                                var_name: v,
+                                property,
+                                delta: 1,
+                                prefix: true,
+                            });
+                        }
+                    }
+                    _ => {}
                 }
                 return Err("prefix '++' requires a variable".into());
             }
             Some(Token::MinusMinus) => {
                 self.pos += 1;
                 let e = self.parse_postfix()?;
-                if let Expr::Var(v) = e {
-                    return Ok(Expr::PrefixStep {
-                        var_name: v,
-                        delta: -1,
-                    });
+                match e {
+                    Expr::Var(v) => {
+                        return Ok(Expr::PrefixStep {
+                            var_name: v,
+                            delta: -1,
+                        });
+                    }
+                    Expr::Member { target, property } => {
+                        if let Expr::Var(v) = *target {
+                            return Ok(Expr::MemberStep {
+                                var_name: v,
+                                property,
+                                delta: -1,
+                                prefix: true,
+                            });
+                        }
+                    }
+                    _ => {}
                 }
                 return Err("prefix '--' requires a variable".into());
             }
@@ -1233,37 +1396,105 @@ impl Parser {
                 });
             }
             Some(Token::LBracket) => {
-                // Type cast like `[int]`, `[string]`, `[bool]`, `[double]`, `[PSCustomObject]`
-                self.pos += 1;
-                let type_word = match self.next() {
-                    Some(SpannedToken { kind: Token::Word(w), .. }) if !w.quoted => {
-                        w.as_simple_literal().unwrap_or("").to_string()
-                    }
-                    _ => return Err("complex type literal '[...]'".into()),
-                };
-                self.expect(Token::RBracket)?;
-                let cast = match type_word.to_ascii_lowercase().as_str() {
-                    "int" | "int32" | "int64" | "long" => CastType::Int,
-                    "double" | "float" => CastType::Double,
-                    "string" => CastType::String,
-                    "bool" => CastType::Bool,
-                    "char" => CastType::Char,
-                    "void" => CastType::Void,
-                    "pscustomobject" => CastType::PSCustomObject,
-                    "ordered" => CastType::Ordered,
-                    "array" => CastType::Array,
-                    other => return Err(format!("unsupported type cast '[{}]'", other)),
-                };
-                let e = self.parse_unary()?;
-                return Ok(Expr::Cast {
-                    type_name: cast,
-                    expr: Box::new(e),
-                });
+                // Type literal (`[int]`, `[object[]]`, `[System.String]`) or type cast (`[int]$x`, `[object[]](1,2)`)
+                let type_word = self.parse_type_name()?;
+                if self.starts_cast_operand() {
+                    let cast = resolve_cast_type(&type_word)
+                        .ok_or_else(|| format!("unsupported type cast '[{}]'", type_word))?;
+                    let e = self.parse_unary()?;
+                    return Ok(Expr::Cast {
+                        type_name: cast,
+                        expr: Box::new(e),
+                    });
+                }
+                return Ok(Expr::TypeLiteral(type_word));
             }
             _ => {}
         }
 
         self.parse_postfix()
+    }
+
+    /// Parse `[TypeName]`, `[Namespace.TypeName]`, `[TypeName[]]`, `[System.Object[]]`.
+    fn parse_type_name(&mut self) -> Result<String, String> {
+        self.expect(Token::LBracket)?;
+        let mut full = String::new();
+        while let Some(tok) = self.peek() {
+            match tok {
+                Token::RBracket => {
+                    self.pos += 1;
+                    if full.is_empty() {
+                        return Err("empty type literal '[]'".into());
+                    }
+                    return Ok(full);
+                }
+                Token::LBracket => {
+                    // Array rank specifier `[]` inside type name, e.g. `[object[]]`, `[int[]]`
+                    self.pos += 1;
+                    self.expect(Token::RBracket)?;
+                    full.push_str("[]");
+                }
+                Token::Dot => {
+                    self.pos += 1;
+                    full.push('.');
+                }
+                Token::Word(w) if !w.quoted => {
+                    let s = w
+                        .as_simple_literal()
+                        .ok_or_else(|| "dynamic type literal '[...]'".to_string())?
+                        .to_string();
+                    self.pos += 1;
+                    full.push_str(&s);
+                }
+                other => return Err(format!("complex type literal token {:?}", other)),
+            }
+        }
+        Err("unterminated type literal '[...]'".into())
+    }
+
+    /// True if the next token after `[Type]` begins a cast target expression (e.g. `[int]$x`, `[object[]](1,2)`).
+    fn starts_cast_operand(&self) -> bool {
+        match self.peek() {
+            Some(
+                Token::LParen
+                | Token::DollarLParen
+                | Token::AtLParen
+                | Token::AtLBrace
+                | Token::LBracket
+                | Token::LBrace
+                | Token::Bang
+                | Token::Plus
+                | Token::PlusPlus
+                | Token::MinusMinus,
+            ) => true,
+            Some(Token::Word(w)) => {
+                if w.quoted {
+                    return true;
+                }
+                if let Some(lit) = w.as_simple_literal() {
+                    let lower = lit.to_ascii_lowercase();
+                    // Binary operators after a type literal like `$x -is [int] -and ...` do NOT start a cast operand
+                    if lower.starts_with('-')
+                        && lower != "-"
+                        && lower != "-not"
+                        && lower != "-bnot"
+                    {
+                        return false;
+                    }
+                    return parse_ps_int(lit).is_some()
+                        || lit.parse::<f64>().is_ok()
+                        || lower == "-"
+                        || lower == "-not"
+                        || lower == "-bnot";
+                }
+                // Variables `$x`, `$env:X`, `$using:X`
+                matches!(
+                    w.parts.first(),
+                    Some(WordPart::Var(_) | WordPart::EnvVar(_) | WordPart::UsingVar(_) | WordPart::SubExpr(_))
+                )
+            }
+            _ => false,
+        }
     }
 
     fn parse_postfix(&mut self) -> Result<Expr, String> {
@@ -1276,72 +1507,14 @@ impl Parser {
                     spaced: false,
                 }) => {
                     self.pos += 1;
-                    let prop = match self.next() {
-                        Some(SpannedToken {
-                            kind: Token::Word(w),
-                            ..
-                        }) if !w.quoted => w
-                            .as_simple_literal()
-                            .ok_or_else(|| "dynamic property access".to_string())?
-                            .to_string(),
-                        _ => return Err("expected property name after '.'".into()),
-                    };
-                    if matches!(
-                        self.peek_spanned(),
-                        Some(SpannedToken {
-                            kind: Token::LParen,
-                            spaced: false
-                        })
-                    ) {
-                        let args = self.parse_method_args()?;
-                        expr = Expr::MethodCall {
-                            target: Box::new(expr),
-                            method: prop,
-                            args,
-                            null_conditional: false,
-                        };
-                    } else {
-                        expr = Expr::Member {
-                            target: Box::new(expr),
-                            property: prop,
-                        };
-                    }
+                    expr = self.parse_member_suffix(expr, false)?;
                 }
                 Some(SpannedToken {
                     kind: Token::QuestionDot,
                     spaced: false,
                 }) => {
                     self.pos += 1;
-                    let prop = match self.next() {
-                        Some(SpannedToken {
-                            kind: Token::Word(w),
-                            ..
-                        }) if !w.quoted => w
-                            .as_simple_literal()
-                            .ok_or_else(|| "dynamic property access".to_string())?
-                            .to_string(),
-                        _ => return Err("expected property name after '?.'".into()),
-                    };
-                    if matches!(
-                        self.peek_spanned(),
-                        Some(SpannedToken {
-                            kind: Token::LParen,
-                            spaced: false
-                        })
-                    ) {
-                        let args = self.parse_method_args()?;
-                        expr = Expr::MethodCall {
-                            target: Box::new(expr),
-                            method: prop,
-                            args,
-                            null_conditional: true,
-                        };
-                    } else {
-                        expr = Expr::NullMember {
-                            target: Box::new(expr),
-                            property: prop,
-                        };
-                    }
+                    expr = self.parse_member_suffix(expr, true)?;
                 }
                 Some(SpannedToken {
                     kind: Token::LBracket,
@@ -1378,36 +1551,127 @@ impl Parser {
                 Some(SpannedToken {
                     kind: Token::PlusPlus,
                     spaced: false,
-                }) => {
-                    if let Expr::Var(v) = expr {
+                }) => match expr {
+                    Expr::Var(v) => {
                         self.pos += 1;
                         expr = Expr::PostfixStep {
                             var_name: v,
                             delta: 1,
                         };
-                    } else {
-                        break;
                     }
-                }
+                    Expr::Member { target, property } if matches!(*target, Expr::Var(_)) => {
+                        let Expr::Var(v) = *target else { unreachable!() };
+                        self.pos += 1;
+                        expr = Expr::MemberStep {
+                            var_name: v,
+                            property,
+                            delta: 1,
+                            prefix: false,
+                        };
+                    }
+                    _ => break,
+                },
                 Some(SpannedToken {
                     kind: Token::MinusMinus,
                     spaced: false,
-                }) => {
-                    if let Expr::Var(v) = expr {
+                }) => match expr {
+                    Expr::Var(v) => {
                         self.pos += 1;
                         expr = Expr::PostfixStep {
                             var_name: v,
                             delta: -1,
                         };
-                    } else {
-                        break;
                     }
-                }
+                    Expr::Member { target, property } if matches!(*target, Expr::Var(_)) => {
+                        let Expr::Var(v) = *target else { unreachable!() };
+                        self.pos += 1;
+                        expr = Expr::MemberStep {
+                            var_name: v,
+                            property,
+                            delta: -1,
+                            prefix: false,
+                        };
+                    }
+                    _ => break,
+                },
                 _ => break,
             }
         }
 
         Ok(expr)
+    }
+
+    fn parse_member_suffix(&mut self, target: Expr, null_conditional: bool) -> Result<Expr, String> {
+        match self.peek() {
+            Some(Token::LParen) => {
+                let prop_expr = self.parse_paren_expr()?;
+                Ok(Expr::DynamicMember {
+                    target: Box::new(target),
+                    property: Box::new(prop_expr),
+                    null_conditional,
+                })
+            }
+            Some(Token::Word(_)) => {
+                let w = match self.next() {
+                    Some(SpannedToken {
+                        kind: Token::Word(w),
+                        ..
+                    }) => w,
+                    _ => unreachable!(),
+                };
+                if !w.quoted {
+                    if let Some(prop) = w.as_simple_literal() {
+                        let prop = prop.to_string();
+                        if matches!(
+                            self.peek_spanned(),
+                            Some(SpannedToken {
+                                kind: Token::LParen,
+                                spaced: false
+                            })
+                        ) {
+                            let args = self.parse_method_args()?;
+                            return Ok(Expr::MethodCall {
+                                target: Box::new(target),
+                                method: prop,
+                                args,
+                                null_conditional,
+                            });
+                        }
+                        return Ok(if null_conditional {
+                            Expr::NullMember {
+                                target: Box::new(target),
+                                property: prop,
+                            }
+                        } else {
+                            Expr::Member {
+                                target: Box::new(target),
+                                property: prop,
+                            }
+                        });
+                    }
+                }
+                // Dynamic property: `$obj.$prop`, `$obj."$prop"`, `$obj.'Prop Name'`
+                let prop_expr = if !w.quoted && w.parts.len() == 1 {
+                    match &w.parts[0] {
+                        WordPart::Var(v) => Expr::Var(v.clone()),
+                        WordPart::EnvVar(e) => Expr::EnvVar(e.clone()),
+                        WordPart::UsingVar(u) => Expr::UsingVar(u.clone()),
+                        _ => Expr::String(w),
+                    }
+                } else {
+                    Expr::String(w)
+                };
+                Ok(Expr::DynamicMember {
+                    target: Box::new(target),
+                    property: Box::new(prop_expr),
+                    null_conditional,
+                })
+            }
+            _ => Err(format!(
+                "expected property name after '{}'",
+                if null_conditional { "?." } else { "." }
+            )),
+        }
     }
 
     fn parse_method_args(&mut self) -> Result<Vec<Expr>, String> {
@@ -1660,6 +1924,32 @@ fn parse_comparison_op(s: &str) -> Option<BinaryOp> {
         "-join" => Some(BinaryOp::Join),
         "-shl" => Some(BinaryOp::Shl),
         "-shr" => Some(BinaryOp::Shr),
+        "-is" => Some(BinaryOp::Is),
+        "-isnot" => Some(BinaryOp::IsNot),
+        "-as" => Some(BinaryOp::As),
+        _ => None,
+    }
+}
+
+fn resolve_cast_type(name: &str) -> Option<CastType> {
+    match name.to_ascii_lowercase().as_str() {
+        "int" | "int32" | "int64" | "long" | "int16" | "short" | "uint16" | "uint32"
+        | "uint64" | "sbyte" | "system.int32" | "system.int64" => Some(CastType::Int),
+        "byte" | "system.byte" => Some(CastType::Byte),
+        "double" | "float" | "single" | "decimal" | "system.double" => Some(CastType::Double),
+        "string" | "system.string" => Some(CastType::String),
+        "bool" | "boolean" | "system.boolean" => Some(CastType::Bool),
+        "char" | "system.char" => Some(CastType::Char),
+        "void" | "system.void" => Some(CastType::Void),
+        "pscustomobject" | "psobject" | "system.management.automation.pscustomobject"
+        | "system.management.automation.psobject" => Some(CastType::PSCustomObject),
+        "ordered" => Some(CastType::Ordered),
+        "hashtable" | "system.collections.hashtable" => Some(CastType::Hashtable),
+        "array" | "system.array" => Some(CastType::Array),
+        "object[]" | "system.object[]" => Some(CastType::ObjectArray),
+        "int[]" | "int32[]" | "int64[]" | "system.int32[]" => Some(CastType::IntArray),
+        "string[]" | "system.string[]" => Some(CastType::StringArray),
+        "object" | "system.object" => Some(CastType::Object),
         _ => None,
     }
 }

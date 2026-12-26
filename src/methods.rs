@@ -31,6 +31,9 @@ pub fn is_supported_method(method: &str) -> bool {
             | "clear"
             | "clone"
             | "tostring"
+            | "gettype"
+            | "where"
+            | "foreach"
     )
 }
 
@@ -85,6 +88,24 @@ pub fn invoke_method(target: &Value, method: &str, args: &[Value]) -> Result<Val
 
     if lower == "tostring" {
         return Ok(Value::String(target.to_ps_string()));
+    }
+    if lower == "gettype" {
+        let (name, full_name) = target.ps_type_info();
+        return Ok(Value::Object(vec![
+            ("Name".into(), Value::String(name.into())),
+            ("FullName".into(), Value::String(full_name.into())),
+            (
+                "BaseType".into(),
+                Value::String(
+                    if matches!(target, Value::Array(_)) {
+                        "System.Array"
+                    } else {
+                        "System.Object"
+                    }
+                    .into(),
+                ),
+            ),
+        ]));
     }
 
     match target {

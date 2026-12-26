@@ -102,6 +102,9 @@ pub enum BuiltinKind {
     JoinString,
     RefreshEnv,
     GetCommand,
+    GetAlias,
+    NewGuid,
+    InvokeExpression,
     // Content
     GetContent,
     SetContent,
@@ -155,6 +158,9 @@ pub fn resolve_builtin(name: &str) -> Option<BuiltinKind> {
         "join-string" => Some(BuiltinKind::JoinString),
         "refreshenv" | "update-environment" => Some(BuiltinKind::RefreshEnv),
         "get-command" | "gcm" => Some(BuiltinKind::GetCommand),
+        "get-alias" | "gal" => Some(BuiltinKind::GetAlias),
+        "new-guid" => Some(BuiltinKind::NewGuid),
+        "invoke-expression" | "iex" => Some(BuiltinKind::InvokeExpression),
         // Content
         "get-content" | "cat" | "gc" | "type" => Some(BuiltinKind::GetContent),
         "set-content" | "sc" => Some(BuiltinKind::SetContent),
@@ -216,7 +222,10 @@ pub fn preflight_builtin(
         | BuiltinKind::OutString
         | BuiltinKind::JoinString
         | BuiltinKind::RefreshEnv
-        | BuiltinKind::GetCommand => core::preflight(kind, raw_args),
+        | BuiltinKind::GetCommand
+        | BuiltinKind::GetAlias
+        | BuiltinKind::NewGuid
+        | BuiltinKind::InvokeExpression => core::preflight(kind, raw_args),
         BuiltinKind::GetContent
         | BuiltinKind::SetContent
         | BuiltinKind::AddContent
@@ -265,8 +274,10 @@ pub fn run_builtin(
         BuiltinKind::WriteOutput
         | BuiltinKind::OutNull
         | BuiltinKind::OutString
-        | BuiltinKind::JoinString => core::run(kind, args, ctx),
-        BuiltinKind::RefreshEnv | BuiltinKind::GetCommand => {
+        | BuiltinKind::JoinString
+        | BuiltinKind::GetAlias
+        | BuiltinKind::NewGuid => core::run(kind, args, ctx),
+        BuiltinKind::RefreshEnv | BuiltinKind::GetCommand | BuiltinKind::InvokeExpression => {
             unreachable!("handled directly by Executor")
         }
         BuiltinKind::GetContent
