@@ -1,0 +1,193 @@
+suite = "tier2_fs"
+
+# --- Location & Path Cmdlets ---
+
+[[cases]]
+id = "location_get_push_pop"
+category = "location"
+command = "Get-Location; Push-Location sub; Get-Location; Pop-Location; pwd"
+mode = "native"
+setup_files = [{ path = "sub/keep.txt", content = "ok" }]
+
+[[cases]]
+id = "join_path_two_and_three"
+category = "path"
+command = "Join-Path 'alpha' 'beta'; Join-Path 'alpha' 'beta' 'gamma.txt'"
+mode = "native"
+
+[[cases]]
+id = "split_path_all_modes"
+category = "path"
+command = "Split-Path 'dir\\sub\\file.rs' -Parent; Split-Path 'dir\\sub\\file.rs' -Leaf; Split-Path 'dir\\sub\\file.rs' -LeafBase; Split-Path 'dir\\sub\\file.rs' -Extension"
+mode = "native"
+
+[[cases]]
+id = "resolve_path_file"
+category = "path"
+command = "Resolve-Path 'sub\\note.txt'"
+mode = "native"
+setup_files = [{ path = "sub/note.txt", content = "hi" }]
+
+# --- Get-ChildItem (ls / dir / gci) ---
+
+[[cases]]
+id = "gci_default_table_exact"
+category = "gci"
+command = "Get-ChildItem"
+mode = "native"
+setup_files = [
+    { path = "a.txt", content = "hello world" },
+    { path = "sub/b.txt", content = "inside" },
+]
+
+[[cases]]
+id = "gci_name_dirs_first_sorted"
+category = "gci"
+command = "Get-ChildItem -Name"
+mode = "native"
+setup_files = [
+    { path = "zeta.txt", content = "z" },
+    { path = "alpha.txt", content = "a" },
+    { path = "dir_b/x.txt", content = "x" },
+    { path = "dir_a/y.txt", content = "y" },
+]
+
+[[cases]]
+id = "gci_recurse_files_and_filter"
+category = "gci"
+command = "Get-ChildItem -Name -Recurse -File -Filter '*.rs'"
+mode = "native"
+setup_files = [
+    { path = "main.rs", content = "fn main() {}" },
+    { path = "readme.md", content = "doc" },
+    { path = "src/lib.rs", content = "pub fn a() {}" },
+    { path = "src/notes.txt", content = "txt" },
+]
+
+[[cases]]
+id = "gci_directories_only_and_depth"
+category = "gci"
+command = "Get-ChildItem -Name -Directory -Depth 1"
+mode = "native"
+setup_files = [
+    { path = "a/b/c/file.txt", content = "deep" },
+    { path = "root.txt", content = "r" },
+]
+
+# --- New-Item / mkdir / Remove-Item / Copy-Item / Move-Item / Rename-Item ---
+
+[[cases]]
+id = "new_item_directory_and_file"
+category = "crud"
+command = "New-Item -ItemType Directory 'mydir' | Out-Null; New-Item -ItemType File -Path 'mydir\\hello.txt' -Value 'created' | Out-Null; Get-Content 'mydir\\hello.txt'"
+mode = "native"
+check_files = ["mydir/hello.txt"]
+
+[[cases]]
+id = "mkdir_alias_creates_nested_dir"
+category = "crud"
+command = "mkdir 'nested\\deep' | Out-Null; Test-Path 'nested\\deep' -PathType Container"
+mode = "native"
+
+[[cases]]
+id = "copy_item_file_and_dir_recurse"
+category = "crud"
+command = "Copy-Item 'src\\a.txt' 'copy_a.txt'; Copy-Item -Recurse 'src' 'dst'; Get-Content 'copy_a.txt'; Get-Content 'dst\\a.txt'"
+mode = "native"
+setup_files = [{ path = "src/a.txt", content = "payload\r\n" }]
+check_files = ["copy_a.txt", "dst/a.txt"]
+
+[[cases]]
+id = "move_and_rename_item"
+category = "crud"
+command = "Move-Item 'old.txt' 'sub\\moved.txt'; Rename-Item 'sub\\moved.txt' 'final.txt'; Get-Content 'sub\\final.txt'"
+mode = "native"
+setup_files = [
+    { path = "old.txt", content = "relocated\r\n" },
+    { path = "sub/keep.txt", content = "k" },
+]
+check_files = ["sub/final.txt"]
+check_missing = ["old.txt", "sub/moved.txt"]
+
+[[cases]]
+id = "remove_item_file_and_recurse_dir"
+category = "crud"
+command = "Remove-Item 'temp.txt'; Remove-Item -Recurse -Force 'trash'; Test-Path 'temp.txt'; Test-Path 'trash'"
+mode = "native"
+setup_files = [
+    { path = "temp.txt", content = "bye" },
+    { path = "trash/nested/file.txt", content = "gone" },
+]
+check_missing = ["temp.txt", "trash"]
+
+# --- Get-Content -TotalCount / -Tail & Clear-Content ---
+
+[[cases]]
+id = "get_content_head_and_tail"
+category = "content"
+command = "Get-Content 'lines.txt' -TotalCount 2; echo '---'; Get-Content 'lines.txt' -Tail 2"
+mode = "native"
+setup_files = [{ path = "lines.txt", content = "L1\r\nL2\r\nL3\r\nL4\r\n" }]
+
+[[cases]]
+id = "clear_content_empties_file"
+category = "content"
+command = "Clear-Content 'wipe.txt'; Get-Content 'wipe.txt'"
+mode = "native"
+setup_files = [{ path = "wipe.txt", content = "secret\r\n" }]
+check_files = ["wipe.txt"]
+
+# --- Select-String (sls) ---
+
+[[cases]]
+id = "select_string_regex_case_insensitive"
+category = "search"
+command = "Select-String -Pattern 'hello' -Path 'doc.txt'"
+mode = "native"
+setup_files = [{ path = "doc.txt", content = "hello world\r\nfoo bar\r\nHELLO again\r\n" }]
+
+[[cases]]
+id = "select_string_case_sensitive"
+category = "search"
+command = "Select-String -Pattern 'HELLO' -CaseSensitive -Path 'doc.txt'"
+mode = "native"
+setup_files = [{ path = "doc.txt", content = "hello world\r\nfoo bar\r\nHELLO again\r\n" }]
+
+[[cases]]
+id = "select_string_simple_match_and_list"
+category = "search"
+command = "Select-String -SimpleMatch -Pattern 'a+b' -Path 'expr.txt'; Select-String -Pattern 'hit' -List -Path 'expr.txt'"
+mode = "native"
+setup_files = [{ path = "expr.txt", content = "x = a+b\r\nhit 1\r\nhit 2\r\n" }]
+
+[[cases]]
+id = "select_string_quiet_true_and_false"
+category = "search"
+command = "Select-String -Pattern 'found' -Quiet -Path 'doc.txt'; Select-String -Pattern 'missing' -Quiet -Path 'doc.txt'"
+mode = "native"
+setup_files = [{ path = "doc.txt", content = "found it\r\n" }]
+
+[[cases]]
+id = "select_string_not_match"
+category = "search"
+command = "Select-String -Pattern '^#' -NotMatch -Path 'cfg.txt'"
+mode = "native"
+setup_files = [{ path = "cfg.txt", content = "# comment\r\nkey=val\r\n# another\r\n" }]
+
+[[cases]]
+id = "select_string_from_pipeline"
+category = "search"
+command = "Get-Content 'doc.txt' | Select-String 'bar|baz'"
+mode = "native"
+setup_files = [{ path = "doc.txt", content = "foo\r\nbar line\r\nbaz line\r\n" }]
+
+[[cases]]
+id = "select_string_wildcard_files"
+category = "search"
+command = "Select-String -Pattern 'TODO' -Path '*.rs'"
+mode = "native"
+setup_files = [
+    { path = "a.rs", content = "// TODO: fix a\r\nfn a() {}\r\n" },
+    { path = "b.rs", content = "fn b() {}\r\n// TODO: fix b\r\n" },
+    { path = "c.txt", content = "// TODO: ignore txt\r\n" },
+]

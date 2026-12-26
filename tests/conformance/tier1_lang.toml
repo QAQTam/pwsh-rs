@@ -1,0 +1,106 @@
+suite = "tier1_lang"
+
+# --- Arithmetic & Precedence ---
+
+[[cases]]
+id = "arithmetic_precedence_and_parens"
+category = "expr"
+command = "1 + 2 * 3; (1 + 2) * 3; 10 - 3 - 2; 17 % 5; 20 / 4"
+mode = "native"
+
+[[cases]]
+id = "string_concat_and_repeat"
+category = "expr"
+command = "'foo' + '-' + 'bar'; 'ab' * 3; 'count=' + 42"
+mode = "native"
+
+[[cases]]
+id = "range_ascending_and_descending"
+category = "expr"
+command = "(1..4) -join ','; (4..1) -join ','"
+mode = "native"
+
+# --- Comparisons, Case Sensitivity & Array Filtering ---
+
+[[cases]]
+id = "comparison_case_insensitive_vs_sensitive"
+category = "ops"
+command = "'Hello' -eq 'hello'; 'Hello' -ceq 'hello'; 'abc' -ne 'ABC'; 'abc' -cne 'ABC'"
+mode = "native"
+
+[[cases]]
+id = "comparison_numeric_and_array_filter"
+category = "ops"
+command = "10 -gt 2; 2 -le 2; (@(1, 2, 3, 4, 5) -gt 3) -join ','"
+mode = "native"
+
+[[cases]]
+id = "like_and_match_operators"
+category = "ops"
+command = "'main.rs' -like '*.rs'; 'main.RS' -clike '*.rs'; 'foo123bar' -match '\\d+'; 'abc' -notmatch '\\d+'"
+mode = "native"
+
+[[cases]]
+id = "contains_and_in_operators"
+category = "ops"
+command = "@('a', 'b', 'c') -contains 'B'; 'b' -in @('a', 'b', 'c'); 'z' -notin @('a', 'b')"
+mode = "native"
+
+[[cases]]
+id = "replace_split_join_operators"
+category = "ops"
+command = "'foo bar baz' -replace 'bar', 'qux'; ('a,b,c' -split ',') -join '|'"
+mode = "native"
+
+[[cases]]
+id = "logical_ternary_and_null_coalesce"
+category = "ops"
+command = "$true -and $false; $false -or $true; !($false); (5 -gt 3) ? 'yes' : 'no'; $null ?? 'default'; 'keep' ?? 'default'"
+mode = "native"
+
+# --- Arrays, Indexing, Hashtables, Subexpressions & String Interpolation ---
+
+[[cases]]
+id = "array_indexing_positive_and_negative"
+category = "data"
+command = "$a = @('first', 'mid', 'last'); $a[0]; $a[-1]; $a.Count"
+mode = "native"
+
+[[cases]]
+id = "hashtable_and_pscustomobject_member_access"
+category = "data"
+command = "$o = [PSCustomObject]@{ Name = 'pwsh-rs'; Stars = 99 }; $o.name; $o['Stars']; \"project=$($o.Name) len=$($o.Name.Length)\""
+mode = "native"
+
+[[cases]]
+id = "type_casts_and_compound_assign"
+category = "data"
+command = "$n = [int]'12'; $n += 8; $n -= 5; $n; [bool]0; [bool]1"
+mode = "native"
+
+[[cases]]
+id = "member_access_on_cmdlet_result"
+category = "data"
+command = "(Resolve-Path 'sub\\a.txt').Path; (Get-Location).Path"
+mode = "native"
+setup_files = [{ path = "sub/a.txt", content = "ok" }]
+
+# --- Control Flow ---
+
+[[cases]]
+id = "if_elseif_else_branches"
+category = "control"
+command = "$x = 2; if ($x -eq 1) { 'one' } elseif ($x -eq 2) { 'two' } else { 'other' }"
+mode = "native"
+
+[[cases]]
+id = "foreach_loop_with_break_and_continue"
+category = "control"
+command = "foreach ($i in 1..6) { if ($i -eq 2) { continue }; if ($i -eq 5) { break }; $i * 10 }"
+mode = "native"
+
+[[cases]]
+id = "while_loop_accumulator"
+category = "control"
+command = "$i = 1; $sum = 0; while ($i -le 5) { $sum += $i; $i += 1 }; $sum"
+mode = "native"

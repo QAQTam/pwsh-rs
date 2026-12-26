@@ -1,0 +1,475 @@
+use std::cmp::Ordering;
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+
+/// Structured filesystem item (corresponds to System.IO.FileInfo / DirectoryInfo).
+#[derive(Debug, Clone)]
+pub struct FsEntry {
+    pub path: PathBuf,
+    pub parent: PathBuf,
+    pub rel_name: String,
+    pub file_name: String,
+    pub is_dir: bool,
+    pub len: u64,
+    pub mtime: SystemTime,
+}
+
+/// Structured Select-String match result (corresponds to Microsoft.PowerShell.Commands.MatchInfo).
+#[derive(Debug, Clone)]
+pub struct MatchInfo {
+    pub path: Option<String>,
+    pub line_number: usize,
+    pub line: String,
+}
+
+impl MatchInfo {
+    pub fn display_line(&self) -> String {
+        match &self.path {
+            Some(p) => format!("{}:{}:{}", p, self.line_number, self.line),
+            None => self.line.clone(),
+        }
+    }
+}
+
+/// Core PowerShell-rs dynamic value carried through expressions and object pipelines.
+#[derive(Debug, Clone)]
+pub enum Value {
+    Null,
+    Bool(bool),
+    Int(i64),
+    Float(f64),
+    String(String),
+    Array(Vec<Value>),
+    /// Ordered key-value map for PSCustomObject / Select-Object / ConvertFrom-Json objects.
+    Object(Vec<(String, Value)>),
+    /// Hashtable (`@{ k = v }`), supports `['key']` indexing in PowerShell unlike PSCustomObject.
+    Hashtable(Vec<(String, Value)>),
+    FsEntry(FsEntry),
+    PathInfo(String),
+    MatchInfo(MatchInfo),
+    /// Raw stdout bytes from external native processes (preserved faithfully without re-formatting).
+    RawBytes(Vec<u8>),
+}
+
+impl Value {
+    pub fn is_null(&self) -> bool {
+        matches!(self, Value::Null)
+    }
+
+    pub fn is_numeric(&self) -> bool {
+        matches!(self, Value::Int(_) | Value::Float(_))
+    }
+
+    /// PowerShell truthiness rules (`LanguagePrimitives.IsTrue`).
+    pub fn is_truthy(&self) -> bool {
+        match self {
+            Value::Null => false,
+            Value::Bool(b) => *b,
+            Value::Int(n) => *n != 0,
+            Value::Float(f) => *f != 0.0 && !f.is_nan(),
+            Value::String(s) => !s.is_empty(),
+            Value::Array(items) => match items.len() {
+                0 => false,
+                1 => items[0].is_truthy(),
+                _ => true,
+            },
+            Value::Object(_)
+            | Value::Hashtable(_)
+            | Value::FsEntry(_)
+            | Value::PathInfo(_)
+            | Value::MatchInfo(_) => true,
+            Value::RawBytes(b) => !b.is_empty(),
+        }
+    }
+
+    pub fn to_i64(&self) -> Option<i64> {
+        match self {
+            Value::Null => Some(0),
+            Value::Bool(b) => Some(if *b { 1 } else { 0 }),
+            Value::Int(n) => Some(*n),
+            Value::Float(f) => Some(*f as i64),
+            Value::String(s) => {
+                let t = s.trim();
+                if t.is_empty() {
+                    Some(0)
+                } else if let Ok(n) = t.parse::<i64>() {
+                    Some(n)
+                } else {
+                    t.parse::<f64>().ok().map(|f| f.round() as i64)
+                }
+            }
+            _ => None,
+        }
+    }
+
+    pub fn to_f64(&self) -> Option<f64> {
+        match self {
+            Value::Null => Some(0.0),
+            Value::Bool(b) => Some(if *b { 1.0 } else { 0.0 }),
+            Value::Int(n) => Some(*n as f64),
+            Value::Float(f) => Some(*f),
+            Value::String(s) => {
+                let t = s.trim();
+                if t.is_empty() {
+                    Some(0.0)
+                } else {
+                    t.parse::<f64>().ok()
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Convert to PowerShell string representation (used in string interpolation, Write-Output, etc.).
+    pub fn to_ps_string(&self) -> String {
+        match self {
+            Value::Null => String::new(),
+            Value::Bool(true) => "True".into(),
+            Value::Bool(false) => "False".into(),
+            Value::Int(n) => n.to_string(),
+            Value::Float(f) => format_ps_float(*f),
+            Value::String(s) => s.clone(),
+            Value::Array(items) => items
+                .iter()
+                .map(|v| v.to_ps_string())
+                .collect::<Vec<_>>()
+                .join(" "),
+            Value::Object(entries) | Value::Hashtable(entries) => {
+                let inner = entries
+                    .iter()
+                    .map(|(k, v)| format!("{}={}", k, v.to_ps_string()))
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                format!("@{{{}}}", inner)
+            }
+            Value::FsEntry(e) => e.path.to_string_lossy().into_owned(),
+            Value::PathInfo(p) => p.clone(),
+            Value::MatchInfo(m) => m.display_line(),
+            Value::RawBytes(b) => String::from_utf8_lossy(b).into_owned(),
+        }
+    }
+
+    /// Case-insensitive property lookup matching PowerShell object semantics.
+    pub fn get_property(&self, prop: &str) -> Value {
+        let lower = prop.to_ascii_lowercase();
+        match self {
+            Value::Null => Value::Null,
+            Value::String(s) => match lower.as_str() {
+                "length" => Value::Int(s.encode_utf16().count() as i64),
+                _ => Value::Null,
+            },
+            Value::Array(items) => match lower.as_str() {
+                "count" | "length" => Value::Int(items.len() as i64),
+                _ => {
+                    // PowerShell member-access enumeration: `$array.Prop` maps over elements!
+                    let mut out = Vec::new();
+                    for item in items {
+                        let v = item.get_property(prop);
+                        if !v.is_null() {
+                            out.push(v);
+                        }
+                    }
+                    match out.len() {
+                        0 => Value::Null,
+                        1 => out.into_iter().next().unwrap(),
+                        _ => Value::Array(out),
+                    }
+                }
+            },
+            Value::Object(entries) | Value::Hashtable(entries) => {
+                if let Some((_, v)) = entries
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(prop))
+                {
+                    return v.clone();
+                }
+                if lower == "count" {
+                    return Value::Int(entries.len() as i64);
+                }
+                if lower == "keys" {
+                    return Value::Array(
+                        entries
+                            .iter()
+                            .map(|(k, _)| Value::String(k.clone()))
+                            .collect(),
+                    );
+                }
+                if lower == "values" {
+                    return Value::Array(entries.iter().map(|(_, v)| v.clone()).collect());
+                }
+                Value::Null
+            }
+            Value::FsEntry(e) => match lower.as_str() {
+                "name" => Value::String(e.file_name.clone()),
+                "fullname" => Value::String(e.path.to_string_lossy().into_owned()),
+                "length" => {
+                    if e.is_dir {
+                        Value::Null
+                    } else {
+                        Value::Int(e.len as i64)
+                    }
+                }
+                "extension" => Value::String(
+                    e.path
+                        .extension()
+                        .map(|x| format!(".{}", x.to_string_lossy()))
+                        .unwrap_or_default(),
+                ),
+                "basename" => Value::String(
+                    e.path
+                        .file_stem()
+                        .map(|x| x.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| e.file_name.clone()),
+                ),
+                "psiscontainer" => Value::Bool(e.is_dir),
+                "directoryname" => Value::String(e.parent.to_string_lossy().into_owned()),
+                "mode" => Value::String(crate::platform::format_pwsh_mode(&e.path)),
+                _ => Value::Null,
+            },
+            Value::PathInfo(p) => match lower.as_str() {
+                "path" | "providerpath" => Value::String(p.clone()),
+                _ => Value::Null,
+            },
+            Value::MatchInfo(m) => match lower.as_str() {
+                "line" => Value::String(m.line.clone()),
+                "linenumber" => Value::Int(m.line_number as i64),
+                "path" => Value::String(m.path.clone().unwrap_or_else(|| "InputStream".into())),
+                "filename" => {
+                    let fname = m
+                        .path
+                        .as_deref()
+                        .and_then(|p| Path::new(p).file_name())
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "InputStream".into());
+                    Value::String(fname)
+                }
+                _ => Value::Null,
+            },
+            _ => Value::Null,
+        }
+    }
+
+    /// Index access `$val[idx]` with PowerShell negative index support.
+    pub fn get_index(&self, idx: &Value) -> Value {
+        match self {
+            Value::Array(items) => {
+                let Some(i) = idx.to_i64() else {
+                    return Value::Null;
+                };
+                let len = items.len() as i64;
+                let pos = if i < 0 { len + i } else { i };
+                if pos >= 0 && pos < len {
+                    items[pos as usize].clone()
+                } else {
+                    Value::Null
+                }
+            }
+            Value::String(s) => {
+                let Some(i) = idx.to_i64() else {
+                    return Value::Null;
+                };
+                let chars: Vec<char> = s.chars().collect();
+                let len = chars.len() as i64;
+                let pos = if i < 0 { len + i } else { i };
+                if pos >= 0 && pos < len {
+                    Value::String(chars[pos as usize].to_string())
+                } else {
+                    Value::Null
+                }
+            }
+            Value::Hashtable(_) => {
+                let key = idx.to_ps_string();
+                self.get_property(&key)
+            }
+            _ => Value::Null,
+        }
+    }
+
+    /// Convert to `serde_json::Value` respecting PowerShell `-Depth` truncation.
+    pub fn to_json_value(&self, depth: usize) -> serde_json::Value {
+        match self {
+            Value::Null => serde_json::Value::Null,
+            Value::Bool(b) => serde_json::Value::Bool(*b),
+            Value::Int(n) => serde_json::Value::Number((*n).into()),
+            Value::Float(f) => serde_json::Number::from_f64(*f)
+                .map(serde_json::Value::Number)
+                .unwrap_or(serde_json::Value::Null),
+            Value::String(s) => serde_json::Value::String(s.clone()),
+            Value::Array(items) => {
+                if depth == 0 {
+                    serde_json::Value::String(self.to_ps_string())
+                } else {
+                    serde_json::Value::Array(
+                        items.iter().map(|v| v.to_json_value(depth - 1)).collect(),
+                    )
+                }
+            }
+            Value::Object(entries) | Value::Hashtable(entries) => {
+                if depth == 0 {
+                    serde_json::Value::String(self.to_ps_string())
+                } else {
+                    let mut map = serde_json::Map::new();
+                    for (k, v) in entries {
+                        map.insert(k.clone(), v.to_json_value(depth - 1));
+                    }
+                    serde_json::Value::Object(map)
+                }
+            }
+            Value::FsEntry(e) => {
+                if depth == 0 {
+                    serde_json::Value::String(e.path.to_string_lossy().into_owned())
+                } else {
+                    let mut map = serde_json::Map::new();
+                    map.insert("Name".into(), serde_json::Value::String(e.file_name.clone()));
+                    map.insert(
+                        "FullName".into(),
+                        serde_json::Value::String(e.path.to_string_lossy().into_owned()),
+                    );
+                    if !e.is_dir {
+                        map.insert("Length".into(), serde_json::Value::Number(e.len.into()));
+                    }
+                    serde_json::Value::Object(map)
+                }
+            }
+            Value::PathInfo(p) => {
+                if depth == 0 {
+                    serde_json::Value::String(p.clone())
+                } else {
+                    let mut map = serde_json::Map::new();
+                    map.insert("Path".into(), serde_json::Value::String(p.clone()));
+                    serde_json::Value::Object(map)
+                }
+            }
+            Value::MatchInfo(m) => {
+                if depth == 0 {
+                    serde_json::Value::String(m.display_line())
+                } else {
+                    let mut map = serde_json::Map::new();
+                    map.insert("Line".into(), serde_json::Value::String(m.line.clone()));
+                    map.insert(
+                        "LineNumber".into(),
+                        serde_json::Value::Number((m.line_number as u64).into()),
+                    );
+                    map.insert(
+                        "Path".into(),
+                        serde_json::Value::String(
+                            m.path.clone().unwrap_or_else(|| "InputStream".into()),
+                        ),
+                    );
+                    serde_json::Value::Object(map)
+                }
+            }
+            Value::RawBytes(b) => {
+                serde_json::Value::String(String::from_utf8_lossy(b).into_owned())
+            }
+        }
+    }
+
+    pub fn from_json_value(j: serde_json::Value) -> Value {
+        match j {
+            serde_json::Value::Null => Value::Null,
+            serde_json::Value::Bool(b) => Value::Bool(b),
+            serde_json::Value::Number(n) => {
+                if let Some(i) = n.as_i64() {
+                    Value::Int(i)
+                } else if let Some(f) = n.as_f64() {
+                    Value::Float(f)
+                } else {
+                    Value::String(n.to_string())
+                }
+            }
+            serde_json::Value::String(s) => Value::String(s),
+            serde_json::Value::Array(arr) => {
+                Value::Array(arr.into_iter().map(Value::from_json_value).collect())
+            }
+            serde_json::Value::Object(map) => Value::Object(
+                map.into_iter()
+                    .map(|(k, v)| (k, Value::from_json_value(v)))
+                    .collect(),
+            ),
+        }
+    }
+}
+
+pub fn format_ps_float(f: f64) -> String {
+    if f.fract() == 0.0 && f.is_finite() && f.abs() < 1e15 {
+        format!("{}", f as i64)
+    } else {
+        f.to_string()
+    }
+}
+
+/// Compare two Values following PowerShell rules (LHS drives coercion; strings case-insensitive by default).
+pub fn ps_compare(lhs: &Value, rhs: &Value, case_sensitive: bool) -> Option<Ordering> {
+    match (lhs, rhs) {
+        (Value::Null, Value::Null) => Some(Ordering::Equal),
+        (Value::Null, _) => Some(Ordering::Less),
+        (_, Value::Null) => Some(Ordering::Greater),
+        (Value::Bool(a), Value::Bool(b)) => Some(a.cmp(b)),
+        (Value::Int(a), Value::Int(b)) => Some(a.cmp(b)),
+        (Value::Int(a), Value::Float(b)) => (*a as f64).partial_cmp(b),
+        (Value::Float(a), Value::Int(b)) => a.partial_cmp(&(*b as f64)),
+        (Value::Float(a), Value::Float(b)) => a.partial_cmp(b),
+        (Value::Int(a), _) => rhs.to_f64().and_then(|b| (*a as f64).partial_cmp(&b)),
+        (Value::Float(a), _) => rhs.to_f64().and_then(|b| a.partial_cmp(&b)),
+        (Value::String(a), _) => {
+            let b = rhs.to_ps_string();
+            if case_sensitive {
+                Some(a.cmp(&b))
+            } else {
+                Some(a.to_lowercase().cmp(&b.to_lowercase()))
+            }
+        }
+        _ => {
+            let a = lhs.to_ps_string();
+            let b = rhs.to_ps_string();
+            if case_sensitive {
+                Some(a.cmp(&b))
+            } else {
+                Some(a.to_lowercase().cmp(&b.to_lowercase()))
+            }
+        }
+    }
+}
+
+pub fn ps_equals(lhs: &Value, rhs: &Value, case_sensitive: bool) -> bool {
+    match (lhs, rhs) {
+        (Value::Null, Value::Null) => true,
+        (Value::Null, _) | (_, Value::Null) => false,
+        (Value::Bool(a), b) => *a == b.is_truthy(),
+        _ => ps_compare(lhs, rhs, case_sensitive) == Some(Ordering::Equal),
+    }
+}
+
+/// Expand top-level arrays when streaming into a PowerShell pipeline (PowerShell auto-enumeration).
+pub fn flatten_into_stream(val: Value, stream: &mut Vec<Value>) {
+    match val {
+        Value::Null => {}
+        Value::Array(items) => {
+            for item in items {
+                stream.push(item);
+            }
+        }
+        other => stream.push(other),
+    }
+}
+
+pub fn make_fs_entry(path: &Path, root: &Path) -> Option<FsEntry> {
+    let meta = std::fs::metadata(path).ok()?;
+    let file_name = path.file_name()?.to_string_lossy().into_owned();
+    let rel_name = path
+        .strip_prefix(root)
+        .map(|r| r.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| file_name.clone());
+    let parent = path.parent().unwrap_or(root).to_path_buf();
+    let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+    Some(FsEntry {
+        path: path.to_path_buf(),
+        parent,
+        rel_name,
+        file_name,
+        is_dir: meta.is_dir(),
+        len: meta.len(),
+        mtime,
+    })
+}

@@ -1,0 +1,194 @@
+suite = "tier0_core"
+
+# --- CLI & Startup compatibility ---
+
+[[cases]]
+id = "cli_short_flags_nop_c"
+category = "cli"
+args = ["-nop", "-noni", "-c", "Write-Output 'hello-short'"]
+mode = "native"
+
+[[cases]]
+id = "cli_encoded_command"
+category = "cli"
+# UTF-16LE base64 of: echo encoded-ok
+args = ["-NoProfile", "-EncodedCommand", "ZQBjAGgAbwAgAGUAbgBjAG8AZABlAGQALQBvAGsA"]
+mode = "native"
+
+[[cases]]
+id = "cli_explicit_exit_code"
+category = "cli"
+command = "exit 42"
+mode = "native"
+expected_exit = 42
+
+[[cases]]
+id = "cli_comment_and_multiline"
+category = "cli"
+command = """
+# leading comment
+echo line1
+echo line2 # trailing comment
+"""
+mode = "native"
+
+# --- Expressions, quotes & variables ---
+
+[[cases]]
+id = "quotes_single_vs_double"
+category = "vars"
+command = "$x = 'world'; echo 'hello $x'; echo \"hello $x\""
+mode = "native"
+
+[[cases]]
+id = "env_set_read_and_propagate_to_native"
+category = "env"
+command = "$env:PWSH_RS_DEMO = 'agent_fast'; cmd.exe /d /c echo %PWSH_RS_DEMO%"
+mode = "native"
+
+[[cases]]
+id = "env_clear_with_null"
+category = "env"
+command = "$env:PWSH_RS_TMP = 'abc'; $env:PWSH_RS_TMP = $null; $env:PWSH_RS_TMP"
+mode = "native"
+
+[[cases]]
+id = "automatic_lastexitcode_and_dollar_question"
+category = "vars"
+command = "cmd.exe /d /c exit 7; echo $LASTEXITCODE; echo $?; cmd.exe /d /c exit 0; echo $LASTEXITCODE; echo $?"
+mode = "native"
+
+# --- Pipeline chain operators (&& and ||), adapted from PipelineChainOperator.Tests.ps1 ---
+
+[[cases]]
+id = "chain_and_success"
+category = "chain"
+command = "cmd.exe /d /c exit 0 && echo ran_after_and"
+mode = "native"
+
+[[cases]]
+id = "chain_and_short_circuit"
+category = "chain"
+command = "cmd.exe /d /c exit 1 && echo should_not_run"
+mode = "native"
+
+[[cases]]
+id = "chain_or_runs_on_failure"
+category = "chain"
+command = "cmd.exe /d /c exit 1 || echo recovered_after_or"
+mode = "native"
+
+[[cases]]
+id = "chain_or_short_circuit"
+category = "chain"
+command = "cmd.exe /d /c exit 0 || echo should_not_run"
+mode = "native"
+
+[[cases]]
+id = "chain_three_stage_left_assoc"
+category = "chain"
+command = "echo A && cmd.exe /d /c exit 2 || echo B"
+mode = "native"
+
+[[cases]]
+id = "chain_expr_and_native"
+category = "chain"
+command = "\"hi\" && cmd.exe /d /c echo ok"
+mode = "native"
+
+[[cases]]
+id = "chain_call_operator_native"
+category = "chain"
+command = "& \"cmd.exe\" /d /c echo via_call_op"
+mode = "native"
+
+# --- Redirections, adapted from RedirectionOperator.Tests.ps1 ---
+
+[[cases]]
+id = "redir_utf8_no_bom_file"
+category = "redirection"
+command = "\"abc\" > out.txt"
+mode = "native"
+check_files = ["out.txt"]
+
+[[cases]]
+id = "redir_append_file"
+category = "redirection"
+command = "echo first > log.txt; echo second >> log.txt"
+mode = "native"
+check_files = ["log.txt"]
+
+[[cases]]
+id = "redir_to_null"
+category = "redirection"
+command = "echo hidden > $null; echo visible"
+mode = "native"
+
+[[cases]]
+id = "redir_merge_stderr_to_stdout"
+category = "redirection"
+command = "cmd.exe /d /c \"echo out_msg & echo err_msg 1>&2\" 2>&1"
+mode = "native"
+
+[[cases]]
+id = "redir_discard_stderr_to_null"
+category = "redirection"
+command = "cmd.exe /d /c \"echo keep_out & echo drop_err 1>&2\" 2>$null"
+mode = "native"
+
+[[cases]]
+id = "redir_before_out_null"
+category = "redirection"
+command = "\"some text\" > out.txt | Out-Null; Get-Content out.txt"
+mode = "native"
+check_files = ["out.txt"]
+
+# --- Core Tier 0 Builtins & Native Pipelines ---
+
+[[cases]]
+id = "builtin_cd_and_native_pwd"
+category = "builtin"
+command = "cd sub && Get-Content note.txt"
+mode = "native"
+setup_files = [{ path = "sub/note.txt", content = "inside-sub\r\n" }]
+
+[[cases]]
+id = "builtin_test_path_leaf_and_container"
+category = "builtin"
+command = "Test-Path sub/note.txt -PathType Leaf; Test-Path sub -PathType Container; Test-Path missing.txt"
+mode = "native"
+setup_files = [{ path = "sub/note.txt", content = "hi" }]
+
+[[cases]]
+id = "builtin_set_add_get_content"
+category = "builtin"
+command = "Set-Content data.txt 'line1'; Add-Content data.txt 'line2'; Get-Content data.txt"
+mode = "native"
+check_files = ["data.txt"]
+
+[[cases]]
+id = "pipeline_builtin_to_native_findstr"
+category = "native"
+command = "Get-Content items.txt | findstr /C:beta"
+mode = "native"
+setup_files = [{ path = "items.txt", content = "alpha\r\nbeta\r\ngamma\r\n" }]
+
+# --- Transparent Fallback verification ---
+
+[[cases]]
+id = "fallback_dotnet_static_method"
+category = "fallback"
+command = "[System.Math]::Sqrt(81)"
+mode = "fallback"
+
+[[cases]]
+id = "fallback_unknown_cmdlet"
+category = "fallback"
+command = "(Get-Date -Year 2026 -Month 1 -Day 1).Year"
+mode = "fallback"
+
+[[cases]]
+id = "fallback_class_definition"
+category = "fallback"
+command = "class Box { [int]$V = 7 }; ([Box]::new()).V"
+mode = "fallback"

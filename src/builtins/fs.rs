@@ -1,0 +1,989 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use crate::platform;
+use crate::value::{FsEntry, Value, make_fs_entry};
+
+use super::{
+    BuiltinContext, BuiltinKind, BuiltinResult, EvalArg, eol, flatten_eval_strings, is_param,
+    resolve_path, strip_verbatim_prefix, wildcard_match,
+};
+
+pub fn preflight(
+    kind: BuiltinKind,
+    invoker_name: &str,
+    raw_args: &[Option<String>],
+) -> Result<(), String> {
+    let str_args: Vec<String> = raw_args
+        .iter()
+        .map(|o| o.clone().unwrap_or_else(|| "<expr>".into()))
+        .collect();
+    let args = &str_args;
+
+    match kind {
+        BuiltinKind::GetLocation => {
+            if !args.is_empty() {
+                return Err("Get-Location with parameters".into());
+            }
+            Ok(())
+        }
+        BuiltinKind::SetLocation => {
+            if args.len() > 1 {
+                if args.len() == 2 && is_param(&args[0], &["-path", "-literalpath"]) {
+                    return Ok(());
+                }
+                return Err("Set-Location with flags/multiple args".into());
+            }
+            if let Some(a) = args.first() {
+                if a.starts_with('-') {
+                    return Err(format!("Set-Location parameter '{}'", a));
+                }
+            }
+            Ok(())
+        }
+        BuiltinKind::PushLocation => {
+            if args.len() > 1 {
+                if args.len() == 2 && is_param(&args[0], &["-path", "-literalpath"]) {
+                    return Ok(());
+                }
+                return Err("Push-Location with flags/multiple args".into());
+            }
+            if let Some(a) = args.first() {
+                if a.starts_with('-') {
+                    return Err(format!("Push-Location parameter '{}'", a));
+                }
+            }
+            Ok(())
+        }
+        BuiltinKind::PopLocation => {
+            if !args.is_empty() {
+                return Err("Pop-Location with parameters".into());
+            }
+            Ok(())
+        }
+        BuiltinKind::TestPath => {
+            let mut i = 0;
+            while i < args.len() {
+                let a = &args[i];
+                if a.starts_with('-') {
+                    if is_param(a, &["-path", "-literalpath", "-pathtype"]) {
+                        i += 2;
+                    } else {
+                        return Err(format!("Test-Path parameter '{}'", a));
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            Ok(())
+        }
+        BuiltinKind::JoinPath => {
+            let mut i = 0;
+            while i < args.len() {
+                let a = &args[i];
+                if a.starts_with('-') {
+                    if is_param(a, &["-path", "-childpath", "-additionalchildpath"]) {
+                        i += 2;
+                    } else {
+                        return Err(format!("Join-Path parameter '{}'", a));
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            Ok(())
+        }
+        BuiltinKind::SplitPath => {
+            let mut i = 0;
+            while i < args.len() {
+                let a = &args[i];
+                if a.starts_with('-') {
+                    if is_param(
+                        a,
+                        &["-parent", "-leaf", "-leafbase", "-extension", "-noqualifier"],
+                    ) {
+                        i += 1;
+                    } else if is_param(a, &["-path", "-literalpath"]) {
+                        i += 2;
+                    } else {
+                        return Err(format!("Split-Path parameter '{}'", a));
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            Ok(())
+        }
+        BuiltinKind::ResolvePath => {
+            let mut i = 0;
+            while i < args.len() {
+                let a = &args[i];
+                if a.starts_with('-') {
+                    if is_param(a, &["-path", "-literalpath"]) {
+                        i += 2;
+                    } else {
+                        return Err(format!("Resolve-Path parameter '{}'", a));
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            Ok(())
+        }
+        BuiltinKind::GetChildItem => {
+            let mut i = 0;
+            while i < args.len() {
+                let a = &args[i];
+                if a.starts_with('-') {
+                    if is_param(a, &["-name", "-recurse", "-file", "-directory", "-force"]) {
+                        i += 1;
+                    } else if is_param(a, &["-path", "-literalpath", "-filter", "-depth"]) {
+                        i += 2;
+                    } else {
+                        return Err(format!("Get-ChildItem parameter '{}'", a));
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            Ok(())
+        }
+        BuiltinKind::NewItem => {
+            let is_mkdir = invoker_name.eq_ignore_ascii_case("mkdir")
+                || invoker_name.eq_ignore_ascii_case("md");
+            let mut i = 0;
+            while i < args.len() {
+                let a = &args[i];
+                if a.starts_with('-') {
+                    if is_param(a, &["-force"]) {
+                        i += 1;
+                    } else if is_param(a, &["-path", "-name", "-itemtype", "-type", "-value"]) {
+                        i += 2;
+                    } else {
+                        return Err(format!("New-Item parameter '{}'", a));
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            if !is_mkdir && args.is_empty() {
+                return Err("New-Item without args".into());
+            }
+            Ok(())
+        }
+        BuiltinKind::RemoveItem => {
+            let mut i = 0;
+            while i < args.len() {
+                let a = &args[i];
+                if a.starts_with('-') {
+                    if is_param(a, &["-recurse", "-force"]) {
+                        i += 1;
+                    } else if is_param(a, &["-path", "-literalpath"]) {
+                        i += 2;
+                    } else {
+                        return Err(format!("Remove-Item parameter '{}'", a));
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            Ok(())
+        }
+        BuiltinKind::CopyItem => {
+            let mut i = 0;
+            while i < args.len() {
+                let a = &args[i];
+                if a.starts_with('-') {
+                    if is_param(a, &["-recurse", "-force"]) {
+                        i += 1;
+                    } else if is_param(a, &["-path", "-literalpath", "-destination"]) {
+                        i += 2;
+                    } else {
+                        return Err(format!("Copy-Item parameter '{}'", a));
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            Ok(())
+        }
+        BuiltinKind::MoveItem => {
+            let mut i = 0;
+            while i < args.len() {
+                let a = &args[i];
+                if a.starts_with('-') {
+                    if is_param(a, &["-force"]) {
+                        i += 1;
+                    } else if is_param(a, &["-path", "-literalpath", "-destination"]) {
+                        i += 2;
+                    } else {
+                        return Err(format!("Move-Item parameter '{}'", a));
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            Ok(())
+        }
+        BuiltinKind::RenameItem => {
+            let mut i = 0;
+            while i < args.len() {
+                let a = &args[i];
+                if a.starts_with('-') {
+                    if is_param(a, &["-force"]) {
+                        i += 1;
+                    } else if is_param(a, &["-path", "-literalpath", "-newname"]) {
+                        i += 2;
+                    } else {
+                        return Err(format!("Rename-Item parameter '{}'", a));
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            Ok(())
+        }
+        _ => unreachable!(),
+    }
+}
+
+pub fn run(
+    kind: BuiltinKind,
+    invoker_name: &str,
+    eval_args: &[EvalArg],
+    ctx: &mut BuiltinContext<'_>,
+) -> Result<BuiltinResult, String> {
+    let args = flatten_eval_strings(eval_args)?;
+    match kind {
+        BuiltinKind::GetLocation => run_get_location(ctx.cwd),
+        BuiltinKind::SetLocation => run_set_location(&args, ctx.cwd),
+        BuiltinKind::PushLocation => run_push_location(&args, ctx),
+        BuiltinKind::PopLocation => run_pop_location(ctx),
+        BuiltinKind::TestPath => run_test_path(&args, ctx.cwd),
+        BuiltinKind::JoinPath => run_join_path(&args),
+        BuiltinKind::SplitPath => run_split_path(&args),
+        BuiltinKind::ResolvePath => run_resolve_path(&args, ctx.cwd),
+        BuiltinKind::GetChildItem => run_get_child_item(&args, ctx.cwd),
+        BuiltinKind::NewItem => run_new_item(invoker_name, &args, ctx.cwd),
+        BuiltinKind::RemoveItem => run_remove_item(&args, ctx.cwd),
+        BuiltinKind::CopyItem => run_copy_item(&args, ctx.cwd),
+        BuiltinKind::MoveItem => run_move_item(&args, ctx.cwd),
+        BuiltinKind::RenameItem => run_rename_item(&args, ctx.cwd),
+        _ => unreachable!(),
+    }
+}
+
+fn run_get_location(cwd: &Path) -> Result<BuiltinResult, String> {
+    let display = strip_verbatim_prefix(cwd).to_string_lossy().into_owned();
+    Ok(BuiltinResult::values(vec![Value::PathInfo(display)]))
+}
+
+fn extract_single_path(args: &[String]) -> Option<String> {
+    if args.len() == 2 && is_param(&args[0], &["-path", "-literalpath"]) {
+        Some(args[1].clone())
+    } else {
+        args.first().cloned()
+    }
+}
+
+fn run_set_location(args: &[String], cwd: &mut PathBuf) -> Result<BuiltinResult, String> {
+    let eol = eol();
+    let target = match extract_single_path(args) {
+        Some(p) => resolve_path(cwd, &p),
+        None => cwd.clone(),
+    };
+    if target.is_dir() {
+        let canon = fs::canonicalize(&target).unwrap_or(target);
+        *cwd = strip_verbatim_prefix(&canon);
+        Ok(BuiltinResult::empty(true))
+    } else {
+        Ok(BuiltinResult::error(format!(
+            "Set-Location: Cannot find path '{}' because it does not exist.{eol}",
+            target.display()
+        )))
+    }
+}
+
+fn run_push_location(args: &[String], ctx: &mut BuiltinContext<'_>) -> Result<BuiltinResult, String> {
+    let prev = ctx.cwd.clone();
+    if extract_single_path(args).is_none() {
+        ctx.dir_stack.push(prev);
+        return Ok(BuiltinResult::empty(true));
+    }
+    let res = run_set_location(args, ctx.cwd)?;
+    if res.success {
+        ctx.dir_stack.push(prev);
+    }
+    Ok(res)
+}
+
+fn run_pop_location(ctx: &mut BuiltinContext<'_>) -> Result<BuiltinResult, String> {
+    if let Some(prev) = ctx.dir_stack.pop() {
+        *ctx.cwd = prev;
+    }
+    Ok(BuiltinResult::empty(true))
+}
+
+fn run_test_path(args: &[String], cwd: &Path) -> Result<BuiltinResult, String> {
+    let mut path_arg: Option<String> = None;
+    let mut path_type: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        let a = &args[i];
+        if is_param(a, &["-path", "-literalpath"]) && i + 1 < args.len() {
+            path_arg = Some(args[i + 1].clone());
+            i += 2;
+        } else if is_param(a, &["-pathtype"]) && i + 1 < args.len() {
+            path_type = Some(args[i + 1].to_ascii_lowercase());
+            i += 2;
+        } else if !a.starts_with('-') && path_arg.is_none() {
+            path_arg = Some(a.clone());
+            i += 1;
+        } else {
+            return Err(format!("Test-Path unsupported arg '{}'", a));
+        }
+    }
+    let Some(p) = path_arg else {
+        return Err("Test-Path missing path".into());
+    };
+    if p.contains('*') || p.contains('?') {
+        return Err("Test-Path wildcard".into());
+    }
+    let full = resolve_path(cwd, &p);
+    let exists = match path_type.as_deref() {
+        None | Some("any") => full.exists(),
+        Some("leaf") => full.is_file(),
+        Some("container") => full.is_dir(),
+        Some(other) => return Err(format!("Test-Path unknown PathType '{}'", other)),
+    };
+    Ok(BuiltinResult::values(vec![Value::Bool(exists)]))
+}
+
+fn run_join_path(args: &[String]) -> Result<BuiltinResult, String> {
+    let mut parts: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let a = &args[i];
+        if is_param(a, &["-path", "-childpath", "-additionalchildpath"]) && i + 1 < args.len() {
+            parts.push(args[i + 1].clone());
+            i += 2;
+        } else if !a.starts_with('-') {
+            parts.push(a.clone());
+            i += 1;
+        } else {
+            return Err(format!("Join-Path unsupported arg '{}'", a));
+        }
+    }
+    if parts.is_empty() {
+        return Err("Join-Path missing arguments".into());
+    }
+    let sep = if cfg!(windows) { '\\' } else { '/' };
+    let mut joined = String::new();
+    for (idx, part) in parts.iter().enumerate() {
+        if idx == 0 {
+            joined.push_str(part);
+        } else {
+            let trimmed = part.trim_start_matches(['\\', '/']);
+            if !joined.ends_with(['\\', '/']) && !joined.is_empty() {
+                joined.push(sep);
+            }
+            joined.push_str(trimmed);
+        }
+    }
+    Ok(BuiltinResult::values(vec![Value::String(joined)]))
+}
+
+fn run_split_path(args: &[String]) -> Result<BuiltinResult, String> {
+    let mut path_arg: Option<String> = None;
+    let mut mode = "parent";
+    let mut i = 0;
+    while i < args.len() {
+        let a = &args[i];
+        if is_param(a, &["-parent"]) {
+            mode = "parent";
+            i += 1;
+        } else if is_param(a, &["-leaf"]) {
+            mode = "leaf";
+            i += 1;
+        } else if is_param(a, &["-leafbase"]) {
+            mode = "leafbase";
+            i += 1;
+        } else if is_param(a, &["-extension"]) {
+            mode = "extension";
+            i += 1;
+        } else if is_param(a, &["-noqualifier"]) {
+            mode = "noqualifier";
+            i += 1;
+        } else if is_param(a, &["-path", "-literalpath"]) && i + 1 < args.len() {
+            path_arg = Some(args[i + 1].clone());
+            i += 2;
+        } else if !a.starts_with('-') && path_arg.is_none() {
+            path_arg = Some(a.clone());
+            i += 1;
+        } else {
+            return Err(format!("Split-Path unsupported arg '{}'", a));
+        }
+    }
+    let Some(raw) = path_arg else {
+        return Err("Split-Path missing path".into());
+    };
+    let p = Path::new(&raw);
+    let result = match mode {
+        "parent" => p
+            .parent()
+            .map(|par| par.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        "leaf" => p
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        "leafbase" => p
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        "extension" => p
+            .extension()
+            .map(|e| format!(".{}", e.to_string_lossy()))
+            .unwrap_or_default(),
+        "noqualifier" => {
+            if let Some(pos) = raw.find(':') {
+                raw[pos + 1..].to_string()
+            } else {
+                raw
+            }
+        }
+        _ => unreachable!(),
+    };
+    Ok(BuiltinResult::values(vec![Value::String(result)]))
+}
+
+fn run_resolve_path(args: &[String], cwd: &Path) -> Result<BuiltinResult, String> {
+    let eol = eol();
+    let mut path_arg: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        let a = &args[i];
+        if is_param(a, &["-path", "-literalpath"]) && i + 1 < args.len() {
+            path_arg = Some(args[i + 1].clone());
+            i += 2;
+        } else if !a.starts_with('-') && path_arg.is_none() {
+            path_arg = Some(a.clone());
+            i += 1;
+        } else {
+            return Err(format!("Resolve-Path unsupported arg '{}'", a));
+        }
+    }
+    let Some(raw) = path_arg else {
+        return Err("Resolve-Path missing path".into());
+    };
+    if raw.contains('*') || raw.contains('?') {
+        return Err("Resolve-Path wildcard".into());
+    }
+    let full = resolve_path(cwd, &raw);
+    match fs::canonicalize(&full) {
+        Ok(canon) => {
+            let display = strip_verbatim_prefix(&canon).to_string_lossy().into_owned();
+            Ok(BuiltinResult::values(vec![Value::PathInfo(display)]))
+        }
+        Err(_) => Ok(BuiltinResult::error(format!(
+            "Resolve-Path: Cannot find path '{}' because it does not exist.{eol}",
+            full.display()
+        ))),
+    }
+}
+
+fn run_get_child_item(args: &[String], cwd: &Path) -> Result<BuiltinResult, String> {
+    let eol = eol();
+
+    let mut path_arg: Option<String> = None;
+    let mut filter: Option<String> = None;
+    let mut name_only = false;
+    let mut recurse = false;
+    let mut files_only = false;
+    let mut dirs_only = false;
+    let mut force = false;
+    let mut max_depth: Option<usize> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        let a = &args[i];
+        if is_param(a, &["-name"]) {
+            name_only = true;
+            i += 1;
+        } else if is_param(a, &["-recurse"]) {
+            recurse = true;
+            i += 1;
+        } else if is_param(a, &["-file"]) {
+            files_only = true;
+            i += 1;
+        } else if is_param(a, &["-directory"]) {
+            dirs_only = true;
+            i += 1;
+        } else if is_param(a, &["-force"]) {
+            force = true;
+            i += 1;
+        } else if is_param(a, &["-path", "-literalpath"]) && i + 1 < args.len() {
+            path_arg = Some(args[i + 1].clone());
+            i += 2;
+        } else if is_param(a, &["-filter"]) && i + 1 < args.len() {
+            filter = Some(args[i + 1].clone());
+            i += 2;
+        } else if is_param(a, &["-depth"]) && i + 1 < args.len() {
+            let d = args[i + 1]
+                .parse::<usize>()
+                .map_err(|_| format!("invalid -Depth '{}'", args[i + 1]))?;
+            max_depth = Some(d);
+            recurse = true;
+            i += 2;
+        } else if !a.starts_with('-') && path_arg.is_none() {
+            path_arg = Some(a.clone());
+            i += 1;
+        } else {
+            return Err(format!("Get-ChildItem unsupported arg '{}'", a));
+        }
+    }
+
+    if let Some(ref p) = path_arg {
+        if p.contains('*') || p.contains('?') {
+            return Err("Get-ChildItem wildcard path".into());
+        }
+    }
+
+    let root_raw = match path_arg {
+        Some(p) => resolve_path(cwd, &p),
+        None => cwd.to_path_buf(),
+    };
+    if !root_raw.exists() {
+        return Ok(BuiltinResult::error(format!(
+            "Get-ChildItem: Cannot find path '{}' because it does not exist.{eol}",
+            root_raw.display()
+        )));
+    }
+
+    let root = strip_verbatim_prefix(&fs::canonicalize(&root_raw).unwrap_or(root_raw));
+    let mut collected = Vec::new();
+
+    if root.is_file() {
+        if let Some(entry) = make_fs_entry(&root, root.parent().unwrap_or(&root)) {
+            if !dirs_only {
+                collected.push(entry);
+            }
+        }
+    } else {
+        collect_dir_entries(
+            &root,
+            &root,
+            0,
+            recurse,
+            max_depth,
+            force,
+            files_only,
+            dirs_only,
+            filter.as_deref(),
+            &mut collected,
+        );
+    }
+
+    if name_only {
+        let vals = collected
+            .into_iter()
+            .map(|e| Value::String(e.rel_name))
+            .collect();
+        return Ok(BuiltinResult::values(vals));
+    }
+
+    let vals = collected.into_iter().map(Value::FsEntry).collect();
+    Ok(BuiltinResult::values(vals))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_dir_entries(
+    root: &Path,
+    dir: &Path,
+    depth: usize,
+    recurse: bool,
+    max_depth: Option<usize>,
+    force: bool,
+    files_only: bool,
+    dirs_only: bool,
+    filter: Option<&str>,
+    out: &mut Vec<FsEntry>,
+) {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return;
+    };
+
+    let mut dirs = Vec::new();
+    let mut files = Vec::new();
+
+    for item in rd.flatten() {
+        let path = item.path();
+        if !force && platform::is_hidden_or_system(&path) {
+            continue;
+        }
+        let Some(entry) = make_fs_entry(&path, root) else {
+            continue;
+        };
+        if entry.is_dir {
+            dirs.push(entry);
+        } else {
+            files.push(entry);
+        }
+    }
+
+    dirs.sort_by(|a, b| a.file_name.to_lowercase().cmp(&b.file_name.to_lowercase()));
+    files.sort_by(|a, b| a.file_name.to_lowercase().cmp(&b.file_name.to_lowercase()));
+
+    let mut child_dirs = Vec::new();
+    for d in dirs {
+        child_dirs.push(d.path.clone());
+        let name_ok = filter.is_none_or(|f| wildcard_match(f, &d.file_name));
+        if !files_only && name_ok {
+            out.push(d);
+        }
+    }
+
+    for f in files {
+        let name_ok = filter.is_none_or(|pat| wildcard_match(pat, &f.file_name));
+        if !dirs_only && name_ok {
+            out.push(f);
+        }
+    }
+
+    if recurse && max_depth.is_none_or(|md| depth < md) {
+        for sub in child_dirs {
+            collect_dir_entries(
+                root,
+                &sub,
+                depth + 1,
+                recurse,
+                max_depth,
+                force,
+                files_only,
+                dirs_only,
+                filter,
+                out,
+            );
+        }
+    }
+}
+
+fn run_new_item(invoker_name: &str, args: &[String], cwd: &Path) -> Result<BuiltinResult, String> {
+    let eol = eol();
+    let is_mkdir =
+        invoker_name.eq_ignore_ascii_case("mkdir") || invoker_name.eq_ignore_ascii_case("md");
+
+    let mut path_arg: Option<String> = None;
+    let mut name_arg: Option<String> = None;
+    let mut item_type: Option<String> = if is_mkdir {
+        Some("directory".into())
+    } else {
+        None
+    };
+    let mut value_arg: Option<String> = None;
+    let mut force = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        let a = &args[i];
+        if is_param(a, &["-force"]) {
+            force = true;
+            i += 1;
+        } else if is_param(a, &["-path"]) && i + 1 < args.len() {
+            path_arg = Some(args[i + 1].clone());
+            i += 2;
+        } else if is_param(a, &["-name"]) && i + 1 < args.len() {
+            name_arg = Some(args[i + 1].clone());
+            i += 2;
+        } else if is_param(a, &["-itemtype", "-type"]) && i + 1 < args.len() {
+            item_type = Some(args[i + 1].to_ascii_lowercase());
+            i += 2;
+        } else if is_param(a, &["-value"]) && i + 1 < args.len() {
+            value_arg = Some(args[i + 1].clone());
+            i += 2;
+        } else if !a.starts_with('-') && path_arg.is_none() {
+            path_arg = Some(a.clone());
+            i += 1;
+        } else {
+            return Err(format!("New-Item unsupported arg '{}'", a));
+        }
+    }
+
+    let target_raw = match (path_arg, name_arg) {
+        (Some(p), Some(n)) => resolve_path(cwd, &p).join(n),
+        (Some(p), None) => resolve_path(cwd, &p),
+        (None, Some(n)) => resolve_path(cwd, &n),
+        (None, None) => return Err("New-Item missing target path".into()),
+    };
+
+    let kind = item_type.as_deref().unwrap_or("file");
+    match kind {
+        "directory" | "dir" | "d" => {
+            if target_raw.exists() && !force {
+                return Ok(BuiltinResult::error(format!(
+                    "New-Item: An item with the specified name {} already exists.{eol}",
+                    target_raw.display()
+                )));
+            }
+            fs::create_dir_all(&target_raw).map_err(|e| e.to_string())?;
+        }
+        "file" | "f" => {
+            if target_raw.exists() && !force {
+                return Ok(BuiltinResult::error(format!(
+                    "New-Item: The file '{}' already exists.{eol}",
+                    target_raw.display()
+                )));
+            }
+            if force {
+                if let Some(parent) = target_raw.parent() {
+                    fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                }
+            }
+            let content = value_arg.unwrap_or_default();
+            fs::write(&target_raw, content.as_bytes()).map_err(|e| e.to_string())?;
+        }
+        other => return Err(format!("New-Item unsupported ItemType '{}'", other)),
+    }
+
+    let canon = strip_verbatim_prefix(&fs::canonicalize(&target_raw).unwrap_or(target_raw));
+    let mut vals = Vec::new();
+    if let Some(e) = make_fs_entry(&canon, canon.parent().unwrap_or(&canon)) {
+        vals.push(Value::FsEntry(e));
+    }
+    Ok(BuiltinResult::values(vals))
+}
+
+fn run_remove_item(args: &[String], cwd: &Path) -> Result<BuiltinResult, String> {
+    let eol = eol();
+    let mut path_arg: Option<String> = None;
+    let mut recurse = false;
+    let mut i = 0;
+    while i < args.len() {
+        let a = &args[i];
+        if is_param(a, &["-recurse"]) {
+            recurse = true;
+            i += 1;
+        } else if is_param(a, &["-force"]) {
+            i += 1;
+        } else if is_param(a, &["-path", "-literalpath"]) && i + 1 < args.len() {
+            path_arg = Some(args[i + 1].clone());
+            i += 2;
+        } else if !a.starts_with('-') && path_arg.is_none() {
+            path_arg = Some(a.clone());
+            i += 1;
+        } else {
+            return Err(format!("Remove-Item unsupported arg '{}'", a));
+        }
+    }
+    let Some(raw) = path_arg else {
+        return Err("Remove-Item missing path".into());
+    };
+    if raw.contains('*') || raw.contains('?') {
+        return Err("Remove-Item wildcard".into());
+    }
+    let full = resolve_path(cwd, &raw);
+    if !full.exists() {
+        return Ok(BuiltinResult::error(format!(
+            "Remove-Item: Cannot find path '{}' because it does not exist.{eol}",
+            full.display()
+        )));
+    }
+    let res = if full.is_dir() {
+        if recurse {
+            fs::remove_dir_all(&full)
+        } else {
+            fs::remove_dir(&full)
+        }
+    } else {
+        fs::remove_file(&full)
+    };
+    match res {
+        Ok(()) => Ok(BuiltinResult::empty(true)),
+        Err(e) => Ok(BuiltinResult::error(format!("Remove-Item: {e}{eol}"))),
+    }
+}
+
+fn run_copy_item(args: &[String], cwd: &Path) -> Result<BuiltinResult, String> {
+    let eol = eol();
+    let mut src_arg: Option<String> = None;
+    let mut dst_arg: Option<String> = None;
+    let mut recurse = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        let a = &args[i];
+        if is_param(a, &["-recurse"]) {
+            recurse = true;
+            i += 1;
+        } else if is_param(a, &["-force"]) {
+            i += 1;
+        } else if is_param(a, &["-path", "-literalpath"]) && i + 1 < args.len() {
+            src_arg = Some(args[i + 1].clone());
+            i += 2;
+        } else if is_param(a, &["-destination"]) && i + 1 < args.len() {
+            dst_arg = Some(args[i + 1].clone());
+            i += 2;
+        } else if !a.starts_with('-') {
+            if src_arg.is_none() {
+                src_arg = Some(a.clone());
+            } else if dst_arg.is_none() {
+                dst_arg = Some(a.clone());
+            } else {
+                return Err("Copy-Item too many positional args".into());
+            }
+            i += 1;
+        } else {
+            return Err(format!("Copy-Item unsupported arg '{}'", a));
+        }
+    }
+
+    let (Some(src_raw), Some(dst_raw)) = (src_arg, dst_arg) else {
+        return Err("Copy-Item missing source or destination".into());
+    };
+    if src_raw.contains('*') || src_raw.contains('?') {
+        return Err("Copy-Item wildcard".into());
+    }
+    let src = resolve_path(cwd, &src_raw);
+    let dst = resolve_path(cwd, &dst_raw);
+    if !src.exists() {
+        return Ok(BuiltinResult::error(format!(
+            "Copy-Item: Cannot find path '{}' because it does not exist.{eol}",
+            src.display()
+        )));
+    }
+
+    if src.is_file() {
+        let final_dst = if dst.is_dir() {
+            dst.join(src.file_name().unwrap())
+        } else {
+            dst
+        };
+        fs::copy(&src, &final_dst).map_err(|e| e.to_string())?;
+    } else if src.is_dir() {
+        let final_dst = if dst.is_dir() {
+            dst.join(src.file_name().unwrap())
+        } else {
+            dst
+        };
+        copy_dir(&src, &final_dst, recurse).map_err(|e| e.to_string())?;
+    }
+
+    Ok(BuiltinResult::empty(true))
+}
+
+fn copy_dir(src: &Path, dst: &Path, recurse: bool) -> std::io::Result<()> {
+    fs::create_dir_all(dst)?;
+    if !recurse {
+        return Ok(());
+    }
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let p = entry.path();
+        let target = dst.join(entry.file_name());
+        if p.is_dir() {
+            copy_dir(&p, &target, true)?;
+        } else {
+            fs::copy(&p, &target)?;
+        }
+    }
+    Ok(())
+}
+
+fn run_move_item(args: &[String], cwd: &Path) -> Result<BuiltinResult, String> {
+    let eol = eol();
+    let mut src_arg: Option<String> = None;
+    let mut dst_arg: Option<String> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        let a = &args[i];
+        if is_param(a, &["-force"]) {
+            i += 1;
+        } else if is_param(a, &["-path", "-literalpath"]) && i + 1 < args.len() {
+            src_arg = Some(args[i + 1].clone());
+            i += 2;
+        } else if is_param(a, &["-destination"]) && i + 1 < args.len() {
+            dst_arg = Some(args[i + 1].clone());
+            i += 2;
+        } else if !a.starts_with('-') {
+            if src_arg.is_none() {
+                src_arg = Some(a.clone());
+            } else if dst_arg.is_none() {
+                dst_arg = Some(a.clone());
+            } else {
+                return Err("Move-Item too many positional args".into());
+            }
+            i += 1;
+        } else {
+            return Err(format!("Move-Item unsupported arg '{}'", a));
+        }
+    }
+
+    let (Some(src_raw), Some(dst_raw)) = (src_arg, dst_arg) else {
+        return Err("Move-Item missing source or destination".into());
+    };
+    if src_raw.contains('*') || src_raw.contains('?') {
+        return Err("Move-Item wildcard".into());
+    }
+    let src = resolve_path(cwd, &src_raw);
+    let dst = resolve_path(cwd, &dst_raw);
+    if !src.exists() {
+        return Ok(BuiltinResult::error(format!(
+            "Move-Item: Cannot find path '{}' because it does not exist.{eol}",
+            src.display()
+        )));
+    }
+    let final_dst = if dst.is_dir() {
+        dst.join(src.file_name().unwrap())
+    } else {
+        dst
+    };
+    fs::rename(&src, &final_dst).map_err(|e| e.to_string())?;
+    Ok(BuiltinResult::empty(true))
+}
+
+fn run_rename_item(args: &[String], cwd: &Path) -> Result<BuiltinResult, String> {
+    let eol = eol();
+    let mut path_arg: Option<String> = None;
+    let mut new_name: Option<String> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        let a = &args[i];
+        if is_param(a, &["-force"]) {
+            i += 1;
+        } else if is_param(a, &["-path", "-literalpath"]) && i + 1 < args.len() {
+            path_arg = Some(args[i + 1].clone());
+            i += 2;
+        } else if is_param(a, &["-newname"]) && i + 1 < args.len() {
+            new_name = Some(args[i + 1].clone());
+            i += 2;
+        } else if !a.starts_with('-') {
+            if path_arg.is_none() {
+                path_arg = Some(a.clone());
+            } else if new_name.is_none() {
+                new_name = Some(a.clone());
+            } else {
+                return Err("Rename-Item too many positional args".into());
+            }
+            i += 1;
+        } else {
+            return Err(format!("Rename-Item unsupported arg '{}'", a));
+        }
+    }
+
+    let (Some(src_raw), Some(new_raw)) = (path_arg, new_name) else {
+        return Err("Rename-Item missing path or newname".into());
+    };
+    let src = resolve_path(cwd, &src_raw);
+    if !src.exists() {
+        return Ok(BuiltinResult::error(format!(
+            "Rename-Item: Cannot find path '{}' because it does not exist.{eol}",
+            src.display()
+        )));
+    }
+    let parent = src.parent().unwrap_or(cwd);
+    let dst = parent.join(new_raw);
+    fs::rename(&src, &dst).map_err(|e| e.to_string())?;
+    Ok(BuiltinResult::empty(true))
+}

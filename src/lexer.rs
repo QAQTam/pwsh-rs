@@ -1,0 +1,790 @@
+use crate::ast::{RedirStream, Word, WordPart};
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SpannedToken {
+    pub kind: Token,
+    /// True if preceded by horizontal whitespace (or start of input).
+    pub spaced: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Token {
+    Word(Word),
+    Pipe,      // |
+    AndAnd,    // &&
+    OrOr,      // ||
+    Semi,      // ;
+    Newline,   // \n
+    Assign,    // =
+    AddAssign, // +=
+    SubAssign, // -=
+    Ampersand, // &
+    LParen,    // (
+    RParen,    // )
+    LBrace,    // {
+    RBrace,    // }
+    LBracket,  // [
+    RBracket,  // ]
+    DollarLParen, // $(
+    AtLParen,     // @(
+    AtLBrace,     // @{
+    Comma,        // ,
+    Dot,          // .
+    DotDot,       // ..
+    Plus,         // +
+    Star,         // *
+    Slash,        // /
+    Percent,      // %
+    Bang,         // !
+    Question,     // ?
+    QuestionQuestion, // ??
+    Colon,        // :
+    Redir {
+        stream: RedirStream,
+        append: bool,
+        merge_to_success: bool,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum LexOutcome {
+    Tokens(Vec<SpannedToken>),
+    Fallback(String),
+}
+
+pub fn tokenize(input: &str) -> LexOutcome {
+    let chars: Vec<char> = input.chars().collect();
+    let mut i = 0;
+    let mut tokens = Vec::new();
+    let mut saw_space = true;
+
+    while i < chars.len() {
+        let ch = chars[i];
+
+        // Horizontal whitespace
+        if ch == ' ' || ch == '\t' {
+            saw_space = true;
+            i += 1;
+            continue;
+        }
+
+        // Line continuation: backtick followed by newline
+        if ch == '`' {
+            if i + 1 < chars.len() && chars[i + 1] == '\n' {
+                saw_space = true;
+                i += 2;
+                continue;
+            }
+            if i + 2 < chars.len() && chars[i + 1] == '\r' && chars[i + 2] == '\n' {
+                saw_space = true;
+                i += 3;
+                continue;
+            }
+        }
+
+        // Newlines
+        if ch == '\r' || ch == '\n' {
+            if ch == '\r' && i + 1 < chars.len() && chars[i + 1] == '\n' {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            tokens.push(SpannedToken {
+                kind: Token::Newline,
+                spaced: saw_space,
+            });
+            saw_space = true;
+            continue;
+        }
+
+        // Comment (# ... until newline)
+        if ch == '#' {
+            while i < chars.len() && chars[i] != '\n' && chars[i] != '\r' {
+                i += 1;
+            }
+            saw_space = true;
+            continue;
+        }
+
+        // Block comment <# ... #> -> fallback
+        if ch == '<' && i + 1 < chars.len() && chars[i + 1] == '#' {
+            return LexOutcome::Fallback("block comment <# ... #>".into());
+        }
+
+        // Here-strings @" / @' -> fallback
+        if ch == '@' && i + 1 < chars.len() && matches!(chars[i + 1], '"' | '\'') {
+            return LexOutcome::Fallback("here-string".into());
+        }
+
+        let spaced = saw_space;
+        saw_space = false;
+
+        // Multi-char / structural punctuators
+        if ch == '@' && i + 1 < chars.len() {
+            if chars[i + 1] == '(' {
+                tokens.push(SpannedToken { kind: Token::AtLParen, spaced });
+                i += 2;
+                continue;
+            }
+            if chars[i + 1] == '{' {
+                tokens.push(SpannedToken { kind: Token::AtLBrace, spaced });
+                i += 2;
+                continue;
+            }
+        }
+
+        if ch == '$' && i + 1 < chars.len() && chars[i + 1] == '(' {
+            tokens.push(SpannedToken { kind: Token::DollarLParen, spaced });
+            i += 2;
+            continue;
+        }
+
+        if ch == ';' {
+            tokens.push(SpannedToken { kind: Token::Semi, spaced });
+            i += 1;
+            continue;
+        }
+        if ch == '(' {
+            tokens.push(SpannedToken { kind: Token::LParen, spaced });
+            i += 1;
+            continue;
+        }
+        if ch == ')' {
+            tokens.push(SpannedToken { kind: Token::RParen, spaced });
+            i += 1;
+            continue;
+        }
+        if ch == '{' {
+            tokens.push(SpannedToken { kind: Token::LBrace, spaced });
+            i += 1;
+            continue;
+        }
+        if ch == '}' {
+            tokens.push(SpannedToken { kind: Token::RBrace, spaced });
+            i += 1;
+            continue;
+        }
+        if ch == '[' {
+            // Static member call `[Type]::Method` -> detect `::` later or parse cast in parser
+            tokens.push(SpannedToken { kind: Token::LBracket, spaced });
+            i += 1;
+            continue;
+        }
+        if ch == ']' {
+            // If immediately followed by `::`, it's a .NET static member access -> fallback!
+            if i + 2 < chars.len() && chars[i + 1] == ':' && chars[i + 2] == ':' {
+                return LexOutcome::Fallback(".NET static member access '::'".into());
+            }
+            tokens.push(SpannedToken { kind: Token::RBracket, spaced });
+            i += 1;
+            continue;
+        }
+        if ch == ',' {
+            tokens.push(SpannedToken { kind: Token::Comma, spaced });
+            i += 1;
+            continue;
+        }
+
+        // Pipe / ||
+        if ch == '|' {
+            if i + 1 < chars.len() && chars[i + 1] == '|' {
+                tokens.push(SpannedToken { kind: Token::OrOr, spaced });
+                i += 2;
+            } else {
+                tokens.push(SpannedToken { kind: Token::Pipe, spaced });
+                i += 1;
+            }
+            continue;
+        }
+
+        // && or &
+        if ch == '&' {
+            if i + 1 < chars.len() && chars[i + 1] == '&' {
+                tokens.push(SpannedToken { kind: Token::AndAnd, spaced });
+                i += 2;
+            } else {
+                tokens.push(SpannedToken { kind: Token::Ampersand, spaced });
+                i += 1;
+            }
+            continue;
+        }
+
+        // Redirections: 2>&1, *>&1, 1>, 1>>, 2>, 2>>, *>, *>>, >, >>
+        if let Some((tok, next_i)) = try_lex_redirection(&chars, i) {
+            tokens.push(SpannedToken { kind: tok, spaced });
+            i = next_i;
+            continue;
+        }
+
+        // +=, -=, =
+        if ch == '+' && i + 1 < chars.len() && chars[i + 1] == '=' {
+            tokens.push(SpannedToken { kind: Token::AddAssign, spaced });
+            i += 2;
+            continue;
+        }
+        if ch == '-' && i + 1 < chars.len() && chars[i + 1] == '=' {
+            tokens.push(SpannedToken { kind: Token::SubAssign, spaced });
+            i += 2;
+            continue;
+        }
+        if ch == '=' {
+            tokens.push(SpannedToken { kind: Token::Assign, spaced });
+            i += 1;
+            continue;
+        }
+
+        // ?? or standalone ? (note: standalone `?` is also Where-Object alias in command position!)
+        if ch == '?' {
+            if i + 1 < chars.len() && chars[i + 1] == '?' {
+                tokens.push(SpannedToken { kind: Token::QuestionQuestion, spaced });
+                i += 2;
+                continue;
+            }
+            if is_delim_or_end(&chars, i + 1) {
+                tokens.push(SpannedToken { kind: Token::Question, spaced });
+                i += 1;
+                continue;
+            }
+        }
+
+        // Standalone ':' (ternary operator) when followed by whitespace/delimiter
+        if ch == ':' && is_delim_or_end(&chars, i + 1) && spaced {
+            tokens.push(SpannedToken { kind: Token::Colon, spaced });
+            i += 1;
+            continue;
+        }
+
+        // Standalone '!' (unary not)
+        if ch == '!' {
+            tokens.push(SpannedToken { kind: Token::Bang, spaced });
+            i += 1;
+            continue;
+        }
+
+        // Standalone '+' / '*' / '%' / '/' when isolated or expression operator
+        if ch == '+' && (is_delim_or_end(&chars, i + 1) || is_expr_prev(&tokens)) {
+            tokens.push(SpannedToken { kind: Token::Plus, spaced });
+            i += 1;
+            continue;
+        }
+        if ch == '*' && is_delim_or_end(&chars, i + 1) {
+            tokens.push(SpannedToken { kind: Token::Star, spaced });
+            i += 1;
+            continue;
+        }
+        if ch == '%' && is_delim_or_end(&chars, i + 1) {
+            // Note: `%` is both modulo operator AND ForEach-Object alias! Parser disambiguates by mode.
+            tokens.push(SpannedToken { kind: Token::Percent, spaced });
+            i += 1;
+            continue;
+        }
+        if ch == '/' && is_delim_or_end(&chars, i + 1) {
+            tokens.push(SpannedToken { kind: Token::Slash, spaced });
+            i += 1;
+            continue;
+        }
+
+        // `..` range operator when attached after an expression or standalone between expressions
+        if ch == '.' && i + 1 < chars.len() && chars[i + 1] == '.' {
+            // Keep `..` as DotDot token (parser can also accept it as path word in command mode)
+            if is_delim_or_end(&chars, i + 2) || chars[i + 2].is_ascii_digit() || chars[i + 2] == '-' || chars[i + 2] == '$' || chars[i + 2] == '(' {
+                tokens.push(SpannedToken { kind: Token::DotDot, spaced });
+                i += 2;
+                continue;
+            }
+        }
+
+        // Member access `.` immediately after a variable, `)`, `]`, quote, or chained `.Prop`
+        if ch == '.' && !spaced && is_member_target_prev(&tokens) {
+            tokens.push(SpannedToken { kind: Token::Dot, spaced });
+            i += 1;
+            continue;
+        }
+
+        // If immediately preceded by `.` (member access), lex only a single identifier so `$a.b.c` chains cleanly!
+        if matches!(tokens.last().map(|t| &t.kind), Some(Token::Dot))
+            && !spaced
+            && (ch.is_ascii_alphabetic() || ch == '_')
+        {
+            let start = i;
+            while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
+                i += 1;
+            }
+            let ident: String = chars[start..i].iter().collect();
+            tokens.push(SpannedToken {
+                kind: Token::Word(Word::literal(ident)),
+                spaced: false,
+            });
+            continue;
+        }
+
+        // Quoted or unquoted word
+        match lex_word(&chars, i, is_expr_prev(&tokens)) {
+            Ok((word, next_i)) => {
+                tokens.push(SpannedToken {
+                    kind: Token::Word(word),
+                    spaced,
+                });
+                i = next_i;
+            }
+            Err(reason) => return LexOutcome::Fallback(reason),
+        }
+    }
+
+    LexOutcome::Tokens(tokens)
+}
+
+fn is_delim_or_end(chars: &[char], idx: usize) -> bool {
+    idx >= chars.len()
+        || matches!(
+            chars[idx],
+            ' ' | '\t' | '\r' | '\n' | ';' | '|' | '&' | ')' | '}' | ']' | ','
+        )
+}
+
+fn is_expr_prev(tokens: &[SpannedToken]) -> bool {
+    matches!(
+        tokens.last().map(|t| &t.kind),
+        Some(
+            Token::RParen
+                | Token::RBracket
+                | Token::Word(Word { quoted: true, .. })
+                | Token::Word(Word { .. })
+        )
+    ) && matches!(tokens.last().map(|t| &t.kind), Some(Token::RParen | Token::RBracket) | Some(Token::Word(_)))
+}
+
+fn is_member_target_prev(tokens: &[SpannedToken]) -> bool {
+    match tokens.last().map(|t| &t.kind) {
+        Some(Token::RParen | Token::RBracket) => true,
+        Some(Token::Word(w)) => {
+            if w.quoted
+                || matches!(
+                    w.parts.last(),
+                    Some(WordPart::Var(_) | WordPart::EnvVar(_) | WordPart::SubExpr(_))
+                )
+            {
+                return true;
+            }
+            // Chained member access: `... . Prop` followed by another `.`
+            if tokens.len() >= 2 && matches!(tokens[tokens.len() - 2].kind, Token::Dot) {
+                return true;
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+fn try_lex_redirection(chars: &[char], i: usize) -> Option<(Token, usize)> {
+    let ch = chars[i];
+    if matches!(ch, '1' | '2' | '*') && i + 1 < chars.len() && chars[i + 1] == '>' {
+        let stream = match ch {
+            '1' => RedirStream::Success,
+            '2' => RedirStream::Error,
+            '*' => RedirStream::All,
+            _ => unreachable!(),
+        };
+        if i + 3 < chars.len() && chars[i + 2] == '&' && chars[i + 3] == '1' {
+            return Some((
+                Token::Redir {
+                    stream,
+                    append: false,
+                    merge_to_success: true,
+                },
+                i + 4,
+            ));
+        }
+        if i + 2 < chars.len() && chars[i + 2] == '>' {
+            return Some((
+                Token::Redir {
+                    stream,
+                    append: true,
+                    merge_to_success: false,
+                },
+                i + 3,
+            ));
+        }
+        return Some((
+            Token::Redir {
+                stream,
+                append: false,
+                merge_to_success: false,
+            },
+            i + 2,
+        ));
+    }
+
+    if ch == '>' {
+        if i + 1 < chars.len() && chars[i + 1] == '>' {
+            return Some((
+                Token::Redir {
+                    stream: RedirStream::Success,
+                    append: true,
+                    merge_to_success: false,
+                },
+                i + 2,
+            ));
+        }
+        return Some((
+            Token::Redir {
+                stream: RedirStream::Success,
+                append: false,
+                merge_to_success: false,
+            },
+            i + 1,
+        ));
+    }
+
+    None
+}
+
+fn lex_word(chars: &[char], mut i: usize, _after_expr: bool) -> Result<(Word, usize), String> {
+    // Single-quoted literal string
+    if chars[i] == '\'' {
+        i += 1;
+        let mut buf = String::new();
+        while i < chars.len() {
+            if chars[i] == '\'' {
+                if i + 1 < chars.len() && chars[i + 1] == '\'' {
+                    buf.push('\'');
+                    i += 2;
+                } else {
+                    i += 1;
+                    return Ok((
+                        Word {
+                            parts: vec![WordPart::Literal(buf)],
+                            quoted: true,
+                            single_quoted: true,
+                        },
+                        i,
+                    ));
+                }
+            } else {
+                buf.push(chars[i]);
+                i += 1;
+            }
+        }
+        return Err("unterminated single-quoted string".into());
+    }
+
+    // Double-quoted expandable string (supports $var, $env:VAR, and $(subexpr)!)
+    if chars[i] == '"' {
+        i += 1;
+        let mut parts = Vec::new();
+        let mut buf = String::new();
+        while i < chars.len() {
+            let ch = chars[i];
+            if ch == '"' {
+                if i + 1 < chars.len() && chars[i + 1] == '"' {
+                    buf.push('"');
+                    i += 2;
+                } else {
+                    if !buf.is_empty() || parts.is_empty() {
+                        parts.push(WordPart::Literal(buf));
+                    }
+                    i += 1;
+                    return Ok((
+                        Word {
+                            parts,
+                            quoted: true,
+                            single_quoted: false,
+                        },
+                        i,
+                    ));
+                }
+            } else if ch == '`' && i + 1 < chars.len() {
+                buf.push(decode_backtick_escape(chars[i + 1]));
+                i += 2;
+            } else if ch == '$' && i + 1 < chars.len() && chars[i + 1] == '(' {
+                if !buf.is_empty() {
+                    parts.push(WordPart::Literal(std::mem::take(&mut buf)));
+                }
+                let (inner_src, next_i) = extract_balanced_parens(chars, i + 2)?;
+                match crate::parser::parse_script(&inner_src) {
+                    crate::parser::ParseOutcome::Ast(script) => {
+                        parts.push(WordPart::SubExpr(script));
+                    }
+                    crate::parser::ParseOutcome::Fallback(r) => return Err(r),
+                }
+                i = next_i;
+            } else if ch == '$' {
+                if let Some((part, next_i)) = try_lex_var(chars, i)? {
+                    if !buf.is_empty() {
+                        parts.push(WordPart::Literal(std::mem::take(&mut buf)));
+                    }
+                    parts.push(part);
+                    i = next_i;
+                } else {
+                    buf.push('$');
+                    i += 1;
+                }
+            } else {
+                buf.push(ch);
+                i += 1;
+            }
+        }
+        return Err("unterminated double-quoted string".into());
+    }
+
+    // Bare variable token: lex cleanly as a single variable so `.prop` and `[idx]` following it become separate tokens!
+    if chars[i] == '$' {
+        if let Some((part, next_i)) = try_lex_var(chars, i)? {
+            // If immediately followed by bare path chars like `$dir\file.txt`, continue lexing as compound word;
+            // if followed by `.` or `[` or delimiter, stop here so `.` / `[` become member/index tokens!
+            if next_i >= chars.len()
+                || is_word_terminator(chars[next_i])
+                || matches!(
+                    chars[next_i],
+                    '.' | '[' | ']' | '(' | ')' | '{' | '}' | ',' | '=' | '>' | '+' | '*' | '%' | '?' | ':'
+                )
+            {
+                return Ok((
+                    Word {
+                        parts: vec![part],
+                        quoted: false,
+                        single_quoted: false,
+                    },
+                    next_i,
+                ));
+            }
+        }
+    }
+
+    // Bare numeric literal before `..` (e.g. `1..5` or `-2..2`)
+    if chars[i].is_ascii_digit()
+        || (chars[i] == '-' && i + 1 < chars.len() && chars[i + 1].is_ascii_digit())
+    {
+        let start = i;
+        if chars[i] == '-' {
+            i += 1;
+        }
+        while i < chars.len() && chars[i].is_ascii_digit() {
+            i += 1;
+        }
+        // Check for float decimal (single `.` followed by digit, NOT `..`)
+        if i + 1 < chars.len() && chars[i] == '.' && chars[i + 1].is_ascii_digit() {
+            i += 1;
+            while i < chars.len() && chars[i].is_ascii_digit() {
+                i += 1;
+            }
+        }
+        // Stop cleanly if followed by `..`, operator, or delimiter
+        if i >= chars.len()
+            || is_word_terminator(chars[i])
+            || (chars[i] == '.' && i + 1 < chars.len() && chars[i + 1] == '.')
+            || matches!(
+                chars[i],
+                ')' | '}' | ']' | ',' | '>' | '+' | '*' | '/' | '%' | '=' | '?' | ':'
+            )
+        {
+            let s: String = chars[start..i].iter().collect();
+            return Ok((Word::literal(s), i));
+        }
+        // Otherwise rewind and lex as general bare word (e.g. `2026-01-01` or `123abc`)
+        i = start;
+    }
+
+    // General bare word (command names, file paths like `sub\note.txt`, flags like `-PathType`, `cmd.exe`, `/d`)
+    let mut parts = Vec::new();
+    let mut buf = String::new();
+
+    while i < chars.len() {
+        let ch = chars[i];
+        if is_word_terminator(ch) {
+            break;
+        }
+        if matches!(ch, '>' | '{' | '}' | '(' | ')' | ',' | '[' | ']') {
+            break;
+        }
+        // Stop before '=' only at end of bare key inside hashtable/assignment
+        if ch == '=' && !buf.is_empty() && !buf.contains(['\\', '/', ':']) {
+            // Note: allow `=` inside native args only if it's quoted; in bare key=val (like `@{ a=1 }`),
+            // wait: what about `key=val` in native args? We only break on `=` if it's followed by space or starts an assignment.
+            // Wait: in Tier 0 we had `$x = 1`, `@{ a = 1 }`, `findstr /C:beta`. If we break only when `=` is at start (already handled) or preceded by `$var`:
+        }
+        if ch == '`' && i + 1 < chars.len() {
+            buf.push(decode_backtick_escape(chars[i + 1]));
+            i += 2;
+            continue;
+        }
+        if ch == '$' {
+            if i + 1 < chars.len() && chars[i + 1] == '(' {
+                return Err("inline subexpression in bare word".into());
+            }
+            if let Some((part, next_i)) = try_lex_var(chars, i)? {
+                if !buf.is_empty() {
+                    parts.push(WordPart::Literal(std::mem::take(&mut buf)));
+                }
+                parts.push(part);
+                i = next_i;
+                continue;
+            }
+        }
+        buf.push(ch);
+        i += 1;
+    }
+
+    if !buf.is_empty() || parts.is_empty() {
+        parts.push(WordPart::Literal(buf));
+    }
+
+    Ok((
+        Word {
+            parts,
+            quoted: false,
+            single_quoted: false,
+        },
+        i,
+    ))
+}
+
+fn extract_balanced_parens(chars: &[char], mut i: usize) -> Result<(String, usize), String> {
+    let mut depth = 1usize;
+    let mut out = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+
+    while i < chars.len() {
+        let ch = chars[i];
+        if in_single {
+            out.push(ch);
+            if ch == '\'' {
+                if i + 1 < chars.len() && chars[i + 1] == '\'' {
+                    out.push('\'');
+                    i += 2;
+                    continue;
+                }
+                in_single = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_double {
+            out.push(ch);
+            if ch == '`' && i + 1 < chars.len() {
+                out.push(chars[i + 1]);
+                i += 2;
+                continue;
+            }
+            if ch == '"' {
+                in_double = false;
+            }
+            i += 1;
+            continue;
+        }
+        match ch {
+            '\'' => {
+                in_single = true;
+                out.push(ch);
+            }
+            '"' => {
+                in_double = true;
+                out.push(ch);
+            }
+            '(' => {
+                depth += 1;
+                out.push(ch);
+            }
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Ok((out, i + 1));
+                }
+                out.push(ch);
+            }
+            _ => out.push(ch),
+        }
+        i += 1;
+    }
+    Err("unterminated $(...) subexpression in double-quoted string".into())
+}
+
+fn try_lex_var(chars: &[char], i: usize) -> Result<Option<(WordPart, usize)>, String> {
+    if i + 1 >= chars.len() {
+        return Ok(None);
+    }
+    let next = chars[i + 1];
+
+    if next == '?' {
+        return Ok(Some((WordPart::Var("?".into()), i + 2)));
+    }
+    if next == '$' || next == '^' {
+        return Err(format!("automatic variable ${}", next));
+    }
+
+    if next == '{' {
+        let mut j = i + 2;
+        let mut name = String::new();
+        while j < chars.len() && chars[j] != '}' {
+            name.push(chars[j]);
+            j += 1;
+        }
+        if j >= chars.len() {
+            return Err("unterminated braced variable".into());
+        }
+        return classify_var_name(&name).map(|p| Some((p, j + 1)));
+    }
+
+    if !is_var_char(next) {
+        return Ok(None);
+    }
+
+    let mut j = i + 1;
+    let mut name = String::new();
+    while j < chars.len() && is_var_char(chars[j]) {
+        name.push(chars[j]);
+        j += 1;
+    }
+
+    if j < chars.len() && chars[j] == ':' {
+        let scope = name.to_ascii_lowercase();
+        let mut k = j + 1;
+        let mut rest = String::new();
+        while k < chars.len() && is_var_char(chars[k]) {
+            rest.push(chars[k]);
+            k += 1;
+        }
+        if rest.is_empty() {
+            return Err(format!("empty scoped variable name ${}:", scope));
+        }
+        if scope == "env" {
+            return Ok(Some((WordPart::EnvVar(rest), k)));
+        }
+        return Err(format!("unsupported variable scope '${}:{}'", scope, rest));
+    }
+
+    Ok(Some((WordPart::Var(name), j)))
+}
+
+fn classify_var_name(name: &str) -> Result<WordPart, String> {
+    if let Some((scope, rest)) = name.split_once(':') {
+        if scope.eq_ignore_ascii_case("env") {
+            return Ok(WordPart::EnvVar(rest.to_string()));
+        }
+        return Err(format!("unsupported braced variable scope '{}'", scope));
+    }
+    Ok(WordPart::Var(name.to_string()))
+}
+
+fn is_var_char(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || ch == '_'
+}
+
+fn is_word_terminator(ch: char) -> bool {
+    matches!(ch, ' ' | '\t' | '\r' | '\n' | ';' | '|' | '&')
+}
+
+fn decode_backtick_escape(ch: char) -> char {
+    match ch {
+        'n' => '\n',
+        'r' => '\r',
+        't' => '\t',
+        '0' => '\0',
+        'a' => '\x07',
+        'b' => '\x08',
+        'f' => '\x0C',
+        'v' => '\x0B',
+        other => other,
+    }
+}
