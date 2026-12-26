@@ -20,6 +20,7 @@ pub struct ParsedCli {
     pub non_interactive: bool,
     pub no_logo: bool,
     pub no_exit: bool,
+    pub login: bool,
     pub working_directory: Option<String>,
     pub action: CliAction,
 }
@@ -33,6 +34,7 @@ pub fn parse_args(args: &[String]) -> Result<ParsedCli, String> {
             non_interactive: false,
             no_logo: false,
             no_exit: false,
+            login: false,
             working_directory: None,
             action: CliAction::Interactive,
         });
@@ -42,6 +44,7 @@ pub fn parse_args(args: &[String]) -> Result<ParsedCli, String> {
     let mut non_interactive = false;
     let mut no_logo = false;
     let mut no_exit = false;
+    let mut login = false;
     let mut working_directory = None;
 
     let mut i = 0;
@@ -85,6 +88,7 @@ pub fn parse_args(args: &[String]) -> Result<ParsedCli, String> {
             non_interactive: true,
             no_logo: true,
             no_exit: false,
+            login: false,
             working_directory: None,
             action: CliAction::Stats(opts),
         });
@@ -106,6 +110,9 @@ pub fn parse_args(args: &[String]) -> Result<ParsedCli, String> {
             } else if is_flag(&flag, "noexit", "noe") {
                 no_exit = true;
                 i += 1;
+            } else if is_flag(&flag, "login", "l") {
+                login = true;
+                i += 1;
             } else if is_flag(&flag, "executionpolicy", "ep") {
                 if i + 1 >= args.len() {
                     return Err("missing value for -ExecutionPolicy".into());
@@ -123,6 +130,7 @@ pub fn parse_args(args: &[String]) -> Result<ParsedCli, String> {
                     non_interactive,
                     no_logo,
                     no_exit,
+                    login,
                     working_directory,
                     action: CliAction::Fallback(format!("unsupported flag {}", arg)),
                 });
@@ -132,6 +140,7 @@ pub fn parse_args(args: &[String]) -> Result<ParsedCli, String> {
                     non_interactive,
                     no_logo,
                     no_exit,
+                    login,
                     working_directory,
                     action: CliAction::Version,
                 });
@@ -143,6 +152,7 @@ pub fn parse_args(args: &[String]) -> Result<ParsedCli, String> {
                         non_interactive,
                         no_logo,
                         no_exit,
+                        login,
                         working_directory,
                         action: CliAction::Command(String::new()),
                     });
@@ -157,6 +167,7 @@ pub fn parse_args(args: &[String]) -> Result<ParsedCli, String> {
                         non_interactive,
                         no_logo,
                         no_exit,
+                        login,
                         working_directory,
                         action: CliAction::Command(buf),
                     });
@@ -168,6 +179,7 @@ pub fn parse_args(args: &[String]) -> Result<ParsedCli, String> {
                     non_interactive,
                     no_logo,
                     no_exit,
+                    login,
                     working_directory,
                     action: CliAction::Command(cmd),
                 });
@@ -181,6 +193,7 @@ pub fn parse_args(args: &[String]) -> Result<ParsedCli, String> {
                     non_interactive,
                     no_logo,
                     no_exit,
+                    login,
                     working_directory,
                     action: CliAction::Command(decoded),
                 });
@@ -190,6 +203,7 @@ pub fn parse_args(args: &[String]) -> Result<ParsedCli, String> {
                     non_interactive,
                     no_logo,
                     no_exit,
+                    login,
                     working_directory,
                     action: CliAction::Fallback("-File delegated to pwsh in Tier 0".into()),
                 });
@@ -199,6 +213,7 @@ pub fn parse_args(args: &[String]) -> Result<ParsedCli, String> {
                     non_interactive,
                     no_logo,
                     no_exit,
+                    login,
                     working_directory,
                     action: CliAction::Fallback(format!("unrecognized CLI flag '{}'", arg)),
                 });
@@ -210,6 +225,7 @@ pub fn parse_args(args: &[String]) -> Result<ParsedCli, String> {
                 non_interactive,
                 no_logo,
                 no_exit,
+                login,
                 working_directory,
                 action: CliAction::Fallback(format!("positional CLI argument '{}'", arg)),
             });
@@ -221,6 +237,7 @@ pub fn parse_args(args: &[String]) -> Result<ParsedCli, String> {
         non_interactive,
         no_logo,
         no_exit,
+        login,
         working_directory,
         action: CliAction::Interactive,
     })

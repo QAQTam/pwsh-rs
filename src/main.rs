@@ -44,11 +44,16 @@ fn main() -> ExitCode {
 
     let no_logo = parsed_cli.no_logo;
     let no_exit = parsed_cli.no_exit;
+    let login = parsed_cli.login;
 
     let script = match parsed_cli.action {
         CliAction::Command(cmd) => cmd,
         CliAction::Interactive => {
-            let code = run_repl(Executor::new(), no_logo, trace, fallback_enabled);
+            let mut executor = Executor::new();
+            if login {
+                let _ = executor.refresh_env_from_registry();
+            }
+            let code = run_repl(executor, no_logo, trace, fallback_enabled);
             return exit_code_from_i32(code);
         }
         CliAction::Stats(opts) => match run_stats(&opts) {
@@ -85,6 +90,9 @@ fn main() -> ExitCode {
     match parse_script(&script) {
         ParseOutcome::Ast(ast) => {
             let mut executor = Executor::new();
+            if login {
+                let _ = executor.refresh_env_from_registry();
+            }
             match executor.execute_script(&ast) {
                 ExecOutcome::Completed(code) => {
                     let ms = start.elapsed().as_secs_f64() * 1000.0;

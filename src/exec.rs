@@ -10,8 +10,8 @@ use regex::RegexBuilder;
 
 use crate::ast::*;
 use crate::builtins::{
-    BuiltinContext, EvalArg, ScriptBlockRunner, preflight_builtin, resolve_builtin, resolve_path,
-    run_builtin, wildcard_match_case,
+    BuiltinContext, BuiltinKind, EvalArg, ScriptBlockRunner, core as builtin_core,
+    preflight_builtin, resolve_builtin, resolve_path, run_builtin, wildcard_match_case,
 };
 use crate::coreutils::CoreutilsBridge;
 use crate::output::{OutDefaultFormatter, render_values_standalone};
@@ -99,6 +99,14 @@ impl Executor {
             .values()
             .map(|(k, v)| (k.clone(), Some(v.clone())))
             .collect()
+    }
+
+    pub fn refresh_env_from_registry(&mut self) -> Result<platform::RefreshStats, String> {
+        platform::refresh_env_from_registry(&mut self.env_map)
+    }
+
+    fn path_env(&self) -> Option<&str> {
+        self.env_map.get("PATH").map(|(_, v)| v.as_str())
     }
 
     pub fn execute_script(&mut self, script: &Script) -> ExecOutcome {
@@ -213,14 +221,39 @@ impl Executor {
                                 _ => None,
                             })
                             .collect();
-                        preflight_builtin(builtin, &cmd_name, &raw_flags)?;
-                    } else if let Some(exe_path) = platform::resolve_executable(&cmd_name, &self.cwd)
+                        let overlapped = CoreutilsBridge::is_overlapped_alias(&cmd_name);
+                        if overlapped
+                            && CoreutilsBridge::prefer_coreutils(&self.env_map)
+                            && self
+                                .coreutils
+                                .resolve(&cmd_name, &self.cwd, &self.env_map)
+                                .is_some()
+                        {
+                            // Explicit GNU-first mode (`PS_PREFER_COREUTILS=1`).
+                        } else if let Err(err) = preflight_builtin(builtin, &cmd_name, &raw_flags) {
+                            if overlapped
+                                && self
+                                    .coreutils
+                                    .resolve(&cmd_name, &self.cwd, &self.env_map)
+                                    .is_some()
+                            {
+                                // Smart bilingual routing for GNU flags (e.g. `ls -la`, `rm -rf`, `cat -n`).
+                            } else {
+                                return Err(err);
+                            }
+                        }
+                    } else if let Some(exe_path) =
+                        platform::resolve_executable(&cmd_name, &self.cwd, self.path_env())
                     {
                         if platform::is_ps1_script(&exe_path) {
                             return Err(format!("PowerShell script '{}'", exe_path.display()));
                         }
-                    } else if self.coreutils.resolve(&cmd_name, &self.cwd).is_some() {
-                        // Handled natively via microsoft/coreutils multi-call binary!
+                    } else if self
+                        .coreutils
+                        .resolve(&cmd_name, &self.cwd, &self.env_map)
+                        .is_some()
+                    {
+                        // Handled natively via microsoft/coreutils multi-call binary (including `la`/`ll`)!
                     } else {
                         return Err(format!(
                             "unknown command '{}' (may be cmdlet/alias/function)",
@@ -584,33 +617,66 @@ impl Executor {
             }
             ElementKind::Command(cmd) => {
                 let cmd_name = self.expand_word(&cmd.name)?.to_ps_string();
-
-                if let Some(builtin) = resolve_builtin(&cmd_name) {
-                    let mut eval_args = Vec::with_capacity(cmd.args.len());
-                    for arg in &cmd.args {
-                        eval_args.push(self.eval_command_arg(arg)?);
-                    }
-
-                    // Split borrow cleanly via temporary take of cwd / dir_stack
-                    let mut cwd = std::mem::take(&mut self.cwd);
-                    let mut dir_stack = std::mem::take(&mut self.dir_stack);
-                    let mut ctx = BuiltinContext {
-                        cwd: &mut cwd,
-                        dir_stack: &mut dir_stack,
-                        input,
-                    };
-                    let res = run_builtin(builtin, &cmd_name, &eval_args, &mut ctx, self);
-                    self.cwd = cwd;
-                    self.dir_stack = dir_stack;
-
-                    let res = res?;
-                    return Ok((res.values, res.stderr, res.success));
+                let mut eval_args = Vec::with_capacity(cmd.args.len());
+                for arg in &cmd.args {
+                    eval_args.push(self.eval_command_arg(arg)?);
                 }
 
-                // Native external executable
+                let mut routed_coreutils = None;
+
+                if let Some(builtin) = resolve_builtin(&cmd_name) {
+                    if builtin == BuiltinKind::RefreshEnv {
+                        let res = builtin_core::run_refresh_env(&eval_args, &mut self.env_map)?;
+                        return Ok((res.values, res.stderr, res.success));
+                    }
+
+                    let overlapped = CoreutilsBridge::is_overlapped_alias(&cmd_name);
+                    let eval_raw_flags: Vec<Option<String>> =
+                        eval_args.iter().map(|a| a.as_str()).collect();
+                    let prefer_cu =
+                        overlapped && CoreutilsBridge::prefer_coreutils(&self.env_map);
+                    let preflight_res = if prefer_cu {
+                        Err("PS_PREFER_COREUTILS=1".into())
+                    } else {
+                        preflight_builtin(builtin, &cmd_name, &eval_raw_flags)
+                    };
+
+                    match preflight_res {
+                        Ok(()) => {
+                            // Split borrow cleanly via temporary take of cwd / dir_stack
+                            let mut cwd = std::mem::take(&mut self.cwd);
+                            let mut dir_stack = std::mem::take(&mut self.dir_stack);
+                            let mut ctx = BuiltinContext {
+                                cwd: &mut cwd,
+                                dir_stack: &mut dir_stack,
+                                input,
+                            };
+                            let res =
+                                run_builtin(builtin, &cmd_name, &eval_args, &mut ctx, self);
+                            self.cwd = cwd;
+                            self.dir_stack = dir_stack;
+
+                            let res = res?;
+                            return Ok((res.values, res.stderr, res.success));
+                        }
+                        Err(err) => {
+                            if overlapped {
+                                routed_coreutils =
+                                    self.coreutils.resolve(&cmd_name, &self.cwd, &self.env_map);
+                                if routed_coreutils.is_none() {
+                                    return Err(err);
+                                }
+                            } else {
+                                return Err(err);
+                            }
+                        }
+                    }
+                }
+
+                // Native external executable or coreutils applet
                 let mut str_args = Vec::new();
-                for arg in &cmd.args {
-                    match self.eval_command_arg(arg)? {
+                for arg in eval_args {
+                    match arg {
                         EvalArg::Value(v) => str_args.push(v.to_ps_string()),
                         EvalArg::List(vals) => {
                             let joined = vals
@@ -626,14 +692,18 @@ impl Executor {
                     }
                 }
 
-                let (exe_path, leading_applet) =
-                    if let Some(p) = platform::resolve_executable(&cmd_name, &self.cwd) {
-                        (p, None)
-                    } else if let Some(m) = self.coreutils.resolve(&cmd_name, &self.cwd) {
-                        (m.binary, m.applet)
-                    } else {
-                        return Err(format!("command '{}' not found at runtime", cmd_name));
-                    };
+                let (exe_path, prefix_args) = if let Some(m) = routed_coreutils {
+                    (m.binary, m.prefix_args)
+                } else if let Some(p) =
+                    platform::resolve_executable(&cmd_name, &self.cwd, self.path_env())
+                {
+                    (p, Vec::new())
+                } else if let Some(m) = self.coreutils.resolve(&cmd_name, &self.cwd, &self.env_map)
+                {
+                    (m.binary, m.prefix_args)
+                } else {
+                    return Err(format!("command '{}' not found at runtime", cmd_name));
+                };
 
                 if platform::is_ps1_script(&exe_path) {
                     return Err(format!("PowerShell script '{}'", exe_path.display()));
@@ -645,8 +715,8 @@ impl Executor {
                     c
                 } else {
                     let mut c = Command::new(&exe_path);
-                    if let Some(applet) = leading_applet {
-                        c.arg(applet);
+                    if !prefix_args.is_empty() {
+                        c.args(&prefix_args);
                     }
                     c.args(&str_args);
                     c

@@ -1,10 +1,11 @@
+use std::collections::HashMap;
 use std::env;
 use std::path::{Path, PathBuf};
 
 use crate::platform;
 
 /// Known applets packaged in Microsoft's multi-call `coreutils.exe`
-/// (from `microsoft/coreutils` Cargo.toml).
+/// (from `microsoft/coreutils` Cargo.toml). Must remain sorted for binary_search.
 const COREUTILS_APPLETS: &[&str] = &[
     "arch",
     "b2sum",
@@ -89,12 +90,13 @@ const COREUTILS_APPLETS: &[&str] = &[
 #[derive(Debug, Clone)]
 pub struct CoreutilsMatch {
     pub binary: PathBuf,
-    /// `Some(applet)` when invoking `coreutils.exe <applet> ...`; `None` when user directly invoked `coreutils ...`.
-    pub applet: Option<String>,
+    /// Leading arguments prepended before user arguments
+    /// (e.g. `["ls"]`, `["ls", "-la"]`, or `[]` when directly invoking `coreutils`).
+    pub prefix_args: Vec<String>,
 }
 
 /// Lazy locator for `microsoft/coreutils` multi-call binary (`coreutils.exe`).
-/// Zero cost until an unknown command is actually looked up.
+/// Zero cost until a coreutils applet or GNU-flag fallback is actually looked up.
 #[derive(Debug, Default)]
 pub struct CoreutilsBridge {
     searched: bool,
@@ -106,17 +108,38 @@ impl CoreutilsBridge {
         Self::default()
     }
 
-    pub fn is_enabled() -> bool {
-        match env::var("PS_COREUTILS") {
-            Ok(v) => !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off"),
-            Err(_) => true,
+    /// Short POSIX/GNU command names that overlap with PowerShell builtin aliases.
+    /// Strict PowerShell `Verb-Noun` cmdlets (e.g. `Get-ChildItem`, `Remove-Item`) are NEVER in this set.
+    pub fn is_overlapped_alias(cmd_name: &str) -> bool {
+        matches!(
+            cmd_name.to_ascii_lowercase().as_str(),
+            "ls" | "cat" | "rm" | "rmdir" | "cp" | "mv" | "mkdir" | "sort" | "echo" | "pwd"
+        )
+    }
+
+    pub fn is_enabled(env_map: &HashMap<String, (String, String)>) -> bool {
+        match env_map.get("PS_COREUTILS") {
+            Some((_, v)) => !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off"),
+            None => true,
+        }
+    }
+
+    pub fn prefer_coreutils(env_map: &HashMap<String, (String, String)>) -> bool {
+        match env_map.get("PS_PREFER_COREUTILS") {
+            Some((_, v)) => matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on"),
+            None => false,
         }
     }
 
     /// Resolve a command name against `coreutils.exe` without touching the filesystem
-    /// unless the name is actually a known applet or `"coreutils"`.
-    pub fn resolve(&mut self, cmd_name: &str, cwd: &Path) -> Option<CoreutilsMatch> {
-        if !Self::is_enabled() {
+    /// unless the name is actually a known applet, `"coreutils"`, or a shortcut (`la`/`ll`).
+    pub fn resolve(
+        &mut self,
+        cmd_name: &str,
+        cwd: &Path,
+        env_map: &HashMap<String, (String, String)>,
+    ) -> Option<CoreutilsMatch> {
+        if !Self::is_enabled(env_map) {
             return None;
         }
         // Only match bare command names (no path separators).
@@ -127,37 +150,38 @@ impl CoreutilsBridge {
         let lower = cmd_name.to_ascii_lowercase();
         let stripped = lower.strip_suffix(".exe").unwrap_or(&lower);
 
-        let is_direct = stripped == "coreutils";
-        let is_applet = !is_direct && COREUTILS_APPLETS.binary_search(&stripped).is_ok();
-        if !is_direct && !is_applet {
-            return None;
-        }
+        let prefix_args: Vec<String> = match stripped {
+            "coreutils" => Vec::new(),
+            "la" => vec!["ls".into(), "-la".into()],
+            "ll" => vec!["ls".into(), "-l".into()],
+            other if COREUTILS_APPLETS.binary_search(&other).is_ok() => vec![other.to_string()],
+            _ => return None,
+        };
 
-        let bin = self.locate_binary(cwd)?;
+        let bin = self.locate_binary(cwd, env_map)?;
         Some(CoreutilsMatch {
             binary: bin,
-            applet: if is_direct {
-                None
-            } else {
-                Some(stripped.to_string())
-            },
+            prefix_args,
         })
     }
 
-    fn locate_binary(&mut self, cwd: &Path) -> Option<PathBuf> {
+    fn locate_binary(
+        &mut self,
+        cwd: &Path,
+        env_map: &HashMap<String, (String, String)>,
+    ) -> Option<PathBuf> {
+        // 1. Explicit env override `PS_COREUTILS_BIN` (always checked dynamically)
+        if let Some((_, custom)) = env_map.get("PS_COREUTILS_BIN") {
+            let p = PathBuf::from(custom.trim());
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+
         if self.searched {
             return self.binary.clone();
         }
         self.searched = true;
-
-        // 1. Explicit env override `PS_COREUTILS_BIN`
-        if let Ok(custom) = env::var("PS_COREUTILS_BIN") {
-            let p = PathBuf::from(custom.trim());
-            if p.is_file() {
-                self.binary = Some(p.clone());
-                return Some(p);
-            }
-        }
 
         let exe_name = if cfg!(windows) {
             "coreutils.exe"
@@ -176,8 +200,9 @@ impl CoreutilsBridge {
             }
         }
 
-        // 3. System PATH
-        if let Some(found) = platform::resolve_executable(exe_name, cwd) {
+        // 3. System / session PATH
+        let path_env = env_map.get("PATH").map(|(_, v)| v.as_str());
+        if let Some(found) = platform::resolve_executable(exe_name, cwd, path_env) {
             self.binary = Some(found.clone());
             return Some(found);
         }

@@ -91,6 +91,7 @@ pub enum BuiltinKind {
     OutNull,
     OutString,
     JoinString,
+    RefreshEnv,
     // Content
     GetContent,
     SetContent,
@@ -132,6 +133,7 @@ pub fn resolve_builtin(name: &str) -> Option<BuiltinKind> {
         "out-null" => Some(BuiltinKind::OutNull),
         "out-string" => Some(BuiltinKind::OutString),
         "join-string" => Some(BuiltinKind::JoinString),
+        "refreshenv" | "update-environment" => Some(BuiltinKind::RefreshEnv),
         // Content
         "get-content" | "cat" | "gc" | "type" => Some(BuiltinKind::GetContent),
         "set-content" | "sc" => Some(BuiltinKind::SetContent),
@@ -181,7 +183,8 @@ pub fn preflight_builtin(
         BuiltinKind::WriteOutput
         | BuiltinKind::OutNull
         | BuiltinKind::OutString
-        | BuiltinKind::JoinString => core::preflight(kind, raw_args),
+        | BuiltinKind::JoinString
+        | BuiltinKind::RefreshEnv => core::preflight(kind, raw_args),
         BuiltinKind::GetContent
         | BuiltinKind::SetContent
         | BuiltinKind::AddContent
@@ -222,6 +225,7 @@ pub fn run_builtin(
         | BuiltinKind::OutNull
         | BuiltinKind::OutString
         | BuiltinKind::JoinString => core::run(kind, args, ctx),
+        BuiltinKind::RefreshEnv => unreachable!("RefreshEnv is executed directly by Executor"),
         BuiltinKind::GetContent
         | BuiltinKind::SetContent
         | BuiltinKind::AddContent

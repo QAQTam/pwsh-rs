@@ -1,4 +1,7 @@
+use std::collections::HashMap;
+
 use crate::output::render_values_standalone;
+use crate::platform;
 use crate::value::{Value, flatten_into_stream};
 
 use super::{BuiltinContext, BuiltinKind, BuiltinResult, EvalArg, is_param, normalize_pipeline_input};
@@ -52,6 +55,14 @@ pub fn preflight(kind: BuiltinKind, raw_args: &[Option<String>]) -> Result<(), S
                     }
                 }
                 i += 1;
+            }
+            Ok(())
+        }
+        BuiltinKind::RefreshEnv => {
+            for a in raw_args.iter().flatten() {
+                if !is_param(a, &["-quiet", "-q"]) {
+                    return Err(format!("refreshenv parameter '{}'", a));
+                }
             }
             Ok(())
         }
@@ -183,5 +194,36 @@ fn push_eval_arg(arg: &EvalArg, out: &mut Vec<Value>) {
             }
         }
         EvalArg::ScriptBlock(_) => {}
+    }
+}
+
+pub fn run_refresh_env(
+    args: &[EvalArg],
+    env_map: &mut HashMap<String, (String, String)>,
+) -> Result<BuiltinResult, String> {
+    let mut quiet = false;
+    for a in args {
+        if let Some(s) = a.as_str() {
+            if is_param(&s, &["-quiet", "-q"]) {
+                quiet = true;
+            } else {
+                return Err(format!("refreshenv parameter '{}'", s));
+            }
+        }
+    }
+
+    match platform::refresh_env_from_registry(env_map) {
+        Ok(stats) => {
+            if quiet {
+                Ok(BuiltinResult::empty(true))
+            } else {
+                let msg = format!(
+                    "Refreshed environment variables from Windows Registry (loaded {}, updated {}, added {}).",
+                    stats.total_loaded, stats.updated, stats.added
+                );
+                Ok(BuiltinResult::values(vec![Value::String(msg)]))
+            }
+        }
+        Err(e) => Ok(BuiltinResult::error(format!("refreshenv: {}\n", e))),
     }
 }

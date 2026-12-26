@@ -5,7 +5,8 @@ A fast, native Rust PowerShell 7 subset engine with **transparent fallback** to 
 ## Implemented Tiers
 
 - **Tier 0 (CLI, Native Glue & Fallback)**:
-  - `pwsh` CLI flags (`-NoProfile`/`-nop`, `-NonInteractive`/`-noni`, `-NoLogo`, `-ExecutionPolicy`/`-ep`, `-WorkingDirectory`/`-wd`, `-Command`/`-c`, `-EncodedCommand`/`-e`).
+  - `pwsh` CLI flags (`-NoProfile`/`-nop`, `-NonInteractive`/`-noni`, `-NoLogo`, `-NoExit`/`-noe`, `-Login`/`-l`, `-ExecutionPolicy`/`-ep`, `-WorkingDirectory`/`-wd`, `-Command`/`-c`, `-EncodedCommand`/`-e`).
+  - `refreshenv` (`Update-Environment`) builtin and `-Login`/`-l` startup flag to reload fresh Machine + User environment variables directly from the Windows Registry via `windows-sys`.
   - Pipeline chains (`&&`, `||`, `;`), redirections (`>`, `>>`, `2>&1`, `2>$null`, `*>`), `$env:VAR`, `$LASTEXITCODE`, `$?`, `exit N`, call operator `&`.
   - Pre-execution static preflight check with zero-side-effect transparent fallback to real `pwsh`.
 - **Tier 1 (Language, Expressions & Control Flow)**:
@@ -26,7 +27,8 @@ A fast, native Rust PowerShell 7 subset engine with **transparent fallback** to 
 - **`PS_FALLBACK`** (default: `0`):
   - `0` / unset: **Strict native mode (default)**. Unsupported syntax/cmdlets fail fast with a clear reason instead of silently launching `pwsh`, so missing capabilities surface immediately.
   - `1` / `true`: Opt in to transparent fallback to system `pwsh`.
-- **`PS_COREUTILS`** (default: `1`): Auto-discover Microsoft's multi-call `coreutils.exe` (`PS_COREUTILS_BIN`, sibling next to `pwsh-rs.exe`, `PATH`, or workspace `../coreutils/target/release/coreutils.exe`) to seamlessly run 70+ GNU utilities (`grep`, `wc`, `cut`, `head`, `tail`, `uniq`, `tr`, `seq`, `sha256sum`, `xargs`, etc.) inside PowerShell pipelines. Set `PS_COREUTILS=0` to disable.
+- **`PS_COREUTILS`** (default: `1`): Auto-discover Microsoft's multi-call `coreutils.exe` (`PS_COREUTILS_BIN`, sibling next to `pwsh-rs.exe`, `PATH`, or workspace `../coreutils/target/release/coreutils.exe`) to seamlessly run 80 GNU utilities (`grep`, `wc`, `cut`, `head`, `tail`, `uniq`, `tr`, `seq`, `sha256sum`, `xargs`, etc.) inside PowerShell pipelines, plus `la` (`ls -la`) / `ll` (`ls -l`) shortcuts and **smart bilingual routing** for overlapping short names (`ls -la`, `rm -rf`, `cat -n`, `mkdir -p`, `cp -r`, `mv -f`, `sort -u`, `echo -n`, `pwd -P` route to `coreutils.exe`, while `ls -Recurse` / `Get-ChildItem` stay native PowerShell). Set `PS_COREUTILS=0` to disable.
+- **`PS_PREFER_COREUTILS`** (default: `0`): Set to `1` / `true` to prefer GNU `coreutils.exe` by default for overlapping short aliases (`ls`, `cat`, `rm`, `cp`, `mv`, `mkdir`, `rmdir`, `sort`, `echo`, `pwd`) while keeping `Verb-Noun` cmdlets strictly PowerShell.
 - **`PS_LOG`** (default: `failures`):
   - `failures` (default): Zero I/O on native success; automatically logs failures, unsupported gaps, and fallbacks as JSONL.
   - `all` / `1`: Log every invocation (including native hit rate & latency).

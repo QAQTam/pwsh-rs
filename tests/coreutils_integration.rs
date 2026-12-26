@@ -126,3 +126,201 @@ fn coreutils_hybrid_powershell_and_gnu_pipelines() {
         .unwrap();
     assert_eq!(disabled.status.code(), Some(1));
 }
+
+#[test]
+fn smart_bilingual_routing_gnu_flags_and_shortcuts() {
+    let cu = built_coreutils_bin();
+    if !cu.is_file() {
+        eprintln!(
+            "Skipping smart routing test: '{}' not built yet",
+            cu.display()
+        );
+        return;
+    }
+
+    let tmp = TempDir::new().unwrap();
+    std::fs::write(tmp.path().join(".hidden"), "secret\r\n").unwrap();
+    std::fs::write(tmp.path().join("notes.txt"), "beta\r\nalpha\r\nbeta\r\n").unwrap();
+
+    // 1. `ls -la` smartly routes to `coreutils ls -la` and lists dotfiles + permissions
+    let ls_la = Command::new(pwsh_rs_bin())
+        .args(["-NoProfile", "-Command", "ls -la"])
+        .current_dir(tmp.path())
+        .env("PS_LOG", "0")
+        .env("PS_FALLBACK", "0")
+        .output()
+        .unwrap();
+    assert_eq!(
+        ls_la.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&ls_la.stderr)
+    );
+    let ls_la_out = String::from_utf8_lossy(&ls_la.stdout);
+    assert!(ls_la_out.contains(".hidden"), "stdout:\n{}", ls_la_out);
+    assert!(ls_la_out.contains("notes.txt"), "stdout:\n{}", ls_la_out);
+
+    // 2. `ls -Name` stays native PowerShell `Get-ChildItem -Name`
+    let ls_ps = Command::new(pwsh_rs_bin())
+        .args(["-NoProfile", "-Command", "ls -Name"])
+        .current_dir(tmp.path())
+        .env("PS_LOG", "0")
+        .env("PS_FALLBACK", "0")
+        .output()
+        .unwrap();
+    assert_eq!(ls_ps.status.code(), Some(0));
+    let ls_ps_out = String::from_utf8_lossy(&ls_ps.stdout);
+    assert!(ls_ps_out.contains("notes.txt"), "stdout:\n{}", ls_ps_out);
+
+    // 3. Strict PowerShell Verb-Noun `Get-ChildItem -la` must NOT silently route to coreutils
+    let strict_gci = Command::new(pwsh_rs_bin())
+        .args(["-NoProfile", "-Command", "Get-ChildItem -la"])
+        .current_dir(tmp.path())
+        .env("PS_LOG", "0")
+        .env("PS_FALLBACK", "0")
+        .output()
+        .unwrap();
+    assert_eq!(strict_gci.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&strict_gci.stderr).contains("Get-ChildItem parameter '-la'")
+    );
+
+    // 4. `la` and `ll` convenience shortcuts work out of the box
+    let la_out = Command::new(pwsh_rs_bin())
+        .args(["-NoProfile", "-Command", "la"])
+        .current_dir(tmp.path())
+        .env("PS_LOG", "0")
+        .env("PS_FALLBACK", "0")
+        .output()
+        .unwrap();
+    assert_eq!(la_out.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&la_out.stdout).contains(".hidden"));
+
+    // 5. `mkdir -p`, `cp -r`, `rm -rf` work seamlessly via smart routing
+    let fs_ops = Command::new(pwsh_rs_bin())
+        .args([
+            "-NoProfile",
+            "-Command",
+            "mkdir -p deep/a/b; cp -r deep deep_copy; rm -rf deep; Test-Path deep; Test-Path deep_copy/a/b",
+        ])
+        .current_dir(tmp.path())
+        .env("PS_LOG", "0")
+        .env("PS_FALLBACK", "0")
+        .output()
+        .unwrap();
+    assert_eq!(
+        fs_ops.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&fs_ops.stderr)
+    );
+    let fs_text = String::from_utf8_lossy(&fs_ops.stdout).replace("\r\n", "\n");
+    assert_eq!(fs_text, "False\nTrue\n");
+
+    // 6. `cat -n`, `sort -u`, `echo -n` route cleanly to coreutils
+    let cat_n = Command::new(pwsh_rs_bin())
+        .args(["-NoProfile", "-Command", "cat -n notes.txt"])
+        .current_dir(tmp.path())
+        .env("PS_LOG", "0")
+        .env("PS_FALLBACK", "0")
+        .output()
+        .unwrap();
+    assert_eq!(cat_n.status.code(), Some(0));
+    let cat_n_out = String::from_utf8_lossy(&cat_n.stdout);
+    assert!(cat_n_out.contains("1\tbeta") || cat_n_out.contains("1  beta"), "stdout: {:?}", cat_n_out);
+
+    let sort_u = Command::new(pwsh_rs_bin())
+        .args(["-NoProfile", "-Command", "Get-Content notes.txt | sort -u"])
+        .current_dir(tmp.path())
+        .env("PS_LOG", "0")
+        .env("PS_FALLBACK", "0")
+        .output()
+        .unwrap();
+    assert_eq!(sort_u.status.code(), Some(0));
+    let sort_u_out = String::from_utf8_lossy(&sort_u.stdout).replace("\r\n", "\n");
+    assert_eq!(sort_u_out, "alpha\nbeta\n");
+
+    let echo_n = Command::new(pwsh_rs_bin())
+        .args(["-NoProfile", "-Command", "echo -n hello"])
+        .current_dir(tmp.path())
+        .env("PS_LOG", "0")
+        .env("PS_FALLBACK", "0")
+        .output()
+        .unwrap();
+    assert_eq!(echo_n.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&echo_n.stdout), "hello");
+
+    // 7. `PS_PREFER_COREUTILS=1` routes bare `ls` to GNU coreutils instead of PowerShell table
+    let gnu_ls = Command::new(pwsh_rs_bin())
+        .args(["-NoProfile", "-Command", "ls"])
+        .current_dir(tmp.path())
+        .env("PS_LOG", "0")
+        .env("PS_FALLBACK", "0")
+        .env("PS_PREFER_COREUTILS", "1")
+        .output()
+        .unwrap();
+    assert_eq!(gnu_ls.status.code(), Some(0));
+    let gnu_ls_out = String::from_utf8_lossy(&gnu_ls.stdout);
+    assert!(!gnu_ls_out.contains("LastWriteTime"), "expected GNU ls, got:\n{}", gnu_ls_out);
+    assert!(gnu_ls_out.contains("notes.txt"), "stdout:\n{}", gnu_ls_out);
+}
+
+#[test]
+fn refreshenv_and_login_reload_windows_registry_env() {
+    // Deliberately corrupt PATH and add a custom session-only variable;
+    // `refreshenv` must restore PATH from Windows Registry while keeping session-only vars.
+    let out = Command::new(pwsh_rs_bin())
+        .args([
+            "-NoProfile",
+            "-Command",
+            "$env:PATH = 'C:\\BogusOnly'; $env:PWSH_RS_SESSION_ONLY = 'keep_me'; refreshenv; $env:PATH; $env:PWSH_RS_SESSION_ONLY",
+        ])
+        .env("PS_LOG", "0")
+        .env("PS_FALLBACK", "0")
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("Refreshed environment variables from Windows Registry"),
+        "stdout:\n{}",
+        stdout
+    );
+    assert!(
+        stdout.to_ascii_lowercase().contains("system32"),
+        "expected restored Windows System32 in PATH:\n{}",
+        stdout
+    );
+    assert!(
+        stdout.contains("keep_me"),
+        "expected session-only env var preserved:\n{}",
+        stdout
+    );
+
+    // `-Login` / `-l` refreshes from Registry at startup without printing noise
+    let login_out = Command::new(pwsh_rs_bin())
+        .args(["-l", "-NoProfile", "-Command", "$env:PATH"])
+        .env("PATH", r"C:\BogusOnly")
+        .env("PS_LOG", "0")
+        .env("PS_FALLBACK", "0")
+        .output()
+        .unwrap();
+    assert_eq!(
+        login_out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&login_out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&login_out.stdout)
+            .to_ascii_lowercase()
+            .contains("system32"),
+        "expected -l to reload System32 into PATH:\n{}",
+        String::from_utf8_lossy(&login_out.stdout)
+    );
+}

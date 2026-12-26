@@ -34,9 +34,9 @@ pub fn init_console() {
 pub fn init_console() {}
 
 /// Resolve an external executable on Windows using Win32 SearchPathW (via windows-sys 0.101.0)
-/// plus PATHEXT awareness, or fallback to PATH lookup.
+/// plus PATHEXT awareness, honoring dynamic session `PATH` overrides when provided.
 #[cfg(windows)]
-pub fn resolve_executable(name: &str, cwd: &Path) -> Option<PathBuf> {
+pub fn resolve_executable(name: &str, cwd: &Path, path_env: Option<&str>) -> Option<PathBuf> {
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
     use windows_sys::Win32::Storage::FileSystem::SearchPathW;
 
@@ -71,6 +71,16 @@ pub fn resolve_executable(name: &str, cwd: &Path) -> Option<PathBuf> {
         .chain(std::iter::once(0))
         .collect();
 
+    let path_wide: Option<Vec<u16>> = path_env.filter(|p| !p.is_empty()).map(|p| {
+        std::ffi::OsStr::new(p)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    });
+    let search_path_ptr = path_wide
+        .as_ref()
+        .map_or(std::ptr::null(), |v| v.as_ptr());
+
     for ext in exts {
         let ext_wide: Option<Vec<u16>> = ext.as_ref().map(|e| {
             std::ffi::OsStr::new(e)
@@ -85,7 +95,7 @@ pub fn resolve_executable(name: &str, cwd: &Path) -> Option<PathBuf> {
         let mut buf = vec![0u16; 32768];
         let len = unsafe {
             SearchPathW(
-                std::ptr::null(),
+                search_path_ptr,
                 name_wide.as_ptr(),
                 ext_ptr,
                 buf.len() as u32,
@@ -106,7 +116,7 @@ pub fn resolve_executable(name: &str, cwd: &Path) -> Option<PathBuf> {
 }
 
 #[cfg(not(windows))]
-pub fn resolve_executable(name: &str, cwd: &Path) -> Option<PathBuf> {
+pub fn resolve_executable(name: &str, cwd: &Path, path_env: Option<&str>) -> Option<PathBuf> {
     if name.contains('/') {
         let direct = if Path::new(name).is_absolute() {
             PathBuf::from(name)
@@ -115,8 +125,10 @@ pub fn resolve_executable(name: &str, cwd: &Path) -> Option<PathBuf> {
         };
         return direct.is_file().then_some(direct);
     }
-    let path_var = env::var_os("PATH")?;
-    for dir in env::split_paths(&path_var) {
+    let owned = path_env
+        .map(std::ffi::OsString::from)
+        .or_else(|| env::var_os("PATH"))?;
+    for dir in env::split_paths(&owned) {
         let candidate = dir.join(name);
         if candidate.is_file() {
             return Some(candidate);
@@ -319,4 +331,253 @@ pub fn format_pwsh_last_write_time(mtime: SystemTime) -> String {
 #[cfg(not(windows))]
 pub fn format_pwsh_last_write_time(_mtime: SystemTime) -> String {
     String::new()
+}
+
+/// Summary of an environment refresh from the Windows Registry.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct RefreshStats {
+    pub added: usize,
+    pub updated: usize,
+    pub total_loaded: usize,
+}
+
+/// Reload Machine + User environment variables from the Windows Registry into `env_map`,
+/// combining `Machine PATH + User PATH` (Windows Explorer semantics) and expanding `%VAR%`
+/// references while preserving session-only variables not present in the registry.
+#[cfg(windows)]
+pub fn refresh_env_from_registry(
+    env_map: &mut std::collections::HashMap<String, (String, String)>,
+) -> Result<RefreshStats, String> {
+    use std::collections::{HashMap, HashSet};
+    use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
+
+    let machine = read_reg_env_key(
+        HKEY_LOCAL_MACHINE,
+        r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment",
+    )?;
+    let user = read_reg_env_key(HKEY_CURRENT_USER, r"Environment").unwrap_or_default();
+
+    // Merge Machine -> User (preserving original key casing), combining PATH.
+    let mut merged: HashMap<String, (String, String, bool)> = HashMap::new();
+    let mut machine_path: Option<String> = None;
+    let mut user_path: Option<String> = None;
+
+    for (name, val, is_expand) in machine {
+        let upper = name.to_ascii_uppercase();
+        if upper == "PATH" {
+            machine_path = Some(val);
+        } else {
+            merged.insert(upper, (name, val, is_expand));
+        }
+    }
+
+    for (name, val, is_expand) in user {
+        let upper = name.to_ascii_uppercase();
+        if upper == "PATH" {
+            user_path = Some(val);
+        } else {
+            merged.insert(upper, (name, val, is_expand));
+        }
+    }
+
+    // Build combined PATH = Machine PATH + User PATH (case-insensitive deduplication).
+    if machine_path.is_some() || user_path.is_some() {
+        let mut combined_segments = Vec::new();
+        let mut seen = HashSet::new();
+        for raw_path in [machine_path.as_deref(), user_path.as_deref()]
+            .into_iter()
+            .flatten()
+        {
+            for seg in raw_path.split(';') {
+                let trimmed = seg.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let key = trimmed.trim_end_matches('\\').to_ascii_lowercase();
+                if seen.insert(key) {
+                    combined_segments.push(trimmed.to_string());
+                }
+            }
+        }
+        let path_name = env_map
+            .get("PATH")
+            .map(|(k, _)| k.clone())
+            .unwrap_or_else(|| "Path".to_string());
+        merged.insert(
+            "PATH".to_string(),
+            (path_name, combined_segments.join(";"), true),
+        );
+    }
+
+    // Expand `%VAR%` references up to 4 passes against freshly merged registry values,
+    // falling back to existing session env (e.g. `%SystemRoot%`, `%USERPROFILE%`).
+    let mut lookup: HashMap<String, String> = env_map
+        .iter()
+        .map(|(k, (_, v))| (k.clone(), v.clone()))
+        .collect();
+    for (k, (_, v, _)) in &merged {
+        lookup.insert(k.clone(), v.clone());
+    }
+
+    for _ in 0..4 {
+        let mut changed = false;
+        let snapshot = lookup.clone();
+        for (k, (_, v, is_expand)) in merged.iter_mut() {
+            if *is_expand && v.contains('%') {
+                let expanded = expand_percent_vars(v, &snapshot);
+                if expanded != *v {
+                    *v = expanded.clone();
+                    lookup.insert(k.clone(), expanded);
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    let mut stats = RefreshStats {
+        added: 0,
+        updated: 0,
+        total_loaded: merged.len(),
+    };
+
+    for (upper, (orig_name, val, _)) in merged {
+        match env_map.get(&upper) {
+            None => {
+                env_map.insert(upper, (orig_name, val));
+                stats.added += 1;
+            }
+            Some((_, existing)) if existing != &val => {
+                env_map.insert(upper, (orig_name, val));
+                stats.updated += 1;
+            }
+            Some(_) => {}
+        }
+    }
+
+    Ok(stats)
+}
+
+#[cfg(windows)]
+fn read_reg_env_key(
+    root: windows_sys::Win32::System::Registry::HKEY,
+    subkey: &str,
+) -> Result<Vec<(String, String, bool)>, String> {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use windows_sys::Win32::Foundation::{ERROR_NO_MORE_ITEMS, ERROR_SUCCESS};
+    use windows_sys::Win32::System::Registry::{
+        HKEY, KEY_READ, REG_EXPAND_SZ, REG_SZ, REG_VALUE_TYPE, RegCloseKey, RegEnumValueW,
+        RegOpenKeyExW,
+    };
+
+    let subkey_wide: Vec<u16> = std::ffi::OsStr::new(subkey)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+
+    let mut hkey: HKEY = std::ptr::null_mut();
+    let status = unsafe { RegOpenKeyExW(root, subkey_wide.as_ptr(), 0, KEY_READ, &mut hkey) };
+    if status != ERROR_SUCCESS {
+        return Err(format!(
+            "failed to open registry key '{}' (code {})",
+            subkey, status
+        ));
+    }
+
+    let mut entries = Vec::new();
+    let mut index: u32 = 0;
+    let mut name_buf = vec![0u16; 16384];
+    let mut data_buf = vec![0u8; 65536];
+
+    loop {
+        let mut name_len = name_buf.len() as u32;
+        let mut data_len = data_buf.len() as u32;
+        let mut val_type: REG_VALUE_TYPE = 0;
+
+        let res = unsafe {
+            RegEnumValueW(
+                hkey,
+                index,
+                name_buf.as_mut_ptr(),
+                &mut name_len,
+                std::ptr::null_mut(),
+                &mut val_type,
+                data_buf.as_mut_ptr(),
+                &mut data_len,
+            )
+        };
+
+        if res == ERROR_NO_MORE_ITEMS {
+            break;
+        }
+        index += 1;
+        if res != ERROR_SUCCESS {
+            continue;
+        }
+        if val_type != REG_SZ && val_type != REG_EXPAND_SZ {
+            continue;
+        }
+
+        let name = std::ffi::OsString::from_wide(&name_buf[..name_len as usize])
+            .to_string_lossy()
+            .into_owned();
+        if name.is_empty() {
+            continue;
+        }
+
+        let u16_count = (data_len as usize) / 2;
+        let mut u16s = Vec::with_capacity(u16_count);
+        for chunk in data_buf[..u16_count * 2].chunks_exact(2) {
+            u16s.push(u16::from_le_bytes([chunk[0], chunk[1]]));
+        }
+        while u16s.last() == Some(&0) {
+            u16s.pop();
+        }
+        let val = String::from_utf16_lossy(&u16s);
+        entries.push((name, val, val_type == REG_EXPAND_SZ));
+    }
+
+    unsafe {
+        RegCloseKey(hkey);
+    }
+
+    Ok(entries)
+}
+
+#[cfg(windows)]
+fn expand_percent_vars(
+    input: &str,
+    lookup: &std::collections::HashMap<String, String>,
+) -> String {
+    let mut out = String::with_capacity(input.len());
+    let bytes = input.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if let Some(rel_end) = input[i + 1..].find('%') {
+                let end = i + 1 + rel_end;
+                let var_name = &input[i + 1..end];
+                if !var_name.is_empty() {
+                    if let Some(val) = lookup.get(&var_name.to_ascii_uppercase()) {
+                        out.push_str(val);
+                        i = end + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+#[cfg(not(windows))]
+pub fn refresh_env_from_registry(
+    _env_map: &mut std::collections::HashMap<String, (String, String)>,
+) -> Result<RefreshStats, String> {
+    Ok(RefreshStats::default())
 }
