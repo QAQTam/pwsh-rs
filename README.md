@@ -19,8 +19,13 @@ A fast, native Rust PowerShell 7 subset engine with **transparent fallback** to 
   - `Get-Content` (`cat`, with `-Raw`, `-TotalCount`/`-Head`, `-Tail`), `Set-Content`, `Add-Content`, `Clear-Content`, `Select-String` (`sls`).
 - **Tier 3 (Object Pipelines & JSON)**:
   - `Where-Object` (`where`/`?`, ScriptBlock & simplified property syntax), `ForEach-Object` (`%`, `-Begin`/`-Process`/`-End` & member shorthand), `Select-Object` (`select`), `Sort-Object` (`sort`), `Measure-Object` (`measure`).
-  - `ConvertFrom-Json`, `ConvertTo-Json` (`-Depth`, `-Compress`, `-AsArray`), `Join-String`, `Out-String`, `Out-Null`, `Write-Output` (`echo`).
+  - `ConvertFrom-Json` (`-AsHashtable` ordered, PS 7.3), `ConvertTo-Json` (`-Depth`, `-Compress`, `-AsArray`), `Join-String`, `Out-String`, `Out-Null`, `Write-Output` (`echo`).
   - `Out-Default` top-level table/list formatting and same-type stream coalescing.
+- **Tier 4 (Modern PowerShell 7.3–7.7 Native Semantics)**:
+  - Windows `~` home-directory expansion for builtins & unquoted native command arguments (PS 7.5), plus `$HOME`, `$PWD`, `$IsWindows`, `$IsLinux`, `$IsMacOS`.
+  - Pure raw-byte native pipes & file redirections preserving binary NUL/non-UTF-8 payloads without corruption (PS 7.4 `PSNativeCommandPreserveBytePipe`).
+  - `$ErrorActionPreference = 'Stop'` and `$PSNativeCommandUseErrorActionPreference = $true` terminating error propagation (PS 7.4).
+  - `Join-Path` array `-ChildPath` & multi-base `-Path` (PS 7.6), `Resolve-Path -Relative` / `-RelativeBasePath` / `-Force` (PS 7.4/7.5/7.7), and `Get-Command` (`gcm`, PS 7.7).
 
 ## Environment Variables & Failure Telemetry
 

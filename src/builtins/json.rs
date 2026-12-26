@@ -62,6 +62,7 @@ pub fn run(
     match kind {
         BuiltinKind::ConvertFromJson => {
             let mut no_enumerate = false;
+            let mut as_hashtable = false;
             let mut input_arg: Option<String> = None;
 
             let mut i = 0;
@@ -73,6 +74,7 @@ pub fn run(
                         continue;
                     }
                     if is_param(&s, &["-ashashtable"]) {
+                        as_hashtable = true;
                         i += 1;
                         continue;
                     }
@@ -114,7 +116,11 @@ pub fn run(
                 }
             };
 
-            let val = Value::from_json_value(parsed);
+            let val = if as_hashtable {
+                Value::from_json_value_as_hashtable(parsed)
+            } else {
+                Value::from_json_value(parsed)
+            };
             if no_enumerate {
                 Ok(BuiltinResult::values(vec![val]))
             } else {

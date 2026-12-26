@@ -1,0 +1,85 @@
+suite = "tier4_ps73_77"
+
+# --- PowerShell 7.5: Windows Tilde (~) Expansion & Platform Vars ---
+
+[[cases]]
+id = "ps75_tilde_expansion_unquoted_vs_quoted_native"
+category = "ps75_tilde"
+command = "cmd.exe /d /c echo ~; cmd.exe /d /c echo '~'"
+mode = "native"
+
+[[cases]]
+id = "ps75_tilde_expansion_builtins_and_home_var"
+category = "ps75_tilde"
+command = "$HOME; Test-Path ~ -PathType Container"
+mode = "native"
+
+[[cases]]
+id = "ps75_platform_automatic_vars"
+category = "ps75_vars"
+command = "$IsWindows; $IsLinux; $IsMacOS"
+mode = "native"
+
+# --- PowerShell 7.3: Ordered ConvertFrom-Json -AsHashtable ---
+
+[[cases]]
+id = "ps73_convertfrom_json_as_hashtable_ordered"
+category = "ps73_json"
+command = "$h = '{\"z\":1,\"a\":2,\"m\":3}' | ConvertFrom-Json -AsHashtable; $h['z']; $h['a']; $h.Count; ($h.Keys -join ',')"
+mode = "native"
+
+# --- PowerShell 7.4: $PSNativeCommandUseErrorActionPreference & $ErrorActionPreference ---
+
+[[cases]]
+id = "ps74_native_error_action_stop_aborts_script"
+category = "ps74_errors"
+command = "$ErrorActionPreference = 'Stop'; $PSNativeCommandUseErrorActionPreference = $true; echo before; cmd.exe /d /c exit 2; echo after"
+mode = "native"
+relaxed_stderr = true
+
+[[cases]]
+id = "ps74_native_error_action_default_continues"
+category = "ps74_errors"
+command = "echo before; cmd.exe /d /c exit 2; echo after; $LASTEXITCODE"
+mode = "native"
+
+[[cases]]
+id = "ps74_builtin_error_action_stop_aborts"
+category = "ps74_errors"
+command = "$ErrorActionPreference = 'Stop'; echo before; Set-Location no_such_dir_xyz; echo after"
+mode = "native"
+relaxed_stderr = true
+
+# --- PowerShell 7.6: Join-Path array -ChildPath & multi-base -Path ---
+
+[[cases]]
+id = "ps76_join_path_array_childpath_and_multi_base"
+category = "ps76_path"
+command = "Join-Path 'src' @('a.rs', 'b.rs'); Join-Path @('src', 'tests') 'main.rs'"
+mode = "native"
+
+# --- PowerShell 7.4/7.5/7.7: Resolve-Path -Relative & -RelativeBasePath ---
+
+[[cases]]
+id = "ps74_resolve_path_relative_and_base"
+category = "ps74_path"
+command = "Resolve-Path -Relative 'sub\\note.txt'; Resolve-Path -Relative -RelativeBasePath 'sub' '..\\root.txt'"
+mode = "native"
+setup_files = [
+    { path = "root.txt", content = "root" },
+    { path = "sub/note.txt", content = "note" },
+]
+
+# --- PowerShell 7.7: Get-Command ---
+
+[[cases]]
+id = "ps77_get_command_external_and_builtin"
+category = "ps77_gcm"
+command = "(Get-Command cmd.exe).Name; (Get-Command Get-ChildItem).Name; (Get-Command Get-ChildItem).CommandType"
+mode = "native"
+
+[[cases]]
+id = "ps77_get_command_silently_continue"
+category = "ps77_gcm"
+command = "$c = Get-Command surely_not_a_real_cmd_xyz -ErrorAction SilentlyContinue; $null -eq $c"
+mode = "native"

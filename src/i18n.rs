@@ -266,6 +266,29 @@ pub fn err_stdin_read(err: &dyn std::fmt::Display) -> String {
     }
 }
 
+pub fn err_native_exit(program: &str, code: i32) -> String {
+    match current_lang() {
+        Lang::ZhCn => format!(
+            "NativeCommandExitException: 程序 '{}' 返回了非零退出码: {} (0x{:08x})。",
+            program, code, code as u32
+        ),
+        Lang::En => format!(
+            "NativeCommandExitException: Program \"{}\" ended with non-zero exit code: {} (0x{:08x}).",
+            program, code, code as u32
+        ),
+    }
+}
+
+pub fn err_command_not_found_gcm(name: &str) -> String {
+    match current_lang() {
+        Lang::ZhCn => format!("Get-Command: 找不到命令 '{}'。", name),
+        Lang::En => format!(
+            "Get-Command: The term '{}' is not recognized as a name of a cmdlet, function, script file, or executable program.",
+            name
+        ),
+    }
+}
+
 fn gnu_alias_for_cmdlet(cmd: &str) -> Option<&'static str> {
     match cmd.to_ascii_lowercase().as_str() {
         "get-childitem" => Some("ls"),

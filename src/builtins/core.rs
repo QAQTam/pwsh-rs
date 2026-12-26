@@ -1,11 +1,16 @@
 use std::collections::HashMap;
+use std::path::Path;
 
+use crate::coreutils::CoreutilsBridge;
 use crate::i18n;
 use crate::output::render_values_standalone;
 use crate::platform;
 use crate::value::{Value, flatten_into_stream};
 
-use super::{BuiltinContext, BuiltinKind, BuiltinResult, EvalArg, is_param, normalize_pipeline_input};
+use super::{
+    BuiltinContext, BuiltinKind, BuiltinResult, EvalArg, eol, is_param, normalize_pipeline_input,
+    resolve_builtin,
+};
 
 pub fn preflight(kind: BuiltinKind, raw_args: &[Option<String>]) -> Result<(), String> {
     match kind {
@@ -64,6 +69,22 @@ pub fn preflight(kind: BuiltinKind, raw_args: &[Option<String>]) -> Result<(), S
                 if !is_param(a, &["-quiet", "-q"]) {
                     return Err(format!("refreshenv parameter '{}'", a));
                 }
+            }
+            Ok(())
+        }
+        BuiltinKind::GetCommand => {
+            let mut i = 0;
+            while i < raw_args.len() {
+                if let Some(a) = &raw_args[i] {
+                    if a.starts_with('-') {
+                        if is_param(a, &["-name", "-erroraction", "-ea"]) {
+                            i += 2;
+                            continue;
+                        }
+                        return Err(format!("Get-Command parameter '{}'", a));
+                    }
+                }
+                i += 1;
             }
             Ok(())
         }
@@ -223,5 +244,154 @@ pub fn run_refresh_env(
             }
         }
         Err(e) => Ok(BuiltinResult::error(format!("refreshenv: {}\n", e))),
+    }
+}
+
+pub fn run_get_command(
+    args: &[EvalArg],
+    cwd: &Path,
+    env_map: &HashMap<String, (String, String)>,
+    coreutils: &mut CoreutilsBridge,
+) -> Result<BuiltinResult, String> {
+    let eol = eol();
+    let mut names: Vec<String> = Vec::new();
+    let mut silent = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        if let Some(s) = args[i].as_str() {
+            if is_param(&s, &["-name"]) && i + 1 < args.len() {
+                if let Some(list) = args[i + 1].as_str_list() {
+                    names.extend(list);
+                }
+                i += 2;
+                continue;
+            }
+            if is_param(&s, &["-erroraction", "-ea"]) && i + 1 < args.len() {
+                if let Some(mode) = args[i + 1].as_str() {
+                    silent = matches!(
+                        mode.to_ascii_lowercase().as_str(),
+                        "silentlycontinue" | "ignore"
+                    );
+                }
+                i += 2;
+                continue;
+            }
+            if s.starts_with('-') {
+                return Err(format!("Get-Command parameter '{}'", s));
+            }
+        }
+        if let Some(list) = args[i].as_str_list() {
+            names.extend(list);
+        }
+        i += 1;
+    }
+
+    if names.is_empty() {
+        return Err("Get-Command without name".into());
+    }
+
+    let path_env = env_map.get("PATH").map(|(_, v)| v.as_str());
+    let mut results = Vec::new();
+    let mut errors = String::new();
+    let mut all_ok = true;
+
+    for name in names {
+        if let Some(builtin) = resolve_builtin(&name) {
+            let prefer_cu = CoreutilsBridge::is_overlapped_alias(&name)
+                && CoreutilsBridge::prefer_coreutils(env_map);
+            if prefer_cu {
+                if let Some(m) = coreutils.resolve(&name, cwd, env_map) {
+                    results.push(make_cmd_info(
+                        "Application",
+                        &name,
+                        &format!("{} ({})", m.binary.display(), m.prefix_args.join(" ")),
+                    ));
+                    continue;
+                }
+            }
+            let canonical = canonical_builtin_name(builtin);
+            let is_alias = !name.eq_ignore_ascii_case(canonical);
+            let (cmd_type, source) = if is_alias {
+                ("Alias", format!("{} -> {}", name, canonical))
+            } else {
+                ("Cmdlet", "pwsh-rs".to_string())
+            };
+            results.push(make_cmd_info(cmd_type, canonical, &source));
+        } else if let Some(exe) = platform::resolve_executable(&name, cwd, path_env) {
+            let file_name = exe
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| name.clone());
+            results.push(make_cmd_info(
+                "Application",
+                &file_name,
+                &exe.to_string_lossy(),
+            ));
+        } else if let Some(m) = coreutils.resolve(&name, cwd, env_map) {
+            let detail = if m.prefix_args.is_empty() {
+                m.binary.to_string_lossy().into_owned()
+            } else {
+                format!("{} ({})", m.binary.display(), m.prefix_args.join(" "))
+            };
+            results.push(make_cmd_info("Application", &name, &detail));
+        } else {
+            all_ok = false;
+            if !silent {
+                errors.push_str(&i18n::err_command_not_found_gcm(&name));
+                errors.push_str(eol);
+            }
+        }
+    }
+
+    Ok(BuiltinResult {
+        values: results,
+        stderr: errors.into_bytes(),
+        success: all_ok || silent,
+    })
+}
+
+fn make_cmd_info(cmd_type: &str, name: &str, source: &str) -> Value {
+    Value::Object(vec![
+        ("CommandType".into(), Value::String(cmd_type.into())),
+        ("Name".into(), Value::String(name.into())),
+        ("Source".into(), Value::String(source.into())),
+    ])
+}
+
+fn canonical_builtin_name(kind: BuiltinKind) -> &'static str {
+    match kind {
+        BuiltinKind::WriteOutput => "Write-Output",
+        BuiltinKind::OutNull => "Out-Null",
+        BuiltinKind::OutString => "Out-String",
+        BuiltinKind::JoinString => "Join-String",
+        BuiltinKind::RefreshEnv => "refreshenv",
+        BuiltinKind::GetCommand => "Get-Command",
+        BuiltinKind::GetContent => "Get-Content",
+        BuiltinKind::SetContent => "Set-Content",
+        BuiltinKind::AddContent => "Add-Content",
+        BuiltinKind::ClearContent => "Clear-Content",
+        BuiltinKind::GetLocation => "Get-Location",
+        BuiltinKind::SetLocation => "Set-Location",
+        BuiltinKind::PushLocation => "Push-Location",
+        BuiltinKind::PopLocation => "Pop-Location",
+        BuiltinKind::TestPath => "Test-Path",
+        BuiltinKind::JoinPath => "Join-Path",
+        BuiltinKind::SplitPath => "Split-Path",
+        BuiltinKind::ResolvePath => "Resolve-Path",
+        BuiltinKind::GetChildItem => "Get-ChildItem",
+        BuiltinKind::NewItem => "New-Item",
+        BuiltinKind::RemoveItem => "Remove-Item",
+        BuiltinKind::CopyItem => "Copy-Item",
+        BuiltinKind::MoveItem => "Move-Item",
+        BuiltinKind::RenameItem => "Rename-Item",
+        BuiltinKind::SelectString => "Select-String",
+        BuiltinKind::WhereObject => "Where-Object",
+        BuiltinKind::ForEachObject => "ForEach-Object",
+        BuiltinKind::SelectObject => "Select-Object",
+        BuiltinKind::SortObject => "Sort-Object",
+        BuiltinKind::MeasureObject => "Measure-Object",
+        BuiltinKind::ConvertFromJson => "ConvertFrom-Json",
+        BuiltinKind::ConvertToJson => "ConvertTo-Json",
     }
 }

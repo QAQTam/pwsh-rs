@@ -120,7 +120,9 @@ pub fn preflight(
             while i < args.len() {
                 let a = &args[i];
                 if a.starts_with('-') {
-                    if is_param(a, &["-path", "-literalpath"]) {
+                    if is_param(a, &["-relative", "-force"]) {
+                        i += 1;
+                    } else if is_param(a, &["-path", "-literalpath", "-relativebasepath"]) {
                         i += 2;
                     } else {
                         return Err(format!("Resolve-Path parameter '{}'", a));
@@ -261,7 +263,7 @@ pub fn run(
         BuiltinKind::PushLocation => run_push_location(&args, ctx),
         BuiltinKind::PopLocation => run_pop_location(ctx),
         BuiltinKind::TestPath => run_test_path(&args, ctx.cwd),
-        BuiltinKind::JoinPath => run_join_path(&args),
+        BuiltinKind::JoinPath => run_join_path(eval_args),
         BuiltinKind::SplitPath => run_split_path(&args),
         BuiltinKind::ResolvePath => run_resolve_path(&args, ctx.cwd),
         BuiltinKind::GetChildItem => run_get_child_item(&args, ctx.cwd),
@@ -360,38 +362,63 @@ fn run_test_path(args: &[String], cwd: &Path) -> Result<BuiltinResult, String> {
     Ok(BuiltinResult::values(vec![Value::Bool(exists)]))
 }
 
-fn run_join_path(args: &[String]) -> Result<BuiltinResult, String> {
-    let mut parts: Vec<String> = Vec::new();
+fn run_join_path(eval_args: &[EvalArg]) -> Result<BuiltinResult, String> {
+    let mut base_paths: Vec<String> = Vec::new();
+    let mut child_segments: Vec<String> = Vec::new();
+    let mut has_base = false;
+
     let mut i = 0;
-    while i < args.len() {
-        let a = &args[i];
-        if is_param(a, &["-path", "-childpath", "-additionalchildpath"]) && i + 1 < args.len() {
-            parts.push(args[i + 1].clone());
-            i += 2;
-        } else if !a.starts_with('-') {
-            parts.push(a.clone());
-            i += 1;
-        } else {
-            return Err(format!("Join-Path unsupported arg '{}'", a));
+    while i < eval_args.len() {
+        if let Some(a) = eval_args[i].as_str() {
+            if is_param(&a, &["-path"]) && i + 1 < eval_args.len() {
+                if let Some(list) = eval_args[i + 1].as_str_list() {
+                    base_paths.extend(list);
+                    has_base = true;
+                }
+                i += 2;
+                continue;
+            }
+            if is_param(&a, &["-childpath", "-additionalchildpath"]) && i + 1 < eval_args.len() {
+                if let Some(list) = eval_args[i + 1].as_str_list() {
+                    child_segments.extend(list);
+                }
+                i += 2;
+                continue;
+            }
+            if a.starts_with('-') {
+                return Err(format!("Join-Path unsupported arg '{}'", a));
+            }
         }
+
+        if let Some(list) = eval_args[i].as_str_list() {
+            if !has_base {
+                base_paths.extend(list);
+                has_base = true;
+            } else {
+                child_segments.extend(list);
+            }
+        }
+        i += 1;
     }
-    if parts.is_empty() {
+
+    if base_paths.is_empty() {
         return Err("Join-Path missing arguments".into());
     }
+
     let sep = if cfg!(windows) { '\\' } else { '/' };
-    let mut joined = String::new();
-    for (idx, part) in parts.iter().enumerate() {
-        if idx == 0 {
-            joined.push_str(part);
-        } else {
-            let trimmed = part.trim_start_matches(['\\', '/']);
-            if !joined.ends_with(['\\', '/']) && !joined.is_empty() {
+    let mut results = Vec::with_capacity(base_paths.len());
+    for base in &base_paths {
+        let mut joined = base.clone();
+        for seg in &child_segments {
+            let trimmed = seg.trim_start_matches(['\\', '/']);
+            if !joined.ends_with(['\\', '/']) && !joined.is_empty() && !trimmed.is_empty() {
                 joined.push(sep);
             }
             joined.push_str(trimmed);
         }
+        results.push(Value::String(joined));
     }
-    Ok(BuiltinResult::values(vec![Value::String(joined)]))
+    Ok(BuiltinResult::values(results))
 }
 
 fn run_split_path(args: &[String]) -> Result<BuiltinResult, String> {
@@ -461,10 +488,23 @@ fn run_split_path(args: &[String]) -> Result<BuiltinResult, String> {
 fn run_resolve_path(args: &[String], cwd: &Path) -> Result<BuiltinResult, String> {
     let eol = eol();
     let mut path_arg: Option<String> = None;
+    let mut relative = false;
+    let mut relative_base: Option<String> = None;
+    let mut _force = false;
+
     let mut i = 0;
     while i < args.len() {
         let a = &args[i];
-        if is_param(a, &["-path", "-literalpath"]) && i + 1 < args.len() {
+        if is_param(a, &["-relative"]) {
+            relative = true;
+            i += 1;
+        } else if is_param(a, &["-force"]) {
+            _force = true;
+            i += 1;
+        } else if is_param(a, &["-relativebasepath"]) && i + 1 < args.len() {
+            relative_base = Some(args[i + 1].clone());
+            i += 2;
+        } else if is_param(a, &["-path", "-literalpath"]) && i + 1 < args.len() {
             path_arg = Some(args[i + 1].clone());
             i += 2;
         } else if !a.starts_with('-') && path_arg.is_none() {
@@ -480,16 +520,86 @@ fn run_resolve_path(args: &[String], cwd: &Path) -> Result<BuiltinResult, String
     if raw.contains('*') || raw.contains('?') {
         return Err("Resolve-Path wildcard".into());
     }
-    let full = resolve_path(cwd, &raw);
+
+    // PowerShell 7.4+ (#19755): relative input paths resolve against `-RelativeBasePath` when provided.
+    let base_dir = match relative_base {
+        Some(ref rb) => resolve_path(cwd, rb),
+        None => cwd.to_path_buf(),
+    };
+    let full = resolve_path(&base_dir, &raw);
     match fs::canonicalize(&full) {
         Ok(canon) => {
-            let display = strip_verbatim_prefix(&canon).to_string_lossy().into_owned();
-            Ok(BuiltinResult::values(vec![Value::PathInfo(display)]))
+            let clean_target = strip_verbatim_prefix(&canon);
+            if relative {
+                let canon_base = fs::canonicalize(&base_dir)
+                    .map(|p| strip_verbatim_prefix(&p))
+                    .unwrap_or_else(|_| strip_verbatim_prefix(&base_dir));
+                let rel = make_pwsh_relative_path(&canon_base, &clean_target);
+                Ok(BuiltinResult::values(vec![Value::String(rel)]))
+            } else {
+                let display = clean_target.to_string_lossy().into_owned();
+                Ok(BuiltinResult::values(vec![Value::PathInfo(display)]))
+            }
         }
         Err(_) => Ok(BuiltinResult::error(format!(
             "{}{eol}",
             i18n::err_path_not_found("Resolve-Path", &full)
         ))),
+    }
+}
+
+fn make_pwsh_relative_path(base: &Path, target: &Path) -> String {
+    use std::path::Component;
+
+    let base_comps: Vec<Component<'_>> = base.components().collect();
+    let target_comps: Vec<Component<'_>> = target.components().collect();
+
+    // If drive prefixes differ on Windows, return absolute target path.
+    if let (Some(Component::Prefix(bp)), Some(Component::Prefix(tp))) =
+        (base_comps.first(), target_comps.first())
+    {
+        if !bp
+            .as_os_str()
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&tp.as_os_str().to_string_lossy())
+        {
+            return target.to_string_lossy().into_owned();
+        }
+    }
+
+    let mut common = 0usize;
+    while common < base_comps.len() && common < target_comps.len() {
+        let eq = if cfg!(windows) {
+            base_comps[common]
+                .as_os_str()
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&target_comps[common].as_os_str().to_string_lossy())
+        } else {
+            base_comps[common] == target_comps[common]
+        };
+        if !eq {
+            break;
+        }
+        common += 1;
+    }
+
+    let sep = if cfg!(windows) { "\\" } else { "/" };
+    let mut parts: Vec<String> = Vec::new();
+    for _ in common..base_comps.len() {
+        parts.push("..".into());
+    }
+    for comp in &target_comps[common..] {
+        parts.push(comp.as_os_str().to_string_lossy().into_owned());
+    }
+
+    if parts.is_empty() {
+        return ".".into();
+    }
+    let joined = parts.join(sep);
+    if parts[0] == ".." || parts[0] == "." {
+        joined
+    } else {
+        format!(".{}{}", sep, joined)
     }
 }
 

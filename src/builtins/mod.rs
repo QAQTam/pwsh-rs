@@ -92,6 +92,7 @@ pub enum BuiltinKind {
     OutString,
     JoinString,
     RefreshEnv,
+    GetCommand,
     // Content
     GetContent,
     SetContent,
@@ -134,6 +135,7 @@ pub fn resolve_builtin(name: &str) -> Option<BuiltinKind> {
         "out-string" => Some(BuiltinKind::OutString),
         "join-string" => Some(BuiltinKind::JoinString),
         "refreshenv" | "update-environment" => Some(BuiltinKind::RefreshEnv),
+        "get-command" | "gcm" => Some(BuiltinKind::GetCommand),
         // Content
         "get-content" | "cat" | "gc" | "type" => Some(BuiltinKind::GetContent),
         "set-content" | "sc" => Some(BuiltinKind::SetContent),
@@ -184,7 +186,8 @@ pub fn preflight_builtin(
         | BuiltinKind::OutNull
         | BuiltinKind::OutString
         | BuiltinKind::JoinString
-        | BuiltinKind::RefreshEnv => core::preflight(kind, raw_args),
+        | BuiltinKind::RefreshEnv
+        | BuiltinKind::GetCommand => core::preflight(kind, raw_args),
         BuiltinKind::GetContent
         | BuiltinKind::SetContent
         | BuiltinKind::AddContent
@@ -225,7 +228,9 @@ pub fn run_builtin(
         | BuiltinKind::OutNull
         | BuiltinKind::OutString
         | BuiltinKind::JoinString => core::run(kind, args, ctx),
-        BuiltinKind::RefreshEnv => unreachable!("RefreshEnv is executed directly by Executor"),
+        BuiltinKind::RefreshEnv | BuiltinKind::GetCommand => {
+            unreachable!("handled directly by Executor")
+        }
         BuiltinKind::GetContent
         | BuiltinKind::SetContent
         | BuiltinKind::AddContent
@@ -258,8 +263,45 @@ pub fn eol() -> &'static str {
     if cfg!(windows) { "\r\n" } else { "\n" }
 }
 
+pub fn user_home_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        std::env::var_os("USERPROFILE")
+            .or_else(|| std::env::var_os("HOME"))
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    }
+    #[cfg(not(windows))]
+    {
+        std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    }
+}
+
+/// Expand leading `~`, `~/...`, or `~\...` against the given home directory (PS 7.5 semantics).
+pub fn expand_tilde_with_home(raw: &str, home: Option<&str>) -> String {
+    let Some(home) = home.filter(|h| !h.is_empty()) else {
+        return raw.to_string();
+    };
+    if raw == "~" {
+        return home.to_string();
+    }
+    if let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\")) {
+        let sep = if cfg!(windows) { '\\' } else { '/' };
+        let clean_home = home.trim_end_matches(['\\', '/']);
+        if rest.is_empty() {
+            return clean_home.to_string();
+        }
+        return format!("{}{}{}", clean_home, sep, rest);
+    }
+    raw.to_string()
+}
+
 pub fn resolve_path(cwd: &Path, raw: &str) -> PathBuf {
-    let p = Path::new(raw);
+    let home_owned = user_home_dir().map(|p| p.to_string_lossy().into_owned());
+    let expanded = expand_tilde_with_home(raw, home_owned.as_deref());
+    let p = Path::new(&expanded);
     if p.is_absolute() {
         p.to_path_buf()
     } else {

@@ -366,6 +366,14 @@ impl Value {
     }
 
     pub fn from_json_value(j: serde_json::Value) -> Value {
+        Self::from_json_value_inner(j, false)
+    }
+
+    pub fn from_json_value_as_hashtable(j: serde_json::Value) -> Value {
+        Self::from_json_value_inner(j, true)
+    }
+
+    fn from_json_value_inner(j: serde_json::Value, as_hashtable: bool) -> Value {
         match j {
             serde_json::Value::Null => Value::Null,
             serde_json::Value::Bool(b) => Value::Bool(b),
@@ -379,14 +387,22 @@ impl Value {
                 }
             }
             serde_json::Value::String(s) => Value::String(s),
-            serde_json::Value::Array(arr) => {
-                Value::Array(arr.into_iter().map(Value::from_json_value).collect())
-            }
-            serde_json::Value::Object(map) => Value::Object(
-                map.into_iter()
-                    .map(|(k, v)| (k, Value::from_json_value(v)))
+            serde_json::Value::Array(arr) => Value::Array(
+                arr.into_iter()
+                    .map(|item| Self::from_json_value_inner(item, as_hashtable))
                     .collect(),
             ),
+            serde_json::Value::Object(map) => {
+                let entries: Vec<(String, Value)> = map
+                    .into_iter()
+                    .map(|(k, v)| (k, Self::from_json_value_inner(v, as_hashtable)))
+                    .collect();
+                if as_hashtable {
+                    Value::Hashtable(entries)
+                } else {
+                    Value::Object(entries)
+                }
+            }
         }
     }
 }

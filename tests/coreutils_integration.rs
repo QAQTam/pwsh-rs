@@ -329,3 +329,86 @@ fn refreshenv_and_login_reload_windows_registry_env() {
         String::from_utf8_lossy(&login_out.stdout)
     );
 }
+
+#[test]
+fn ps74_binary_raw_byte_pipe_and_redirection_plus_gcm_coreutils() {
+    let cu = built_coreutils_bin();
+    if !cu.is_file() {
+        eprintln!(
+            "Skipping PS 7.4 binary pipe test: '{}' not built yet",
+            cu.display()
+        );
+        return;
+    }
+
+    let tmp = TempDir::new().unwrap();
+    // Arbitrary non-UTF-8 binary payload containing NUL bytes and raw LF (no CRLF)
+    let raw_bytes: Vec<u8> = vec![0x00, 0x01, 0x02, 0xFF, 0xFE, 0x0A, 0x89, 0x50, 0x4E, 0x47, 0x00];
+    std::fs::write(tmp.path().join("bin.dat"), &raw_bytes).unwrap();
+
+    // 1. Native-to-file redirection preserves exact binary bytes (PS 7.4 PSNativeCommandPreserveBytePipe)
+    let redir = Command::new(pwsh_rs_bin())
+        .args(["-NoProfile", "-Command", "coreutils cat bin.dat > bin_copy.dat"])
+        .current_dir(tmp.path())
+        .env("PS_LOG", "0")
+        .env("PS_FALLBACK", "0")
+        .output()
+        .unwrap();
+    assert_eq!(
+        redir.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&redir.stderr)
+    );
+    let copied = std::fs::read(tmp.path().join("bin_copy.dat")).unwrap();
+    assert_eq!(
+        copied, raw_bytes,
+        "binary redirection corrupted bytes!"
+    );
+
+    // 2. Native-to-native binary pipe preserves exact bytes (`sha256sum` matches direct file hash)
+    let direct_hash = Command::new(pwsh_rs_bin())
+        .args(["-NoProfile", "-Command", "sha256sum bin.dat"])
+        .current_dir(tmp.path())
+        .env("PS_LOG", "0")
+        .env("PS_FALLBACK", "0")
+        .output()
+        .unwrap();
+    let piped_hash = Command::new(pwsh_rs_bin())
+        .args(["-NoProfile", "-Command", "coreutils cat bin.dat | sha256sum"])
+        .current_dir(tmp.path())
+        .env("PS_LOG", "0")
+        .env("PS_FALLBACK", "0")
+        .output()
+        .unwrap();
+    assert_eq!(direct_hash.status.code(), Some(0));
+    assert_eq!(piped_hash.status.code(), Some(0));
+    let h1 = String::from_utf8_lossy(&direct_hash.stdout)
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .to_string();
+    let h2 = String::from_utf8_lossy(&piped_hash.stdout)
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .to_string();
+    assert!(!h1.is_empty());
+    assert_eq!(h1, h2, "binary pipe corrupted stream hash!");
+
+    // 3. `Get-Command` inspects coreutils applets cleanly
+    let gcm = Command::new(pwsh_rs_bin())
+        .args(["-NoProfile", "-Command", "(Get-Command grep).Source"])
+        .current_dir(tmp.path())
+        .env("PS_LOG", "0")
+        .env("PS_FALLBACK", "0")
+        .output()
+        .unwrap();
+    assert_eq!(gcm.status.code(), Some(0));
+    let gcm_out = String::from_utf8_lossy(&gcm.stdout);
+    assert!(
+        gcm_out.to_ascii_lowercase().contains("coreutils") && gcm_out.contains("grep"),
+        "expected coreutils grep source, got:\n{}",
+        gcm_out
+    );
+}

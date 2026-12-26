@@ -11,9 +11,11 @@ use regex::RegexBuilder;
 use crate::ast::*;
 use crate::builtins::{
     BuiltinContext, BuiltinKind, EvalArg, ScriptBlockRunner, core as builtin_core,
-    preflight_builtin, resolve_builtin, resolve_path, run_builtin, wildcard_match_case,
+    expand_tilde_with_home, preflight_builtin, resolve_builtin, resolve_path, run_builtin,
+    wildcard_match_case,
 };
 use crate::coreutils::CoreutilsBridge;
+use crate::i18n;
 use crate::output::{OutDefaultFormatter, render_values_standalone};
 use crate::platform;
 use crate::style;
@@ -45,6 +47,8 @@ pub struct Executor {
     last_exit_code: Option<i32>,
     /// Set by `exit [code]`
     explicit_exit: Option<i32>,
+    /// Set by terminating errors (e.g. `$ErrorActionPreference = 'Stop'`)
+    terminated: bool,
     /// Loop control flow signal
     loop_signal: LoopSignal,
     /// Top-level Out-Default formatter that coalesces consecutive same-type objects.
@@ -75,6 +79,7 @@ impl Executor {
             last_success: true,
             last_exit_code: None,
             explicit_exit: None,
+            terminated: false,
             loop_signal: LoopSignal::None,
             out_formatter: OutDefaultFormatter::with_color(style::stdout_color_enabled()),
             out_buffer: Vec::new(),
@@ -109,7 +114,38 @@ impl Executor {
         self.env_map.get("PATH").map(|(_, v)| v.as_str())
     }
 
+    fn home_dir(&self) -> Option<String> {
+        #[cfg(windows)]
+        {
+            self.env_map
+                .get("USERPROFILE")
+                .or_else(|| self.env_map.get("HOME"))
+                .map(|(_, v)| v.clone())
+                .filter(|v| !v.is_empty())
+        }
+        #[cfg(not(windows))]
+        {
+            self.env_map
+                .get("HOME")
+                .map(|(_, v)| v.clone())
+                .filter(|v| !v.is_empty())
+        }
+    }
+
+    fn error_action_is_stop(&self) -> bool {
+        self.vars
+            .get("erroractionpreference")
+            .is_some_and(|v| v.to_ps_string().eq_ignore_ascii_case("stop"))
+    }
+
+    fn native_use_error_action_preference(&self) -> bool {
+        self.vars
+            .get("psnativecommanduseerroractionpreference")
+            .is_some_and(|v| v.is_truthy())
+    }
+
     pub fn execute_script(&mut self, script: &Script) -> ExecOutcome {
+        self.terminated = false;
         if let Err(reason) = self.preflight_script(script) {
             return ExecOutcome::Fallback(reason);
         }
@@ -125,7 +161,11 @@ impl Executor {
             return ExecOutcome::Completed(code);
         }
 
-        let final_code = if self.last_success { 0 } else { 1 };
+        let final_code = if self.last_success && !self.terminated {
+            0
+        } else {
+            1
+        };
         ExecOutcome::Completed(final_code)
     }
 
@@ -344,7 +384,8 @@ impl Executor {
     ) -> Result<(), String> {
         for stmt in stmts {
             self.exec_statement(stmt, capture.as_deref_mut(), top_level)?;
-            if self.explicit_exit.is_some() || self.loop_signal != LoopSignal::None {
+            if self.explicit_exit.is_some() || self.terminated || self.loop_signal != LoopSignal::None
+            {
                 break;
             }
         }
@@ -447,7 +488,7 @@ impl Executor {
 
     fn execute_chain(&mut self, chain: &Chain, top_level: bool) -> Result<Vec<Value>, String> {
         let mut all = self.execute_pipeline(&chain.first, top_level)?;
-        if self.explicit_exit.is_some() {
+        if self.explicit_exit.is_some() || self.terminated {
             return Ok(all);
         }
 
@@ -459,7 +500,7 @@ impl Executor {
             if should_run {
                 let more = self.execute_pipeline(pipeline, top_level)?;
                 all.extend(more);
-                if self.explicit_exit.is_some() {
+                if self.explicit_exit.is_some() || self.terminated {
                     break;
                 }
             }
@@ -486,12 +527,15 @@ impl Executor {
                 pipeline_ok = false;
             }
 
-            if self.explicit_exit.is_some() {
+            if self.explicit_exit.is_some() || self.terminated {
                 if top_level && !out_vals.is_empty() {
                     self.out_formatter.push_values(&out_vals, &mut self.out_buffer);
                 }
                 if !err_bytes.is_empty() {
                     let _ = io::stderr().write_all(&err_bytes);
+                }
+                if self.terminated {
+                    self.last_success = false;
                 }
                 return Ok(if top_level { Vec::new() } else { out_vals });
             }
@@ -627,6 +671,21 @@ impl Executor {
                 if let Some(builtin) = resolve_builtin(&cmd_name) {
                     if builtin == BuiltinKind::RefreshEnv {
                         let res = builtin_core::run_refresh_env(&eval_args, &mut self.env_map)?;
+                        if !res.success && self.error_action_is_stop() {
+                            self.terminated = true;
+                        }
+                        return Ok((res.values, res.stderr, res.success));
+                    }
+                    if builtin == BuiltinKind::GetCommand {
+                        let res = builtin_core::run_get_command(
+                            &eval_args,
+                            &self.cwd,
+                            &self.env_map,
+                            &mut self.coreutils,
+                        )?;
+                        if !res.success && self.error_action_is_stop() {
+                            self.terminated = true;
+                        }
                         return Ok((res.values, res.stderr, res.success));
                     }
 
@@ -657,6 +716,9 @@ impl Executor {
                             self.dir_stack = dir_stack;
 
                             let res = res?;
+                            if !res.success && self.error_action_is_stop() {
+                                self.terminated = true;
+                            }
                             return Ok((res.values, res.stderr, res.success));
                         }
                         Err(err) => {
@@ -673,11 +735,23 @@ impl Executor {
                     }
                 }
 
-                // Native external executable or coreutils applet
+                // Native external executable or coreutils applet (with PS 7.5 unquoted `~` expansion)
+                let home = self.home_dir();
                 let mut str_args = Vec::new();
-                for arg in eval_args {
-                    match arg {
-                        EvalArg::Value(v) => str_args.push(v.to_ps_string()),
+                for (raw_ast_arg, eval_arg) in cmd.args.iter().zip(eval_args.into_iter()) {
+                    let is_unquoted_word = matches!(
+                        raw_ast_arg,
+                        CommandArg::Word(w) if !w.quoted && !w.single_quoted
+                    );
+                    match eval_arg {
+                        EvalArg::Value(v) => {
+                            let s = v.to_ps_string();
+                            if is_unquoted_word {
+                                str_args.push(expand_tilde_with_home(&s, home.as_deref()));
+                            } else {
+                                str_args.push(s);
+                            }
+                        }
                         EvalArg::List(vals) => {
                             let joined = vals
                                 .iter()
@@ -748,6 +822,14 @@ impl Executor {
                             .map_err(|e| format!("failed spawning '{}': {}", exe_path.display(), e))?;
                         let code = status.code().unwrap_or(1);
                         self.last_exit_code = Some(code);
+                        if code != 0
+                            && self.native_use_error_action_preference()
+                            && self.error_action_is_stop()
+                        {
+                            self.terminated = true;
+                            let msg = format!("{}\n", i18n::err_native_exit(&cmd_name, code));
+                            return Ok((Vec::new(), msg.into_bytes(), false));
+                        }
                         return Ok((Vec::new(), Vec::new(), code == 0));
                     } else {
                         proc_cmd.stdin(Stdio::piped());
@@ -762,6 +844,14 @@ impl Executor {
                             .map_err(|e| format!("failed waiting for '{}': {}", exe_path.display(), e))?;
                         let code = status.code().unwrap_or(1);
                         self.last_exit_code = Some(code);
+                        if code != 0
+                            && self.native_use_error_action_preference()
+                            && self.error_action_is_stop()
+                        {
+                            self.terminated = true;
+                            let msg = format!("{}\n", i18n::err_native_exit(&cmd_name, code));
+                            return Ok((Vec::new(), msg.into_bytes(), false));
+                        }
                         return Ok((Vec::new(), Vec::new(), code == 0));
                     }
                 }
@@ -795,7 +885,16 @@ impl Executor {
                 } else {
                     vec![Value::RawBytes(output.stdout)]
                 };
-                Ok((vals, output.stderr, ok))
+                let mut stderr_bytes = output.stderr;
+                if !ok
+                    && self.native_use_error_action_preference()
+                    && self.error_action_is_stop()
+                {
+                    self.terminated = true;
+                    let msg = format!("{}\n", i18n::err_native_exit(&cmd_name, code));
+                    stderr_bytes.extend_from_slice(msg.as_bytes());
+                }
+                Ok((vals, stderr_bytes, ok))
             }
         }
     }
@@ -1197,6 +1296,28 @@ impl Executor {
                 .map(|c| Value::Int(c as i64))
                 .unwrap_or(Value::Null),
             "psitem" => self.vars.get("_").cloned().unwrap_or(Value::Null),
+            "home" => self
+                .home_dir()
+                .map(Value::String)
+                .unwrap_or(Value::Null),
+            "pwd" => Value::PathInfo(
+                crate::builtins::strip_verbatim_prefix(&self.cwd)
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
+            "iswindows" => Value::Bool(cfg!(windows)),
+            "islinux" => Value::Bool(cfg!(target_os = "linux")),
+            "ismacos" => Value::Bool(cfg!(target_os = "macos")),
+            "erroractionpreference" => self
+                .vars
+                .get("erroractionpreference")
+                .cloned()
+                .unwrap_or_else(|| Value::String("Continue".into())),
+            "psnativecommanduseerroractionpreference" => self
+                .vars
+                .get("psnativecommanduseerroractionpreference")
+                .cloned()
+                .unwrap_or(Value::Bool(false)),
             _ => self.vars.get(&lower).cloned().unwrap_or(Value::Null),
         }
     }

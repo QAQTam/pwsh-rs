@@ -302,3 +302,12 @@ fn conformance_tier3_pipeline() {
         .join("tier3_pipeline.toml");
     run_suite(&path);
 }
+
+#[test]
+fn conformance_tier4_ps73_77() {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("conformance")
+        .join("tier4_ps73_77.toml");
+    run_suite(&path);
+}
