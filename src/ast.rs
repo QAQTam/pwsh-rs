@@ -240,6 +240,8 @@ pub enum CastType {
     Double,
     String,
     Bool,
+    Char,
+    Void,
     PSCustomObject,
     Ordered,
     Array,
@@ -251,6 +253,7 @@ pub enum UnaryOp {
     Neg,
     Pos,
     BitNot, // -bnot
+    Split,  // unary -split
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

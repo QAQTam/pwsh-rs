@@ -62,7 +62,11 @@ impl OutDefaultFormatter {
                     out.extend_from_slice(bytes);
                 }
             }
-            Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::String(_) => {
+            Value::Bool(_)
+            | Value::Int(_)
+            | Value::Float(_)
+            | Value::String(_)
+            | Value::ScriptBlock(_) => {
                 self.finish(out);
                 out.extend_from_slice(val.to_ps_string().as_bytes());
                 out.extend_from_slice(eol.as_bytes());

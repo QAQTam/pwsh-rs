@@ -326,7 +326,8 @@ pub fn user_home_dir() -> Option<PathBuf> {
     }
 }
 
-/// Expand leading `~`, `~/...`, or `~\...` against the given home directory (PS 7.5 semantics).
+/// Expand leading `~`, `~/...`, or `~\...` against the given home directory (PS 7.5 semantics:
+/// preserves `/` vs `\` separator as written by the caller).
 pub fn expand_tilde_with_home(raw: &str, home: Option<&str>) -> String {
     let Some(home) = home.filter(|h| !h.is_empty()) else {
         return raw.to_string();
@@ -334,13 +335,13 @@ pub fn expand_tilde_with_home(raw: &str, home: Option<&str>) -> String {
     if raw == "~" {
         return home.to_string();
     }
-    if let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\")) {
-        let sep = if cfg!(windows) { '\\' } else { '/' };
+    if let Some(rest) = raw.strip_prefix("~/") {
         let clean_home = home.trim_end_matches(['\\', '/']);
-        if rest.is_empty() {
-            return clean_home.to_string();
-        }
-        return format!("{}{}{}", clean_home, sep, rest);
+        return format!("{}/{}", clean_home, rest);
+    }
+    if let Some(rest) = raw.strip_prefix("~\\") {
+        let clean_home = home.trim_end_matches(['\\', '/']);
+        return format!("{}\\{}", clean_home, rest);
     }
     raw.to_string()
 }

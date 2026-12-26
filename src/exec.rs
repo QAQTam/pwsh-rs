@@ -382,6 +382,19 @@ impl Executor {
                 ElementKind::Expr(e) => self.preflight_expr(e)?,
                 ElementKind::Command(cmd) => {
                     self.preflight_word(&cmd.name)?;
+                    // Preflight nested expressions and script blocks in args
+                    for arg in &cmd.args {
+                        self.preflight_command_arg(arg)?;
+                    }
+
+                    // Allow `& $scriptBlock` (invoking a ScriptBlock stored in a variable)
+                    if cmd.call_operator
+                        && !cmd.name.quoted
+                        && matches!(cmd.name.parts.as_slice(), [WordPart::Var(_)])
+                    {
+                        continue;
+                    }
+
                     let cmd_name = cmd
                         .name
                         .as_simple_literal()
@@ -389,11 +402,6 @@ impl Executor {
                         .unwrap_or_default();
                     if cmd_name.is_empty() {
                         return Err("dynamic command name".into());
-                    }
-
-                    // Preflight nested expressions and script blocks in args
-                    for arg in &cmd.args {
-                        self.preflight_command_arg(arg)?;
                     }
 
                     let lower_cmd = cmd_name.to_ascii_lowercase();
@@ -1145,11 +1153,20 @@ impl Executor {
                 Ok((stream, Vec::new(), true))
             }
             ElementKind::Command(cmd) => {
-                let cmd_name = self.expand_word(&cmd.name)?.to_ps_string();
+                let expanded_name = self.expand_word(&cmd.name)?;
                 let mut eval_args = Vec::with_capacity(cmd.args.len());
                 for arg in &cmd.args {
                     eval_args.push(self.eval_command_arg(arg)?);
                 }
+
+                // Invoke `& $scriptBlock` natively!
+                if let Value::ScriptBlock(sb) = expanded_name {
+                    let vals = self.call_ps1_script(&sb, &eval_args, input)?;
+                    let ok = self.thrown.is_none() && !self.terminated;
+                    return Ok((vals, Vec::new(), ok));
+                }
+
+                let cmd_name = expanded_name.to_ps_string();
 
                 let mut routed_coreutils = None;
 
@@ -1466,36 +1483,10 @@ impl Executor {
                 }
                 Ok(Value::Hashtable(entries))
             }
-            Expr::ScriptBlock(_) => Err("evaluating standalone ScriptBlock as value".into()),
+            Expr::ScriptBlock(s) => Ok(Value::ScriptBlock(s.clone())),
             Expr::Cast { type_name, expr } => {
                 let val = self.eval_expr(expr)?;
-                match type_name {
-                    CastType::Int => val
-                        .to_i64()
-                        .map(Value::Int)
-                        .ok_or_else(|| format!("cannot cast {:?} to [int]", val)),
-                    CastType::Double => val
-                        .to_f64()
-                        .map(Value::Float)
-                        .ok_or_else(|| format!("cannot cast {:?} to [double]", val)),
-                    CastType::String => Ok(Value::String(val.to_ps_string())),
-                    CastType::Bool => Ok(Value::Bool(val.is_truthy())),
-                    CastType::PSCustomObject => match val {
-                        Value::Hashtable(entries) => Ok(Value::Object(entries)),
-                        other => Ok(other),
-                    },
-                    CastType::Ordered => match val {
-                        Value::Hashtable(entries) | Value::Object(entries) => {
-                            Ok(Value::Hashtable(entries))
-                        }
-                        other => Ok(other),
-                    },
-                    CastType::Array => match val {
-                        Value::Array(a) => Ok(Value::Array(a)),
-                        Value::Null => Ok(Value::Array(Vec::new())),
-                        other => Ok(Value::Array(vec![other])),
-                    },
-                }
+                self.cast_value(*type_name, val)
             }
             Expr::Unary { op, expr } => {
                 let val = self.eval_expr(expr)?;
@@ -1504,6 +1495,19 @@ impl Executor {
                     UnaryOp::BitNot => {
                         let n = val.to_i64().ok_or("cannot apply '-bnot' to non-integer")?;
                         Ok(Value::Int(!n))
+                    }
+                    UnaryOp::Split => {
+                        let inputs = match val {
+                            Value::Array(items) => items,
+                            other => vec![other],
+                        };
+                        let mut parts = Vec::new();
+                        for item in inputs {
+                            for p in item.to_ps_string().split_whitespace() {
+                                parts.push(Value::String(p.to_string()));
+                            }
+                        }
+                        Ok(Value::Array(parts))
                     }
                     UnaryOp::Neg => match val {
                         Value::Int(n) => Ok(Value::Int(-n)),
@@ -1703,6 +1707,38 @@ impl Executor {
                 )?))
             }
             BinaryOp::Range => {
+                // PowerShell 7 character range expansion: `'A'..'E'`, `'c'..'a'`
+                if let (Value::String(sa), Value::String(sb)) = (&lhs, &rhs) {
+                    let ca: Vec<char> = sa.chars().collect();
+                    let cb: Vec<char> = sb.chars().collect();
+                    if ca.len() == 1 && cb.len() == 1 {
+                        let a = ca[0] as u32;
+                        let b = cb[0] as u32;
+                        if a.abs_diff(b) > 100_000 {
+                            return Err("character range too large".into());
+                        }
+                        let mut vals = Vec::new();
+                        if a <= b {
+                            for cp in a..=b {
+                                if let Some(ch) = char::from_u32(cp) {
+                                    vals.push(Value::String(ch.to_string()));
+                                }
+                            }
+                        } else {
+                            let mut cp = a;
+                            loop {
+                                if let Some(ch) = char::from_u32(cp) {
+                                    vals.push(Value::String(ch.to_string()));
+                                }
+                                if cp == b {
+                                    break;
+                                }
+                                cp -= 1;
+                            }
+                        }
+                        return Ok(Value::Array(vals));
+                    }
+                }
                 let a = lhs.to_i64().ok_or("non-integer range start")?;
                 let b = rhs.to_i64().ok_or("non-integer range end")?;
                 if (b - a).abs() > 100_000 {
@@ -1735,17 +1771,58 @@ impl Executor {
                 Ok(Value::String(joined))
             }
             BinaryOp::Split(cs) => {
-                let pat = rhs.to_ps_string();
+                let (pat_val, max_substrings, opts_str) = match &rhs {
+                    Value::Array(arr) => (
+                        arr.first().cloned().unwrap_or(Value::Null),
+                        arr.get(1).and_then(|v| v.to_i64()).unwrap_or(0),
+                        arr.get(2).map(|v| v.to_ps_string()).unwrap_or_default(),
+                    ),
+                    other => (other.clone(), 0, String::new()),
+                };
+                if matches!(pat_val, Value::ScriptBlock(_)) {
+                    return Err("scriptblock predicate in -split".into());
+                }
+                let mut pat = pat_val.to_ps_string();
+                let mut case_insensitive = !cs;
+                let mut ignore_ws = false;
+                let mut multiline = false;
+                let mut singleline = false;
+                let mut simple_match = false;
+                for opt in opts_str.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                    match opt.to_ascii_lowercase().as_str() {
+                        "simplematch" => simple_match = true,
+                        "ignorecase" => case_insensitive = true,
+                        "casesensitive" => case_insensitive = false,
+                        "ignorepatternwhitespace" => ignore_ws = true,
+                        "multiline" => multiline = true,
+                        "singleline" => singleline = true,
+                        "regexmatch" | "cultureinvariant" => {}
+                        other => return Err(format!("unsupported -split option '{}'", other)),
+                    }
+                }
+                if simple_match {
+                    pat = regex::escape(&pat);
+                }
                 let re = RegexBuilder::new(&pat)
-                    .case_insensitive(!cs)
+                    .case_insensitive(case_insensitive)
+                    .ignore_whitespace(ignore_ws)
+                    .multi_line(multiline)
+                    .dot_matches_new_line(singleline)
                     .build()
                     .map_err(|e| format!("invalid -split regex '{}': {}", pat, e))?;
-                let s = lhs.to_ps_string();
-                let parts = re
-                    .split(&s)
-                    .map(|p| Value::String(p.to_string()))
-                    .collect();
-                Ok(Value::Array(parts))
+
+                let inputs = match lhs {
+                    Value::Array(items) => items,
+                    other => vec![other],
+                };
+                let mut out = Vec::new();
+                for item in inputs {
+                    let s = item.to_ps_string();
+                    for part in ps_regex_split(&s, &re, max_substrings) {
+                        out.push(Value::String(part));
+                    }
+                }
+                Ok(Value::Array(out))
             }
             BinaryOp::Replace(cs) => {
                 let (pat, repl) = match &rhs {
@@ -1932,6 +2009,8 @@ impl Executor {
             "iswindows" => Value::Bool(cfg!(windows)),
             "islinux" => Value::Bool(cfg!(target_os = "linux")),
             "ismacos" => Value::Bool(cfg!(target_os = "macos")),
+            "iscoreclr" => Value::Bool(true),
+            "psedition" => Value::String("Core".into()),
             "erroractionpreference" => self
                 .vars
                 .get("erroractionpreference")
@@ -2003,6 +2082,17 @@ impl Executor {
                 .ok_or_else(|| format!("cannot cast {:?} to [double]", val)),
             CastType::String => Ok(Value::String(val.to_ps_string())),
             CastType::Bool => Ok(Value::Bool(val.is_truthy())),
+            CastType::Char => match val {
+                Value::Int(n) => char::from_u32(n as u32)
+                    .map(|c| Value::String(c.to_string()))
+                    .ok_or_else(|| format!("cannot cast {} to [char]", n)),
+                other => {
+                    let s = other.to_ps_string();
+                    let ch = s.chars().next().unwrap_or('\0');
+                    Ok(Value::String(ch.to_string()))
+                }
+            },
+            CastType::Void => Ok(Value::Null),
             CastType::PSCustomObject => match val {
                 Value::Hashtable(entries) => Ok(Value::Object(entries)),
                 other => Ok(other),
@@ -2212,8 +2302,50 @@ fn eval_arg_to_value(arg: &EvalArg) -> Value {
     match arg {
         EvalArg::Value(v) => v.clone(),
         EvalArg::List(vals) => Value::Array(vals.clone()),
-        EvalArg::ScriptBlock(_) => Value::Null,
+        EvalArg::ScriptBlock(s) => Value::ScriptBlock(s.clone()),
     }
+}
+
+/// PowerShell-compatible regex split supporting:
+/// - `max == 0`: unlimited split
+/// - `max > 0`: split from left into at most `max` substrings
+/// - `max < 0`: split from right into at most `|max|` substrings
+/// - Capturing groups in the regex are preserved in output (matching .NET `Regex.Split`).
+fn ps_regex_split(text: &str, re: &regex::Regex, max_substrings: i64) -> Vec<String> {
+    if max_substrings == 1 || max_substrings == -1 {
+        return vec![text.to_string()];
+    }
+
+    let caps: Vec<regex::Captures<'_>> = re.captures_iter(text).collect();
+    if caps.is_empty() {
+        return vec![text.to_string()];
+    }
+
+    let selected: &[regex::Captures<'_>] = if max_substrings > 1 {
+        let limit = (max_substrings as usize).saturating_sub(1);
+        &caps[..limit.min(caps.len())]
+    } else if max_substrings < -1 {
+        let limit = (max_substrings.unsigned_abs() as usize).saturating_sub(1);
+        let start = caps.len().saturating_sub(limit);
+        &caps[start..]
+    } else {
+        &caps[..]
+    };
+
+    let mut out = Vec::new();
+    let mut last_end = 0usize;
+    for cap in selected {
+        let m = cap.get(0).unwrap();
+        out.push(text[last_end..m.start()].to_string());
+        for g in 1..cap.len() {
+            if let Some(gm) = cap.get(g) {
+                out.push(gm.as_str().to_string());
+            }
+        }
+        last_end = m.end();
+    }
+    out.push(text[last_end..].to_string());
+    out
 }
 
 fn make_error_object(msg: String) -> Value {

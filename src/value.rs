@@ -47,6 +47,7 @@ pub enum Value {
     FsEntry(FsEntry),
     PathInfo(String),
     MatchInfo(MatchInfo),
+    ScriptBlock(crate::ast::Script),
     /// Raw stdout bytes from external native processes (preserved faithfully without re-formatting).
     RawBytes(Vec<u8>),
 }
@@ -77,7 +78,8 @@ impl Value {
             | Value::Hashtable(_)
             | Value::FsEntry(_)
             | Value::PathInfo(_)
-            | Value::MatchInfo(_) => true,
+            | Value::MatchInfo(_)
+            | Value::ScriptBlock(_) => true,
             Value::RawBytes(b) => !b.is_empty(),
         }
     }
@@ -145,6 +147,7 @@ impl Value {
             Value::FsEntry(e) => e.path.to_string_lossy().into_owned(),
             Value::PathInfo(p) => p.clone(),
             Value::MatchInfo(m) => m.display_line(),
+            Value::ScriptBlock(_) => "<ScriptBlock>".into(),
             Value::RawBytes(b) => String::from_utf8_lossy(b).into_owned(),
         }
     }
@@ -359,6 +362,7 @@ impl Value {
                     serde_json::Value::Object(map)
                 }
             }
+            Value::ScriptBlock(_) => serde_json::Value::String("<ScriptBlock>".into()),
             Value::RawBytes(b) => {
                 serde_json::Value::String(String::from_utf8_lossy(b).into_owned())
             }

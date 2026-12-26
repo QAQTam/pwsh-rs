@@ -941,7 +941,10 @@ impl Parser {
                             return true;
                         }
                         WordPart::Literal(s) => {
-                            if s.eq_ignore_ascii_case("-not") || s.eq_ignore_ascii_case("-bnot") {
+                            if s.eq_ignore_ascii_case("-not")
+                                || s.eq_ignore_ascii_case("-bnot")
+                                || s.eq_ignore_ascii_case("-split")
+                            {
                                 return true;
                             }
                             if !s.is_empty()
@@ -966,11 +969,11 @@ impl Parser {
     }
 
     fn parse_ternary(&mut self) -> Result<Expr, String> {
-        let cond = self.parse_null_coalesce()?;
+        let cond = self.parse_logical_or()?;
         if matches!(self.peek(), Some(Token::Question)) {
             self.pos += 1;
             self.skip_newlines();
-            let then_expr = self.parse_null_coalesce()?;
+            let then_expr = self.parse_logical_or()?;
             self.skip_newlines();
             self.expect(Token::Colon)?;
             self.skip_newlines();
@@ -982,21 +985,6 @@ impl Parser {
             });
         }
         Ok(cond)
-    }
-
-    fn parse_null_coalesce(&mut self) -> Result<Expr, String> {
-        let mut lhs = self.parse_logical_or()?;
-        while matches!(self.peek(), Some(Token::QuestionQuestion)) {
-            self.pos += 1;
-            self.skip_newlines();
-            let rhs = self.parse_logical_or()?;
-            lhs = Expr::Binary {
-                op: BinaryOp::NullCoalesce,
-                lhs: Box::new(lhs),
-                rhs: Box::new(rhs),
-            };
-        }
-        Ok(lhs)
     }
 
     fn parse_logical_or(&mut self) -> Result<Expr, String> {
@@ -1040,13 +1028,29 @@ impl Parser {
     }
 
     fn parse_comparison(&mut self) -> Result<Expr, String> {
-        let mut lhs = self.parse_additive()?;
+        let mut lhs = self.parse_null_coalesce()?;
         while let Some(op) = self.peek_word_op(parse_comparison_op) {
+            self.pos += 1;
+            self.skip_newlines();
+            let rhs = self.parse_null_coalesce()?;
+            lhs = Expr::Binary {
+                op,
+                lhs: Box::new(lhs),
+                rhs: Box::new(rhs),
+            };
+        }
+        Ok(lhs)
+    }
+
+    /// PowerShell 7: `??` binds tighter than comparisons (`-eq`) and logical/bitwise ops (`-and`/`-band`).
+    fn parse_null_coalesce(&mut self) -> Result<Expr, String> {
+        let mut lhs = self.parse_additive()?;
+        while matches!(self.peek(), Some(Token::QuestionQuestion)) {
             self.pos += 1;
             self.skip_newlines();
             let rhs = self.parse_additive()?;
             lhs = Expr::Binary {
-                op,
+                op: BinaryOp::NullCoalesce,
                 lhs: Box::new(lhs),
                 rhs: Box::new(rhs),
             };
@@ -1208,6 +1212,18 @@ impl Parser {
                     expr: Box::new(e),
                 });
             }
+            Some(Token::Word(w))
+                if !w.quoted
+                    && w.as_simple_literal()
+                        .is_some_and(|s| s.eq_ignore_ascii_case("-split")) =>
+            {
+                self.pos += 1;
+                let e = self.parse_unary()?;
+                return Ok(Expr::Unary {
+                    op: UnaryOp::Split,
+                    expr: Box::new(e),
+                });
+            }
             Some(Token::Word(w)) if !w.quoted && w.as_simple_literal() == Some("-") => {
                 self.pos += 1;
                 let e = self.parse_unary()?;
@@ -1231,6 +1247,8 @@ impl Parser {
                     "double" | "float" => CastType::Double,
                     "string" => CastType::String,
                     "bool" => CastType::Bool,
+                    "char" => CastType::Char,
+                    "void" => CastType::Void,
                     "pscustomobject" => CastType::PSCustomObject,
                     "ordered" => CastType::Ordered,
                     "array" => CastType::Array,
@@ -1649,6 +1667,21 @@ fn parse_comparison_op(s: &str) -> Option<BinaryOp> {
 fn parse_ps_int(s: &str) -> Option<i64> {
     if let Ok(n) = s.parse::<i64>() {
         return Some(n);
+    }
+    let lower = s.to_ascii_lowercase();
+    let (mult, base_str): (i64, &str) = if let Some(b) = lower.strip_suffix("kb") {
+        (1024, b)
+    } else if let Some(b) = lower.strip_suffix("mb") {
+        (1024 * 1024, b)
+    } else if let Some(b) = lower.strip_suffix("gb") {
+        (1024 * 1024 * 1024, b)
+    } else {
+        (1, lower.as_str())
+    };
+    if mult != 1 {
+        if let Ok(n) = base_str.parse::<i64>() {
+            return n.checked_mul(mult);
+        }
     }
     let (neg, body) = match s.strip_prefix('-') {
         Some(rest) => (true, rest),

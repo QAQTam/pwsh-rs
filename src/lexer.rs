@@ -360,7 +360,10 @@ pub fn tokenize(input: &str) -> LexOutcome {
         // `..` range operator when attached after an expression or standalone between expressions
         if ch == '.' && i + 1 < chars.len() && chars[i + 1] == '.' {
             // Keep `..` as DotDot token (parser can also accept it as path word in command mode)
-            if is_delim_or_end(&chars, i + 2) || chars[i + 2].is_ascii_digit() || chars[i + 2] == '-' || chars[i + 2] == '$' || chars[i + 2] == '(' {
+            if is_delim_or_end(&chars, i + 2)
+                || chars[i + 2].is_ascii_digit()
+                || matches!(chars[i + 2], '-' | '$' | '(' | '[' | '\'' | '"')
+            {
                 tokens.push(SpannedToken { kind: Token::DotDot, spaced });
                 i += 2;
                 continue;
