@@ -62,6 +62,8 @@ pub fn tokenize(input: &str) -> LexOutcome {
     let mut i = 0;
     let mut tokens = Vec::new();
     let mut saw_space = true;
+    // Tracks whether the innermost `{` is a hashtable literal `@{` (`true`) vs script block (`false`).
+    let mut brace_is_hashtable: Vec<bool> = Vec::new();
 
     while i < chars.len() {
         let ch = chars[i];
@@ -159,6 +161,7 @@ pub fn tokenize(input: &str) -> LexOutcome {
             }
             if chars[i + 1] == '{' {
                 tokens.push(SpannedToken { kind: Token::AtLBrace, spaced });
+                brace_is_hashtable.push(true);
                 i += 2;
                 continue;
             }
@@ -187,11 +190,13 @@ pub fn tokenize(input: &str) -> LexOutcome {
         }
         if ch == '{' {
             tokens.push(SpannedToken { kind: Token::LBrace, spaced });
+            brace_is_hashtable.push(false);
             i += 1;
             continue;
         }
         if ch == '}' {
             tokens.push(SpannedToken { kind: Token::RBrace, spaced });
+            brace_is_hashtable.pop();
             i += 1;
             continue;
         }
@@ -389,7 +394,8 @@ pub fn tokenize(input: &str) -> LexOutcome {
         }
 
         // Quoted or unquoted word
-        match lex_word(&chars, i, is_expr_prev(&tokens)) {
+        let in_hashtable = brace_is_hashtable.last().copied().unwrap_or(false);
+        match lex_word(&chars, i, in_hashtable) {
             Ok((word, next_i)) => {
                 tokens.push(SpannedToken {
                     kind: Token::Word(word),
@@ -431,7 +437,12 @@ fn is_member_target_prev(tokens: &[SpannedToken]) -> bool {
             if w.quoted
                 || matches!(
                     w.parts.last(),
-                    Some(WordPart::Var(_) | WordPart::EnvVar(_) | WordPart::SubExpr(_))
+                    Some(
+                        WordPart::Var(_)
+                            | WordPart::EnvVar(_)
+                            | WordPart::UsingVar(_)
+                            | WordPart::SubExpr(_)
+                    )
                 )
             {
                 return true;
@@ -511,7 +522,7 @@ fn try_lex_redirection(chars: &[char], i: usize) -> Option<(Token, usize)> {
     None
 }
 
-fn lex_word(chars: &[char], mut i: usize, _after_expr: bool) -> Result<(Word, usize), String> {
+fn lex_word(chars: &[char], mut i: usize, in_hashtable: bool) -> Result<(Word, usize), String> {
     // Single-quoted literal string
     if chars[i] == '\'' {
         i += 1;
@@ -672,11 +683,9 @@ fn lex_word(chars: &[char], mut i: usize, _after_expr: bool) -> Result<(Word, us
         if matches!(ch, '>' | '{' | '}' | '(' | ')' | ',' | '[' | ']') {
             break;
         }
-        // Stop before '=' only at end of bare key inside hashtable/assignment
-        if ch == '=' && !buf.is_empty() && !buf.contains(['\\', '/', ':']) {
-            // Note: allow `=` inside native args only if it's quoted; in bare key=val (like `@{ a=1 }`),
-            // wait: what about `key=val` in native args? We only break on `=` if it's followed by space or starts an assignment.
-            // Wait: in Tier 0 we had `$x = 1`, `@{ a = 1 }`, `findstr /C:beta`. If we break only when `=` is at start (already handled) or preceded by `$var`:
+        // Stop before '=' inside hashtable literals so `@{Name='Alice';Age=30}` lexes cleanly!
+        if in_hashtable && ch == '=' {
+            break;
         }
         if ch == '`' && i + 1 < chars.len() {
             buf.push(decode_backtick_escape(chars[i + 1]));
@@ -826,6 +835,9 @@ fn try_lex_var(chars: &[char], i: usize) -> Result<Option<(WordPart, usize)>, St
         if scope == "env" {
             return Ok(Some((WordPart::EnvVar(rest), k)));
         }
+        if scope == "using" {
+            return Ok(Some((WordPart::UsingVar(rest), k)));
+        }
         return Err(format!("unsupported variable scope '${}:{}'", scope, rest));
     }
 
@@ -836,6 +848,9 @@ fn classify_var_name(name: &str) -> Result<WordPart, String> {
     if let Some((scope, rest)) = name.split_once(':') {
         if scope.eq_ignore_ascii_case("env") {
             return Ok(WordPart::EnvVar(rest.to_string()));
+        }
+        if scope.eq_ignore_ascii_case("using") {
+            return Ok(WordPart::UsingVar(rest.to_string()));
         }
         return Err(format!("unsupported braced variable scope '{}'", scope));
     }

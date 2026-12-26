@@ -151,6 +151,24 @@ pub fn preflight(
             }
             Ok(())
         }
+        BuiltinKind::GetItem => {
+            let mut i = 0;
+            while i < args.len() {
+                let a = &args[i];
+                if a.starts_with('-') {
+                    if is_param(a, &["-force"]) {
+                        i += 1;
+                    } else if is_param(a, &["-path", "-literalpath"]) {
+                        i += 2;
+                    } else {
+                        return Err(format!("Get-Item parameter '{}'", a));
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            Ok(())
+        }
         BuiltinKind::NewItem => {
             let is_mkdir = invoker_name.eq_ignore_ascii_case("mkdir")
                 || invoker_name.eq_ignore_ascii_case("md");
@@ -267,6 +285,7 @@ pub fn run(
         BuiltinKind::SplitPath => run_split_path(&args),
         BuiltinKind::ResolvePath => run_resolve_path(&args, ctx.cwd),
         BuiltinKind::GetChildItem => run_get_child_item(&args, ctx.cwd),
+        BuiltinKind::GetItem => run_get_item(&args, ctx.cwd),
         BuiltinKind::NewItem => run_new_item(invoker_name, &args, ctx.cwd),
         BuiltinKind::RemoveItem => run_remove_item(&args, ctx.cwd),
         BuiltinKind::CopyItem => run_copy_item(&args, ctx.cwd),
@@ -601,6 +620,46 @@ fn make_pwsh_relative_path(base: &Path, target: &Path) -> String {
     } else {
         format!(".{}{}", sep, joined)
     }
+}
+
+fn run_get_item(args: &[String], cwd: &Path) -> Result<BuiltinResult, String> {
+    let eol = eol();
+    let mut paths: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let a = &args[i];
+        if is_param(a, &["-force"]) {
+            i += 1;
+        } else if is_param(a, &["-path", "-literalpath"]) && i + 1 < args.len() {
+            paths.push(args[i + 1].clone());
+            i += 2;
+        } else if !a.starts_with('-') {
+            paths.push(a.clone());
+            i += 1;
+        } else {
+            return Err(format!("Get-Item unsupported arg '{}'", a));
+        }
+    }
+    if paths.is_empty() {
+        return Err("Get-Item missing path".into());
+    }
+    let mut out = Vec::new();
+    for raw in paths {
+        let full = resolve_path(cwd, &raw);
+        if !full.exists() {
+            return Ok(BuiltinResult::error(format!(
+                "{}{eol}",
+                i18n::err_path_not_found("Get-Item", &full)
+            )));
+        }
+        let canon = fs::canonicalize(&full).unwrap_or(full);
+        let clean = strip_verbatim_prefix(&canon);
+        let root = clean.parent().unwrap_or(cwd);
+        if let Some(entry) = make_fs_entry(&clean, root) {
+            out.push(Value::FsEntry(entry));
+        }
+    }
+    Ok(BuiltinResult::values(out))
 }
 
 fn run_get_child_item(args: &[String], cwd: &Path) -> Result<BuiltinResult, String> {

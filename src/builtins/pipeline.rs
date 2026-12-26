@@ -59,7 +59,17 @@ pub fn preflight(kind: BuiltinKind, raw_args: &[Option<String>]) -> Result<(), S
         BuiltinKind::ForEachObject => {
             for a in raw_args.iter().flatten() {
                 if a.starts_with('-')
-                    && !is_param(a, &["-process", "-begin", "-end", "-membername"])
+                    && !is_param(
+                        a,
+                        &[
+                            "-process",
+                            "-begin",
+                            "-end",
+                            "-membername",
+                            "-parallel",
+                            "-throttlelimit",
+                        ],
+                    )
                 {
                     return Err(format!("ForEach-Object parameter '{}'", a));
                 }
@@ -323,6 +333,8 @@ fn run_foreach(
     let mut begin_block = None;
     let mut process_block = None;
     let mut end_block = None;
+    let mut parallel_block = None;
+    let mut throttle_limit: usize = 5;
     let mut member_name: Option<String> = None;
 
     let mut i = 0;
@@ -362,6 +374,23 @@ fn run_foreach(
                     }
                     return Err("ForEach-Object -End expects ScriptBlock".into());
                 }
+                if is_param(&s, &["-parallel"]) && i + 1 < args.len() {
+                    if let EvalArg::ScriptBlock(b) = &args[i + 1] {
+                        parallel_block = Some(b);
+                        i += 2;
+                        continue;
+                    }
+                    return Err("ForEach-Object -Parallel expects ScriptBlock".into());
+                }
+                if is_param(&s, &["-throttlelimit"]) && i + 1 < args.len() {
+                    throttle_limit = args[i + 1]
+                        .as_str()
+                        .and_then(|x| x.parse::<usize>().ok())
+                        .unwrap_or(5)
+                        .max(1);
+                    i += 2;
+                    continue;
+                }
                 if is_param(&s, &["-membername"]) && i + 1 < args.len() {
                     member_name = args[i + 1].as_str();
                     i += 2;
@@ -376,6 +405,11 @@ fn run_foreach(
             }
             _ => return Err("ForEach-Object unsupported argument".into()),
         }
+    }
+
+    if let Some(pblock) = parallel_block {
+        let out = runner.run_parallel(pblock, &items, throttle_limit)?;
+        return Ok(BuiltinResult::values(out));
     }
 
     let mut out = Vec::new();

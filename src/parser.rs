@@ -937,7 +937,9 @@ impl Parser {
                 }
                 if w.parts.len() == 1 {
                     match &w.parts[0] {
-                        WordPart::Var(_) | WordPart::EnvVar(_) => return true,
+                        WordPart::Var(_) | WordPart::EnvVar(_) | WordPart::UsingVar(_) => {
+                            return true;
+                        }
                         WordPart::Literal(s) => {
                             if s.eq_ignore_ascii_case("-not") || s.eq_ignore_ascii_case("-bnot") {
                                 return true;
@@ -1478,6 +1480,7 @@ impl Parser {
                             });
                         }
                         WordPart::EnvVar(e) => return Ok(Expr::EnvVar(e.clone())),
+                        WordPart::UsingVar(u) => return Ok(Expr::UsingVar(u.clone())),
                         WordPart::Literal(s) => {
                             if let Some(n) = parse_ps_int(s) {
                                 return Ok(Expr::Int(n));
@@ -1669,6 +1672,6 @@ fn extract_assign_target(word: &Word) -> Option<AssignTarget> {
     match &word.parts[0] {
         WordPart::EnvVar(name) => Some(AssignTarget::Env(name.clone())),
         WordPart::Var(name) => Some(AssignTarget::Var(name.clone())),
-        WordPart::Literal(_) | WordPart::SubExpr(_) => None,
+        WordPart::Literal(_) | WordPart::SubExpr(_) | WordPart::UsingVar(_) => None,
     }
 }

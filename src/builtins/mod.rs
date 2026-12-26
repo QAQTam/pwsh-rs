@@ -4,6 +4,7 @@ pub mod fs;
 pub mod json;
 pub mod pipeline;
 pub mod search;
+pub mod utility;
 
 use std::path::{Path, PathBuf};
 
@@ -38,9 +39,17 @@ impl EvalArg {
     }
 }
 
-/// Callback interface allowing cmdlets like Where-Object / ForEach-Object to run ScriptBlocks.
+/// Callback interface allowing cmdlets like Where-Object / ForEach-Object / Measure-Command / Tee-Object
+/// to run ScriptBlocks (sequentially or in parallel) and bind variables.
 pub trait ScriptBlockRunner {
     fn eval_block_with_item(&mut self, block: &Script, item: &Value) -> Result<Vec<Value>, String>;
+    fn run_parallel(
+        &mut self,
+        block: &Script,
+        items: &[Value],
+        throttle: usize,
+    ) -> Result<Vec<Value>, String>;
+    fn set_var(&mut self, name: &str, value: Value);
 }
 
 /// Execution context passed to built-in cmdlets.
@@ -108,6 +117,7 @@ pub enum BuiltinKind {
     SplitPath,
     ResolvePath,
     GetChildItem,
+    GetItem,
     NewItem,
     RemoveItem,
     CopyItem,
@@ -124,6 +134,15 @@ pub enum BuiltinKind {
     // JSON (Tier 3)
     ConvertFromJson,
     ConvertToJson,
+    // Modern Utility & Data (Tier 6)
+    GetDate,
+    GetFileHash,
+    StartSleep,
+    MeasureCommand,
+    ConvertFromCsv,
+    ConvertToCsv,
+    GroupObject,
+    TeeObject,
 }
 
 /// Resolve built-in name or standard PowerShell alias (case-insensitive).
@@ -153,6 +172,7 @@ pub fn resolve_builtin(name: &str) -> Option<BuiltinKind> {
         "resolve-path" | "rvpa" => Some(BuiltinKind::ResolvePath),
         // Filesystem items
         "get-childitem" | "ls" | "dir" | "gci" => Some(BuiltinKind::GetChildItem),
+        "get-item" | "gi" => Some(BuiltinKind::GetItem),
         "new-item" | "ni" | "mkdir" | "md" => Some(BuiltinKind::NewItem),
         "remove-item" | "rm" | "ri" | "del" | "erase" | "rd" | "rmdir" => {
             Some(BuiltinKind::RemoveItem)
@@ -171,6 +191,15 @@ pub fn resolve_builtin(name: &str) -> Option<BuiltinKind> {
         // Tier 3 JSON
         "convertfrom-json" => Some(BuiltinKind::ConvertFromJson),
         "convertto-json" => Some(BuiltinKind::ConvertToJson),
+        // Tier 6 Modern Utility & Data
+        "get-date" => Some(BuiltinKind::GetDate),
+        "get-filehash" => Some(BuiltinKind::GetFileHash),
+        "start-sleep" | "sleep" => Some(BuiltinKind::StartSleep),
+        "measure-command" => Some(BuiltinKind::MeasureCommand),
+        "convertfrom-csv" => Some(BuiltinKind::ConvertFromCsv),
+        "convertto-csv" => Some(BuiltinKind::ConvertToCsv),
+        "group-object" | "group" => Some(BuiltinKind::GroupObject),
+        "tee-object" | "tee" => Some(BuiltinKind::TeeObject),
         _ => None,
     }
 }
@@ -201,6 +230,7 @@ pub fn preflight_builtin(
         | BuiltinKind::SplitPath
         | BuiltinKind::ResolvePath
         | BuiltinKind::GetChildItem
+        | BuiltinKind::GetItem
         | BuiltinKind::NewItem
         | BuiltinKind::RemoveItem
         | BuiltinKind::CopyItem
@@ -213,6 +243,14 @@ pub fn preflight_builtin(
         | BuiltinKind::SortObject
         | BuiltinKind::MeasureObject => pipeline::preflight(kind, raw_args),
         BuiltinKind::ConvertFromJson | BuiltinKind::ConvertToJson => json::preflight(kind, raw_args),
+        BuiltinKind::GetDate
+        | BuiltinKind::GetFileHash
+        | BuiltinKind::StartSleep
+        | BuiltinKind::MeasureCommand
+        | BuiltinKind::ConvertFromCsv
+        | BuiltinKind::ConvertToCsv
+        | BuiltinKind::GroupObject
+        | BuiltinKind::TeeObject => utility::preflight(kind, raw_args),
     }
 }
 
@@ -244,6 +282,7 @@ pub fn run_builtin(
         | BuiltinKind::SplitPath
         | BuiltinKind::ResolvePath
         | BuiltinKind::GetChildItem
+        | BuiltinKind::GetItem
         | BuiltinKind::NewItem
         | BuiltinKind::RemoveItem
         | BuiltinKind::CopyItem
@@ -256,6 +295,14 @@ pub fn run_builtin(
         | BuiltinKind::SortObject
         | BuiltinKind::MeasureObject => pipeline::run(kind, args, ctx, runner),
         BuiltinKind::ConvertFromJson | BuiltinKind::ConvertToJson => json::run(kind, args, ctx),
+        BuiltinKind::GetDate
+        | BuiltinKind::GetFileHash
+        | BuiltinKind::StartSleep
+        | BuiltinKind::MeasureCommand
+        | BuiltinKind::ConvertFromCsv
+        | BuiltinKind::ConvertToCsv
+        | BuiltinKind::GroupObject
+        | BuiltinKind::TeeObject => utility::run(kind, args, ctx, runner),
     }
 }
 

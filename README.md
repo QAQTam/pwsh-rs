@@ -32,6 +32,10 @@ A fast, native Rust PowerShell 7 subset engine with **transparent fallback** to 
   - Pure-Rust built-in methods on `String` (`.Trim()`, `.Split()`, `.Replace()`, `.Substring()`, `.StartsWith()`, `.EndsWith()`, `.Contains()`, `.ToLower()`, `.ToUpper()`, `.IndexOf()`, `.PadLeft()`, etc.) and `Hashtable` (`.ContainsKey()`, `.Add()`, `.Remove()`, `.Clear()`, `.Clone()`).
   - `for` (with `++`/`--`), `do/while`, `do/until`, `switch` (`-Wildcard`/`-Regex`/`-CaseSensitive`/`default`), `try / catch / finally / throw`.
   - `function` + `param(...)` (types, defaults, `[switch]`), `return`, PS 7.3 `begin / process / end / clean` pipeline blocks, and native `-File` / `.\script.ps1` execution.
+- **Tier 6 (Modern Utility Cmdlets & Native Parallel Pipelines)**:
+  - `ForEach-Object -Parallel` (`-ThrottleLimit`, `$using:var`) backed by zero-dep Rust OS threads (`std::thread::scope`).
+  - `Get-Date` (`jiff 1.1.1`: `-Format`, `-UFormat`, `-UnixTimeSeconds`, `-AsUTC`, `-Date`, components), `Get-FileHash` (RustCrypto `sha2`/`sha1`/`md-5 0.11`: SHA256/384/512/SHA1/MD5), `Start-Sleep`, `Measure-Command`.
+  - `ConvertFrom-Csv` / `ConvertTo-Csv` (`csv 1.4.0`: `-Delimiter`, `-Header`, `-UseQuotes`), `Group-Object` (`-Property`, `-NoElement`, `-AsHashTable`), `Tee-Object` (`-FilePath`, `-Append`, `-Variable`), and `Get-Item` (`gi`).
 
 ## Environment Variables & Failure Telemetry
 

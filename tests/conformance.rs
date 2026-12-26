@@ -320,3 +320,12 @@ fn conformance_tier5_scripting() {
         .join("tier5_scripting.toml");
     run_suite(&path);
 }
+
+#[test]
+fn conformance_tier6_modern_cmdlets() {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("conformance")
+        .join("tier6_modern_cmdlets.toml");
+    run_suite(&path);
+}

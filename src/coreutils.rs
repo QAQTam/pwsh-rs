@@ -113,7 +113,17 @@ impl CoreutilsBridge {
     pub fn is_overlapped_alias(cmd_name: &str) -> bool {
         matches!(
             cmd_name.to_ascii_lowercase().as_str(),
-            "ls" | "cat" | "rm" | "rmdir" | "cp" | "mv" | "mkdir" | "sort" | "echo" | "pwd"
+            "ls" | "cat"
+                | "rm"
+                | "rmdir"
+                | "cp"
+                | "mv"
+                | "mkdir"
+                | "sort"
+                | "echo"
+                | "pwd"
+                | "sleep"
+                | "tee"
         )
     }
 

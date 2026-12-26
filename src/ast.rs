@@ -177,6 +177,7 @@ pub enum Expr {
     String(Word),
     Var(String),
     EnvVar(String),
+    UsingVar(String),
     ArrayLiteral(Vec<Expr>),
     ArraySubExpr(Script),
     Hashtable(Vec<(String, Expr)>),
@@ -331,5 +332,6 @@ pub enum WordPart {
     Literal(String),
     Var(String),
     EnvVar(String),
+    UsingVar(String),
     SubExpr(Script),
 }

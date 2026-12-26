@@ -380,6 +380,7 @@ fn canonical_builtin_name(kind: BuiltinKind) -> &'static str {
         BuiltinKind::SplitPath => "Split-Path",
         BuiltinKind::ResolvePath => "Resolve-Path",
         BuiltinKind::GetChildItem => "Get-ChildItem",
+        BuiltinKind::GetItem => "Get-Item",
         BuiltinKind::NewItem => "New-Item",
         BuiltinKind::RemoveItem => "Remove-Item",
         BuiltinKind::CopyItem => "Copy-Item",
@@ -393,5 +394,13 @@ fn canonical_builtin_name(kind: BuiltinKind) -> &'static str {
         BuiltinKind::MeasureObject => "Measure-Object",
         BuiltinKind::ConvertFromJson => "ConvertFrom-Json",
         BuiltinKind::ConvertToJson => "ConvertTo-Json",
+        BuiltinKind::GetDate => "Get-Date",
+        BuiltinKind::GetFileHash => "Get-FileHash",
+        BuiltinKind::StartSleep => "Start-Sleep",
+        BuiltinKind::MeasureCommand => "Measure-Command",
+        BuiltinKind::ConvertFromCsv => "ConvertFrom-Csv",
+        BuiltinKind::ConvertToCsv => "ConvertTo-Csv",
+        BuiltinKind::GroupObject => "Group-Object",
+        BuiltinKind::TeeObject => "Tee-Object",
     }
 }

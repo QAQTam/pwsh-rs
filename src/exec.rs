@@ -43,6 +43,8 @@ pub struct Executor {
     env_map: HashMap<String, (String, String)>,
     /// User variables keyed by lowercase name.
     vars: HashMap<String, Value>,
+    /// Parent variables captured for `$using:var` inside `ForEach-Object -Parallel`.
+    using_vars: HashMap<String, Value>,
     /// User-defined functions keyed by lowercase name.
     functions: HashMap<String, FunctionDef>,
     /// Function names discovered during static preflight of the current script.
@@ -90,6 +92,7 @@ impl Executor {
             dir_stack: Vec::new(),
             env_map,
             vars: HashMap::new(),
+            using_vars: HashMap::new(),
             functions: HashMap::new(),
             preflight_fns: HashSet::new(),
             last_success: true,
@@ -475,9 +478,13 @@ impl Executor {
 
     fn preflight_expr(&mut self, expr: &Expr) -> Result<(), String> {
         match expr {
-            Expr::Null | Expr::Bool(_) | Expr::Int(_) | Expr::Float(_) | Expr::Var(_) | Expr::EnvVar(_) => {
-                Ok(())
-            }
+            Expr::Null
+            | Expr::Bool(_)
+            | Expr::Int(_)
+            | Expr::Float(_)
+            | Expr::Var(_)
+            | Expr::EnvVar(_)
+            | Expr::UsingVar(_) => Ok(()),
             Expr::String(w) => self.preflight_word(w),
             Expr::ArrayLiteral(items) => {
                 for e in items {
@@ -1430,6 +1437,7 @@ impl Executor {
             Expr::String(w) => self.expand_word(w),
             Expr::Var(name) => Ok(self.resolve_var(name)),
             Expr::EnvVar(name) => Ok(self.resolve_env(name)),
+            Expr::UsingVar(name) => Ok(self.resolve_using(name)),
             Expr::ArrayLiteral(items) => {
                 let mut vals = Vec::with_capacity(items.len());
                 for item in items {
@@ -1873,6 +1881,7 @@ impl Executor {
                 WordPart::Literal(s) => Ok(Value::String(s.clone())),
                 WordPart::Var(v) => Ok(self.resolve_var(v)),
                 WordPart::EnvVar(e) => Ok(self.resolve_env(e)),
+                WordPart::UsingVar(u) => Ok(self.resolve_using(u)),
                 WordPart::SubExpr(script) => {
                     let mut vals = Vec::new();
                     self.exec_statements(&script.statements, Some(&mut vals), false)?;
@@ -1887,6 +1896,7 @@ impl Executor {
                 WordPart::Literal(s) => out.push_str(s),
                 WordPart::Var(v) => out.push_str(&self.resolve_var(v).to_ps_string()),
                 WordPart::EnvVar(e) => out.push_str(&self.resolve_env(e).to_ps_string()),
+                WordPart::UsingVar(u) => out.push_str(&self.resolve_using(u).to_ps_string()),
                 WordPart::SubExpr(script) => {
                     let mut vals = Vec::new();
                     self.exec_statements(&script.statements, Some(&mut vals), false)?;
@@ -1941,6 +1951,44 @@ impl Executor {
             .get(&name.to_ascii_uppercase())
             .map(|(_, v)| Value::String(v.clone()))
             .unwrap_or(Value::Null)
+    }
+
+    fn resolve_using(&self, name: &str) -> Value {
+        let lower = name.to_ascii_lowercase();
+        self.using_vars
+            .get(&lower)
+            .or_else(|| self.vars.get(&lower))
+            .cloned()
+            .unwrap_or(Value::Null)
+    }
+
+    fn new_parallel_worker(
+        cwd: PathBuf,
+        env_map: HashMap<String, (String, String)>,
+        using_vars: HashMap<String, Value>,
+        functions: HashMap<String, FunctionDef>,
+    ) -> Self {
+        Self {
+            cwd,
+            dir_stack: Vec::new(),
+            env_map,
+            vars: HashMap::new(),
+            using_vars,
+            functions,
+            preflight_fns: HashSet::new(),
+            last_success: true,
+            last_exit_code: None,
+            explicit_exit: None,
+            terminated: false,
+            last_error_msg: None,
+            return_signal: false,
+            thrown: None,
+            try_depth: 0,
+            loop_signal: LoopSignal::None,
+            out_formatter: OutDefaultFormatter::new(),
+            out_buffer: Vec::new(),
+            coreutils: CoreutilsBridge::new(),
+        }
     }
 
     fn cast_value(&self, cast: CastType, val: Value) -> Result<Value, String> {
@@ -2193,6 +2241,81 @@ impl ScriptBlockRunner for Executor {
         }
         res?;
         Ok(out)
+    }
+
+    fn run_parallel(
+        &mut self,
+        block: &Script,
+        items: &[Value],
+        throttle: usize,
+    ) -> Result<Vec<Value>, String> {
+        use std::sync::Mutex;
+
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let worker_count = throttle.max(1).min(items.len());
+        let next_idx = Mutex::new(0usize);
+        let collected: Mutex<Vec<Vec<Value>>> = Mutex::new(vec![Vec::new(); items.len()]);
+        let first_err: Mutex<Option<String>> = Mutex::new(None);
+
+        let base_cwd = &self.cwd;
+        let base_env = &self.env_map;
+        let base_vars = &self.vars;
+        let base_fns = &self.functions;
+
+        std::thread::scope(|s| {
+            for _ in 0..worker_count {
+                s.spawn(|| loop {
+                    if first_err.lock().unwrap().is_some() {
+                        break;
+                    }
+                    let idx = {
+                        let mut guard = next_idx.lock().unwrap();
+                        let cur = *guard;
+                        if cur >= items.len() {
+                            break;
+                        }
+                        *guard += 1;
+                        cur
+                    };
+
+                    let mut worker = Executor::new_parallel_worker(
+                        base_cwd.clone(),
+                        base_env.clone(),
+                        base_vars.clone(),
+                        base_fns.clone(),
+                    );
+                    match worker.eval_block_with_item(block, &items[idx]) {
+                        Ok(vals) => {
+                            collected.lock().unwrap()[idx] = vals;
+                        }
+                        Err(e) => {
+                            let mut err_guard = first_err.lock().unwrap();
+                            if err_guard.is_none() {
+                                *err_guard = Some(e);
+                            }
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        if let Some(err) = first_err.into_inner().unwrap() {
+            return Err(err);
+        }
+
+        let mut out = Vec::new();
+        for chunk in collected.into_inner().unwrap() {
+            out.extend(chunk);
+        }
+        Ok(out)
+    }
+
+    fn set_var(&mut self, name: &str, value: Value) {
+        self.vars.insert(name.to_ascii_lowercase(), value);
     }
 }
 

@@ -1,0 +1,125 @@
+suite = "tier6_modern_cmdlets"
+
+# --- PowerShell 7: ForEach-Object -Parallel & $using:var ---
+
+[[cases]]
+id = "foreach_parallel_with_using_var_and_throttle"
+category = "parallel"
+command = """
+$tag = 'P'
+1..6 | ForEach-Object -Parallel { "$using:tag-$($_ * 10)" } -ThrottleLimit 3 | Sort-Object
+"""
+mode = "native"
+
+# --- Get-Date (jiff 1.1.1) ---
+
+[[cases]]
+id = "get_date_components_format_uformat_and_unix_utc"
+category = "date"
+command = """
+Get-Date -Year 2026 -Month 5 -Day 9 -Hour 14 -Minute 5 -Second 7 -Format 'yyyy-MM-dd HH:mm:ss'
+Get-Date -UnixTimeSeconds 1700000000 -AsUTC -Format 'yyyy-MM-dd HH:mm:ss'
+Get-Date -Year 2026 -Month 12 -Day 27 -UFormat '%Y/%m/%d'
+$d = Get-Date -Year 2026 -Month 12 -Day 27
+"$($d.Year)-$($d.Month)-$($d.Day)-$($d.DayOfWeek)"
+"""
+mode = "native"
+
+# --- Get-FileHash (RustCrypto sha2/sha1/md-5 0.11) ---
+
+[[cases]]
+id = "get_filehash_algorithms_and_pipeline"
+category = "hash"
+command = """
+(Get-FileHash 'sample.txt').Hash
+(Get-FileHash 'sample.txt' -Algorithm SHA512).Algorithm
+(Get-FileHash 'sample.txt' -Algorithm SHA1).Hash
+(Get-FileHash 'sample.txt' -Algorithm MD5).Hash
+(Get-Item 'sample.txt' | Get-FileHash -Algorithm SHA256).Hash
+"""
+mode = "native"
+setup_files = [{ path = "sample.txt", content = "hello pwsh-rs\n" }]
+
+# --- Start-Sleep & Measure-Command ---
+
+[[cases]]
+id = "start_sleep_and_measure_command"
+category = "timing"
+command = """
+$t = Measure-Command { Start-Sleep -Milliseconds 30; 'must_be_discarded' }
+$t.TotalMilliseconds -ge 15
+$t.TotalSeconds -gt 0
+"""
+mode = "native"
+
+# --- ConvertFrom-Csv / ConvertTo-Csv (csv 1.4.0) ---
+
+[[cases]]
+id = "csv_roundtrip_quotes_and_custom_delimiter"
+category = "csv"
+command = """
+@([PSCustomObject]@{Name='Alice';Age=30}, [PSCustomObject]@{Name='Bob, Jr';Age=25}) | ConvertTo-Csv
+'---'
+$rows = @"
+Name,Age
+Alice,30
+"Bob, Jr",25
+"@ | ConvertFrom-Csv
+$rows | ForEach-Object { "$($_.Name)=$($_.Age)" }
+'---'
+"k1;v1", "k2;v2" | ConvertFrom-Csv -Delimiter ';' -Header 'Key','Val' | ForEach-Object { "$($_.Key):$($_.Val)" }
+"""
+mode = "native"
+
+# --- Group-Object ---
+
+[[cases]]
+id = "group_object_scalars_properties_and_hashtable"
+category = "group"
+command = """
+'a','b','a','c','a','b' | Group-Object | ForEach-Object { "$($_.Name):$($_.Count)" }
+'---'
+$items = @(
+    [PSCustomObject]@{ Dept = 'Eng'; Name = 'A' },
+    [PSCustomObject]@{ Dept = 'Ops'; Name = 'B' },
+    [PSCustomObject]@{ Dept = 'Eng'; Name = 'C' }
+)
+$items | Group-Object -Property Dept | ForEach-Object { "$($_.Name)=$($_.Count)" }
+$ht = $items | Group-Object -Property Dept -AsHashTable
+$ht['Eng'].Count
+"""
+mode = "native"
+
+# --- Tee-Object ---
+
+[[cases]]
+id = "tee_object_file_append_and_variable"
+category = "tee"
+command = """
+'line1', 'line2' | Tee-Object -FilePath 'tee.txt'
+'line3' | Tee-Object -FilePath 'tee.txt' -Append | Out-Null
+'---'
+Get-Content 'tee.txt'
+'---'
+10, 20 | Tee-Object -Variable saved | Out-Null
+($saved -join '+')
+"""
+mode = "native"
+check_files = ["tee.txt"]
+
+# --- Get-Item ---
+
+[[cases]]
+id = "get_item_file_and_directory"
+category = "fs"
+command = """
+$f = Get-Item 'data.txt'
+"$($f.Name)|$($f.Length)|$($f.Extension)|$($f.PSIsContainer)"
+$d = Get-Item 'sub'
+"$($d.Name)|$($d.PSIsContainer)"
+"""
+mode = "native"
+setup_files = [
+    { path = "data.txt", content = "12345" },
+    { path = "sub/inner.txt", content = "x" },
+]
