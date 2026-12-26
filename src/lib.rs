@@ -6,6 +6,7 @@ pub mod exec;
 pub mod fallback;
 pub mod i18n;
 pub mod lexer;
+pub mod methods;
 pub mod output;
 pub mod parser;
 pub mod platform;

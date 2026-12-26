@@ -15,30 +15,35 @@ pub enum Token {
     OrOr,      // ||
     Semi,      // ;
     Newline,   // \n
-    Assign,    // =
-    AddAssign, // +=
-    SubAssign, // -=
-    Ampersand, // &
-    LParen,    // (
-    RParen,    // )
-    LBrace,    // {
-    RBrace,    // }
-    LBracket,  // [
-    RBracket,  // ]
-    DollarLParen, // $(
-    AtLParen,     // @(
-    AtLBrace,     // @{
-    Comma,        // ,
-    Dot,          // .
-    DotDot,       // ..
-    Plus,         // +
-    Star,         // *
-    Slash,        // /
-    Percent,      // %
-    Bang,         // !
-    Question,     // ?
-    QuestionQuestion, // ??
-    Colon,        // :
+    Assign,                 // =
+    AddAssign,              // +=
+    SubAssign,              // -=
+    QuestionQuestionAssign, // ??=
+    PlusPlus,               // ++
+    MinusMinus,             // --
+    Ampersand,              // &
+    LParen,                 // (
+    RParen,                 // )
+    LBrace,                 // {
+    RBrace,                 // }
+    LBracket,               // [
+    RBracket,               // ]
+    DollarLParen,           // $(
+    AtLParen,               // @(
+    AtLBrace,               // @{
+    Comma,                  // ,
+    Dot,                    // .
+    DotDot,                 // ..
+    QuestionDot,            // ?.
+    QuestionLBracket,       // ?[
+    Plus,                   // +
+    Star,                   // *
+    Slash,                  // /
+    Percent,                // %
+    Bang,                   // !
+    Question,               // ?
+    QuestionQuestion,       // ??
+    Colon,                  // :
     Redir {
         stream: RedirStream,
         append: bool,
@@ -106,14 +111,40 @@ pub fn tokenize(input: &str) -> LexOutcome {
             continue;
         }
 
-        // Block comment <# ... #> -> fallback
+        // Block comment <# ... #>
         if ch == '<' && i + 1 < chars.len() && chars[i + 1] == '#' {
-            return LexOutcome::Fallback("block comment <# ... #>".into());
+            i += 2;
+            let mut closed = false;
+            while i + 1 < chars.len() {
+                if chars[i] == '#' && chars[i + 1] == '>' {
+                    i += 2;
+                    closed = true;
+                    break;
+                }
+                i += 1;
+            }
+            if !closed {
+                return LexOutcome::Fallback("unterminated block comment <# ... #>".into());
+            }
+            saw_space = true;
+            continue;
         }
 
-        // Here-strings @" / @' -> fallback
+        // Here-strings @" ... "@ and @' ... '@
         if ch == '@' && i + 1 < chars.len() && matches!(chars[i + 1], '"' | '\'') {
-            return LexOutcome::Fallback("here-string".into());
+            let spaced = saw_space;
+            saw_space = false;
+            match lex_here_string(&chars, i) {
+                Ok((word, next_i)) => {
+                    tokens.push(SpannedToken {
+                        kind: Token::Word(word),
+                        spaced,
+                    });
+                    i = next_i;
+                    continue;
+                }
+                Err(reason) => return LexOutcome::Fallback(reason),
+            }
         }
 
         let spaced = saw_space;
@@ -216,7 +247,27 @@ pub fn tokenize(input: &str) -> LexOutcome {
             continue;
         }
 
-        // +=, -=, =
+        // ++, --, +=, -=, =
+        if ch == '+' && i + 1 < chars.len() && chars[i + 1] == '+' {
+            tokens.push(SpannedToken { kind: Token::PlusPlus, spaced });
+            i += 2;
+            continue;
+        }
+        if ch == '-' && i + 1 < chars.len() && chars[i + 1] == '-' {
+            // Only lex `--` as MinusMinus when attached to a variable (e.g. `$i--` or `--$i`),
+            // NOT GNU long flags like `--version` or `--color=auto`!
+            let attached_after_var = !spaced
+                && matches!(
+                    tokens.last().map(|t| &t.kind),
+                    Some(Token::Word(w)) if !w.quoted && matches!(w.parts.as_slice(), [WordPart::Var(_)])
+                );
+            let before_var = i + 2 < chars.len() && chars[i + 2] == '$';
+            if attached_after_var || before_var {
+                tokens.push(SpannedToken { kind: Token::MinusMinus, spaced });
+                i += 2;
+                continue;
+            }
+        }
         if ch == '+' && i + 1 < chars.len() && chars[i + 1] == '=' {
             tokens.push(SpannedToken { kind: Token::AddAssign, spaced });
             i += 2;
@@ -233,12 +284,29 @@ pub fn tokenize(input: &str) -> LexOutcome {
             continue;
         }
 
-        // ?? or standalone ? (note: standalone `?` is also Where-Object alias in command position!)
+        // ??=, ??, ?., ?[, or standalone ? (Where-Object alias / ternary)
         if ch == '?' {
+            if i + 2 < chars.len() && chars[i + 1] == '?' && chars[i + 2] == '=' {
+                tokens.push(SpannedToken { kind: Token::QuestionQuestionAssign, spaced });
+                i += 3;
+                continue;
+            }
             if i + 1 < chars.len() && chars[i + 1] == '?' {
                 tokens.push(SpannedToken { kind: Token::QuestionQuestion, spaced });
                 i += 2;
                 continue;
+            }
+            if !spaced && is_member_target_prev(&tokens) && i + 1 < chars.len() {
+                if chars[i + 1] == '.' {
+                    tokens.push(SpannedToken { kind: Token::QuestionDot, spaced });
+                    i += 2;
+                    continue;
+                }
+                if chars[i + 1] == '[' {
+                    tokens.push(SpannedToken { kind: Token::QuestionLBracket, spaced });
+                    i += 2;
+                    continue;
+                }
             }
             if is_delim_or_end(&chars, i + 1) {
                 tokens.push(SpannedToken { kind: Token::Question, spaced });
@@ -301,9 +369,11 @@ pub fn tokenize(input: &str) -> LexOutcome {
             continue;
         }
 
-        // If immediately preceded by `.` (member access), lex only a single identifier so `$a.b.c` chains cleanly!
-        if matches!(tokens.last().map(|t| &t.kind), Some(Token::Dot))
-            && !spaced
+        // If immediately preceded by `.` or `?.` (member/method access), lex only a single identifier so `$a.b.c()` chains cleanly!
+        if matches!(
+            tokens.last().map(|t| &t.kind),
+            Some(Token::Dot | Token::QuestionDot)
+        ) && !spaced
             && (ch.is_ascii_alphabetic() || ch == '_')
         {
             let start = i;
@@ -366,8 +436,10 @@ fn is_member_target_prev(tokens: &[SpannedToken]) -> bool {
             {
                 return true;
             }
-            // Chained member access: `... . Prop` followed by another `.`
-            if tokens.len() >= 2 && matches!(tokens[tokens.len() - 2].kind, Token::Dot) {
+            // Chained member access: `... . Prop` or `... ?. Prop` followed by another `.` / `?.`
+            if tokens.len() >= 2
+                && matches!(tokens[tokens.len() - 2].kind, Token::Dot | Token::QuestionDot)
+            {
                 return true;
             }
             false
@@ -538,6 +610,9 @@ fn lex_word(chars: &[char], mut i: usize, _after_expr: bool) -> Result<(Word, us
                     chars[next_i],
                     '.' | '[' | ']' | '(' | ')' | '{' | '}' | ',' | '=' | '>' | '+' | '*' | '%' | '?' | ':'
                 )
+                || (chars[next_i] == '-'
+                    && next_i + 1 < chars.len()
+                    && chars[next_i + 1] == '-')
             {
                 return Ok((
                     Word {
@@ -787,4 +862,113 @@ fn decode_backtick_escape(ch: char) -> char {
         'v' => '\x0B',
         other => other,
     }
+}
+
+/// Lex PowerShell here-strings: `@'\n...\n'@` (verbatim) and `@"\n...\n"@` (expandable).
+fn lex_here_string(chars: &[char], start: usize) -> Result<(Word, usize), String> {
+    let quote = chars[start + 1];
+    let single = quote == '\'';
+    let mut i = start + 2;
+
+    // Only horizontal whitespace allowed before the opening newline
+    while i < chars.len() && (chars[i] == ' ' || chars[i] == '\t') {
+        i += 1;
+    }
+    if i < chars.len() && chars[i] == '\r' && i + 1 < chars.len() && chars[i + 1] == '\n' {
+        i += 2;
+    } else if i < chars.len() && chars[i] == '\n' {
+        i += 1;
+    } else {
+        return Err("invalid here-string header".into());
+    }
+
+    // Collect body lines until a line starting at column 0 with `quote` + `@`
+    let mut body_chars: Vec<char> = Vec::new();
+    let mut at_line_start = true;
+    let mut closed = false;
+
+    while i < chars.len() {
+        if at_line_start && chars[i] == quote && i + 1 < chars.len() && chars[i + 1] == '@' {
+            // Strip the single trailing newline immediately preceding the closing `'@` / `"@`
+            if body_chars.last() == Some(&'\n') {
+                body_chars.pop();
+                if body_chars.last() == Some(&'\r') {
+                    body_chars.pop();
+                }
+            }
+            i += 2;
+            closed = true;
+            break;
+        }
+        let ch = chars[i];
+        body_chars.push(ch);
+        at_line_start = ch == '\n';
+        i += 1;
+    }
+
+    if !closed {
+        return Err("unterminated here-string".into());
+    }
+
+    if single {
+        let s: String = body_chars.into_iter().collect();
+        return Ok((
+            Word {
+                parts: vec![WordPart::Literal(s)],
+                quoted: true,
+                single_quoted: true,
+            },
+            i,
+        ));
+    }
+
+    // Expandable double-quoted here-string: parse `$var`, `$env:VAR`, `$(subexpr)`, and backtick escapes
+    let mut parts = Vec::new();
+    let mut buf = String::new();
+    let mut j = 0;
+    while j < body_chars.len() {
+        let ch = body_chars[j];
+        if ch == '`' && j + 1 < body_chars.len() {
+            buf.push(decode_backtick_escape(body_chars[j + 1]));
+            j += 2;
+        } else if ch == '$' && j + 1 < body_chars.len() && body_chars[j + 1] == '(' {
+            if !buf.is_empty() {
+                parts.push(WordPart::Literal(std::mem::take(&mut buf)));
+            }
+            let (inner_src, next_j) = extract_balanced_parens(&body_chars, j + 2)?;
+            match crate::parser::parse_script(&inner_src) {
+                crate::parser::ParseOutcome::Ast(script) => {
+                    parts.push(WordPart::SubExpr(script));
+                }
+                crate::parser::ParseOutcome::Fallback(r) => return Err(r),
+            }
+            j = next_j;
+        } else if ch == '$' {
+            if let Some((part, next_j)) = try_lex_var(&body_chars, j)? {
+                if !buf.is_empty() {
+                    parts.push(WordPart::Literal(std::mem::take(&mut buf)));
+                }
+                parts.push(part);
+                j = next_j;
+            } else {
+                buf.push('$');
+                j += 1;
+            }
+        } else {
+            buf.push(ch);
+            j += 1;
+        }
+    }
+    if !buf.is_empty() || parts.is_empty() {
+        parts.push(WordPart::Literal(buf));
+    }
+
+    Ok((
+        Word {
+            parts,
+            quoted: true,
+            single_quoted: false,
+        },
+        i,
+    ))
 }

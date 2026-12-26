@@ -4,8 +4,35 @@ pub struct Script {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct ParamDef {
+    pub name: String,
+    pub cast: Option<CastType>,
+    pub is_switch: bool,
+    pub default: Option<Expr>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct FunctionDef {
+    pub name: String,
+    pub params: Vec<ParamDef>,
+    pub begin: Option<Script>,
+    pub process: Option<Script>,
+    pub end: Option<Script>,
+    pub clean: Option<Script>,
+    pub body: Option<Script>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum SwitchPattern {
+    Value(Expr),
+    Default,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub enum Statement {
     Chain(Chain),
+    Param(Vec<ParamDef>),
+    Function(FunctionDef),
     If {
         branches: Vec<(Expr, Script)>,
         else_branch: Option<Script>,
@@ -15,10 +42,35 @@ pub enum Statement {
         iterable: Expr,
         body: Script,
     },
+    For {
+        init: Option<Box<Statement>>,
+        cond: Option<Expr>,
+        step: Option<Box<Statement>>,
+        body: Script,
+    },
     While {
         cond: Expr,
         body: Script,
     },
+    Do {
+        body: Script,
+        cond: Expr,
+        is_until: bool,
+    },
+    Switch {
+        regex: bool,
+        wildcard: bool,
+        case_sensitive: bool,
+        expr: Expr,
+        clauses: Vec<(SwitchPattern, Script)>,
+    },
+    Try {
+        try_body: Script,
+        catch_body: Option<Script>,
+        finally_body: Option<Script>,
+    },
+    Throw(Option<Expr>),
+    Return(Option<Expr>),
     Break,
     Continue,
 }
@@ -62,9 +114,10 @@ pub enum ElementKind {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AssignOp {
-    Set,    // =
-    AddSet, // +=
-    SubSet, // -=
+    Set,             // =
+    AddSet,          // +=
+    SubSet,          // -=
+    NullCoalesceSet, // ??=
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -152,9 +205,31 @@ pub enum Expr {
         target: Box<Expr>,
         property: String,
     },
+    NullMember {
+        target: Box<Expr>,
+        property: String,
+    },
     Index {
         target: Box<Expr>,
         index: Box<Expr>,
+    },
+    NullIndex {
+        target: Box<Expr>,
+        index: Box<Expr>,
+    },
+    MethodCall {
+        target: Box<Expr>,
+        method: String,
+        args: Vec<Expr>,
+        null_conditional: bool,
+    },
+    PostfixStep {
+        var_name: String,
+        delta: i64,
+    },
+    PrefixStep {
+        var_name: String,
+        delta: i64,
     },
 }
 
@@ -165,6 +240,8 @@ pub enum CastType {
     String,
     Bool,
     PSCustomObject,
+    Ordered,
+    Array,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -172,17 +249,23 @@ pub enum UnaryOp {
     Not,
     Neg,
     Pos,
+    BitNot, // -bnot
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BinaryOp {
-    // Arithmetic
+    // Arithmetic & Bitwise
     Add,
     Sub,
     Mul,
     Div,
     Mod,
     Range, // ..
+    BitAnd,
+    BitOr,
+    BitXor,
+    Shl,
+    Shr,
     // Logical
     And,
     Or,
@@ -207,6 +290,7 @@ pub enum BinaryOp {
     Replace(bool),
     Split(bool),
     Join,
+    Format, // -f
 }
 
 /// A word composed of literal and expandable parts (used in both command arguments and interpolated strings).

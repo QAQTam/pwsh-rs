@@ -8,6 +8,7 @@ use crate::telemetry::StatsOptions;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CliAction {
     Command(String),
+    File { path: String, args: Vec<String> },
     Interactive,
     Version,
     Stats(StatsOptions),
@@ -198,6 +199,11 @@ pub fn parse_args(args: &[String]) -> Result<ParsedCli, String> {
                     action: CliAction::Command(decoded),
                 });
             } else if is_flag(&flag, "file", "f") {
+                if i + 1 >= args.len() {
+                    return Err("missing path for -File".into());
+                }
+                let path = args[i + 1].clone();
+                let script_args = args[i + 2..].to_vec();
                 return Ok(ParsedCli {
                     no_profile,
                     non_interactive,
@@ -205,7 +211,10 @@ pub fn parse_args(args: &[String]) -> Result<ParsedCli, String> {
                     no_exit,
                     login,
                     working_directory,
-                    action: CliAction::Fallback("-File delegated to pwsh in Tier 0".into()),
+                    action: CliAction::File {
+                        path,
+                        args: script_args,
+                    },
                 });
             } else {
                 return Ok(ParsedCli {

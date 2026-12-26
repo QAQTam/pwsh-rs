@@ -33,7 +33,7 @@ fn fallback_is_disabled_by_default_and_logs_failures() {
         "Get-Process",
         "Get-Process",
         "Get-ChildItem -Include *.rs",
-        "'hello'.Trim()",
+        "'hello'.Normalize()",
     ];
 
     for cmd in gap_commands {
@@ -80,7 +80,7 @@ fn fallback_is_disabled_by_default_and_logs_failures() {
         "report:\n{}",
         report
     );
-    assert!(report.contains("method:.Trim()"), "report:\n{}", report);
+    assert!(report.contains("method:.Normalize()"), "report:\n{}", report);
     assert!(
         report.contains("dotnet_static_member"),
         "report:\n{}",

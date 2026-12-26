@@ -48,8 +48,22 @@ fn main() -> ExitCode {
     let no_exit = parsed_cli.no_exit;
     let login = parsed_cli.login;
 
-    let script = match parsed_cli.action {
-        CliAction::Command(cmd) => cmd,
+    let (script, script_args) = match parsed_cli.action {
+        CliAction::Command(cmd) => (cmd, Vec::new()),
+        CliAction::File { path, args } => {
+            let raw = match std::fs::read_to_string(&path) {
+                Ok(s) => s.strip_prefix('\u{feff}').unwrap_or(&s).to_string(),
+                Err(e) => {
+                    let msg = i18n::err_cannot_read_file("pwsh-rs", std::path::Path::new(&path), &e);
+                    eprintln!(
+                        "{}",
+                        style::paint(&msg, style::ERROR, style::stderr_color_enabled())
+                    );
+                    return ExitCode::from(1);
+                }
+            };
+            (raw, args)
+        }
         CliAction::Interactive => {
             let mut executor = Executor::new();
             if login {
@@ -95,7 +109,12 @@ fn main() -> ExitCode {
             if login {
                 let _ = executor.refresh_env_from_registry();
             }
-            match executor.execute_script(&ast) {
+            let outcome = if script_args.is_empty() {
+                executor.execute_script(&ast)
+            } else {
+                executor.execute_script_with_args(&ast, &script_args)
+            };
+            match outcome {
                 ExecOutcome::Completed(code) => {
                     let ms = start.elapsed().as_secs_f64() * 1000.0;
                     let outcome = if code == 0 {

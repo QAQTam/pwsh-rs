@@ -1,5 +1,5 @@
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs::OpenOptions;
 use std::io::{self, Write};
@@ -16,7 +16,9 @@ use crate::builtins::{
 };
 use crate::coreutils::CoreutilsBridge;
 use crate::i18n;
+use crate::methods;
 use crate::output::{OutDefaultFormatter, render_values_standalone};
+use crate::parser::{ParseOutcome, parse_script};
 use crate::platform;
 use crate::style;
 use crate::value::{Value, flatten_into_stream, ps_compare, ps_equals};
@@ -41,6 +43,10 @@ pub struct Executor {
     env_map: HashMap<String, (String, String)>,
     /// User variables keyed by lowercase name.
     vars: HashMap<String, Value>,
+    /// User-defined functions keyed by lowercase name.
+    functions: HashMap<String, FunctionDef>,
+    /// Function names discovered during static preflight of the current script.
+    preflight_fns: HashSet<String>,
     /// `$?`
     last_success: bool,
     /// `$LASTEXITCODE`
@@ -49,6 +55,14 @@ pub struct Executor {
     explicit_exit: Option<i32>,
     /// Set by terminating errors (e.g. `$ErrorActionPreference = 'Stop'`)
     terminated: bool,
+    /// Last error text captured when a terminating error occurs
+    last_error_msg: Option<String>,
+    /// Set by `return [expr]` inside a function or script
+    return_signal: bool,
+    /// Set by `throw [expr]` until caught by `try { ... } catch { ... }`
+    thrown: Option<Value>,
+    /// Depth of active `try { ... }` blocks (suppresses stderr for caught terminating errors)
+    try_depth: usize,
     /// Loop control flow signal
     loop_signal: LoopSignal,
     /// Top-level Out-Default formatter that coalesces consecutive same-type objects.
@@ -76,10 +90,16 @@ impl Executor {
             dir_stack: Vec::new(),
             env_map,
             vars: HashMap::new(),
+            functions: HashMap::new(),
+            preflight_fns: HashSet::new(),
             last_success: true,
             last_exit_code: None,
             explicit_exit: None,
             terminated: false,
+            last_error_msg: None,
+            return_signal: false,
+            thrown: None,
+            try_depth: 0,
             loop_signal: LoopSignal::None,
             out_formatter: OutDefaultFormatter::with_color(style::stdout_color_enabled()),
             out_buffer: Vec::new(),
@@ -145,17 +165,55 @@ impl Executor {
     }
 
     pub fn execute_script(&mut self, script: &Script) -> ExecOutcome {
+        self.execute_script_with_args(script, &[])
+    }
+
+    pub fn execute_script_with_args(&mut self, script: &Script, raw_args: &[String]) -> ExecOutcome {
         self.terminated = false;
+        self.last_error_msg = None;
+        self.return_signal = false;
+        self.thrown = None;
+        self.preflight_fns.clear();
         if let Err(reason) = self.preflight_script(script) {
             return ExecOutcome::Fallback(reason);
         }
 
+        // Bind top-level script `param(...)` and `$args` if present
+        let eval_args: Vec<EvalArg> = raw_args
+            .iter()
+            .map(|s| EvalArg::Value(Value::String(s.clone())))
+            .collect();
+        let start_idx = if let Some(Statement::Param(params)) = script.statements.first() {
+            if let Err(reason) = self.bind_params(params, &eval_args) {
+                return ExecOutcome::Fallback(reason);
+            }
+            1
+        } else {
+            if !raw_args.is_empty() {
+                self.vars.insert(
+                    "args".into(),
+                    Value::Array(raw_args.iter().cloned().map(Value::String).collect()),
+                );
+            }
+            0
+        };
+
         let mut sink = Vec::new();
-        if let Err(reason) = self.exec_statements(&script.statements, Some(&mut sink), true) {
+        if let Err(reason) =
+            self.exec_statements(&script.statements[start_idx..], Some(&mut sink), true)
+        {
             return ExecOutcome::Fallback(reason);
         }
 
         self.flush_top_level_output();
+
+        if let Some(err_val) = self.thrown.take() {
+            let msg = err_val.get_property("Message").to_ps_string();
+            let line = format!("Exception: {}\n", msg);
+            let _ = io::stderr().write_all(line.as_bytes());
+            self.last_success = false;
+            return ExecOutcome::Completed(1);
+        }
 
         if let Some(code) = self.explicit_exit {
             return ExecOutcome::Completed(code);
@@ -190,6 +248,38 @@ impl Executor {
     fn preflight_statement(&mut self, stmt: &Statement) -> Result<(), String> {
         match stmt {
             Statement::Chain(c) => self.preflight_chain(c),
+            Statement::Param(params) => {
+                for p in params {
+                    if let Some(ref d) = p.default {
+                        self.preflight_expr(d)?;
+                    }
+                }
+                Ok(())
+            }
+            Statement::Function(def) => {
+                self.preflight_fns.insert(def.name.to_ascii_lowercase());
+                for p in &def.params {
+                    if let Some(ref d) = p.default {
+                        self.preflight_expr(d)?;
+                    }
+                }
+                if let Some(ref b) = def.begin {
+                    self.preflight_script(b)?;
+                }
+                if let Some(ref p) = def.process {
+                    self.preflight_script(p)?;
+                }
+                if let Some(ref e) = def.end {
+                    self.preflight_script(e)?;
+                }
+                if let Some(ref c) = def.clean {
+                    self.preflight_script(c)?;
+                }
+                if let Some(ref body) = def.body {
+                    self.preflight_script(body)?;
+                }
+                Ok(())
+            }
             Statement::If {
                 branches,
                 else_branch,
@@ -207,9 +297,60 @@ impl Executor {
                 self.preflight_expr(iterable)?;
                 self.preflight_script(body)
             }
+            Statement::For {
+                init,
+                cond,
+                step,
+                body,
+            } => {
+                if let Some(i) = init {
+                    self.preflight_statement(i)?;
+                }
+                if let Some(c) = cond {
+                    self.preflight_expr(c)?;
+                }
+                if let Some(s) = step {
+                    self.preflight_statement(s)?;
+                }
+                self.preflight_script(body)
+            }
             Statement::While { cond, body } => {
                 self.preflight_expr(cond)?;
                 self.preflight_script(body)
+            }
+            Statement::Do { body, cond, .. } => {
+                self.preflight_script(body)?;
+                self.preflight_expr(cond)
+            }
+            Statement::Switch { expr, clauses, .. } => {
+                self.preflight_expr(expr)?;
+                for (pat, body) in clauses {
+                    if let SwitchPattern::Value(e) = pat {
+                        self.preflight_expr(e)?;
+                    }
+                    self.preflight_script(body)?;
+                }
+                Ok(())
+            }
+            Statement::Try {
+                try_body,
+                catch_body,
+                finally_body,
+            } => {
+                self.preflight_script(try_body)?;
+                if let Some(cb) = catch_body {
+                    self.preflight_script(cb)?;
+                }
+                if let Some(fb) = finally_body {
+                    self.preflight_script(fb)?;
+                }
+                Ok(())
+            }
+            Statement::Throw(expr) | Statement::Return(expr) => {
+                if let Some(e) = expr {
+                    self.preflight_expr(e)?;
+                }
+                Ok(())
             }
             Statement::Break | Statement::Continue => Ok(()),
         }
@@ -252,7 +393,12 @@ impl Executor {
                         self.preflight_command_arg(arg)?;
                     }
 
-                    if let Some(builtin) = resolve_builtin(&cmd_name) {
+                    let lower_cmd = cmd_name.to_ascii_lowercase();
+                    if self.functions.contains_key(&lower_cmd)
+                        || self.preflight_fns.contains(&lower_cmd)
+                    {
+                        // User-defined PowerShell function!
+                    } else if let Some(builtin) = resolve_builtin(&cmd_name) {
                         let raw_flags: Vec<Option<String>> = cmd
                             .args
                             .iter()
@@ -282,12 +428,10 @@ impl Executor {
                                 return Err(err);
                             }
                         }
-                    } else if let Some(exe_path) =
+                    } else if let Some(_exe_path) =
                         platform::resolve_executable(&cmd_name, &self.cwd, self.path_env())
                     {
-                        if platform::is_ps1_script(&exe_path) {
-                            return Err(format!("PowerShell script '{}'", exe_path.display()));
-                        }
+                        // External executable OR native `.ps1` script!
                     } else if self
                         .coreutils
                         .resolve(&cmd_name, &self.cwd, &self.env_map)
@@ -351,9 +495,10 @@ impl Executor {
                 Ok(())
             }
             Expr::Paren(chain) => self.preflight_chain(chain),
-            Expr::Cast { expr, .. } | Expr::Unary { expr, .. } | Expr::Member { target: expr, .. } => {
-                self.preflight_expr(expr)
-            }
+            Expr::Cast { expr, .. }
+            | Expr::Unary { expr, .. }
+            | Expr::Member { target: expr, .. }
+            | Expr::NullMember { target: expr, .. } => self.preflight_expr(expr),
             Expr::Binary { lhs, rhs, .. } => {
                 self.preflight_expr(lhs)?;
                 self.preflight_expr(rhs)
@@ -367,10 +512,26 @@ impl Executor {
                 self.preflight_expr(then_expr)?;
                 self.preflight_expr(else_expr)
             }
-            Expr::Index { target, index } => {
+            Expr::Index { target, index } | Expr::NullIndex { target, index } => {
                 self.preflight_expr(target)?;
                 self.preflight_expr(index)
             }
+            Expr::MethodCall {
+                target,
+                method,
+                args,
+                ..
+            } => {
+                if !methods::is_supported_method(method) {
+                    return Err(format!("method invocation '.{}()'", method));
+                }
+                self.preflight_expr(target)?;
+                for a in args {
+                    self.preflight_expr(a)?;
+                }
+                Ok(())
+            }
+            Expr::PostfixStep { .. } | Expr::PrefixStep { .. } => Ok(()),
         }
     }
 
@@ -384,7 +545,11 @@ impl Executor {
     ) -> Result<(), String> {
         for stmt in stmts {
             self.exec_statement(stmt, capture.as_deref_mut(), top_level)?;
-            if self.explicit_exit.is_some() || self.terminated || self.loop_signal != LoopSignal::None
+            if self.explicit_exit.is_some()
+                || self.terminated
+                || self.return_signal
+                || self.thrown.is_some()
+                || self.loop_signal != LoopSignal::None
             {
                 break;
             }
@@ -399,6 +564,12 @@ impl Executor {
         top_level: bool,
     ) -> Result<(), String> {
         match stmt {
+            Statement::Param(params) => self.bind_params(params, &[]),
+            Statement::Function(def) => {
+                self.functions
+                    .insert(def.name.to_ascii_lowercase(), def.clone());
+                Ok(())
+            }
             Statement::Chain(chain) => {
                 let vals = self.execute_chain(chain, top_level)?;
                 if !top_level {
@@ -438,7 +609,11 @@ impl Executor {
                 for item in items {
                     self.vars.insert(key.clone(), item);
                     self.exec_statements(&body.statements, capture.as_deref_mut(), top_level)?;
-                    if self.explicit_exit.is_some() {
+                    if self.explicit_exit.is_some()
+                        || self.terminated
+                        || self.return_signal
+                        || self.thrown.is_some()
+                    {
                         break;
                     }
                     match self.loop_signal {
@@ -455,10 +630,60 @@ impl Executor {
                 }
                 Ok(())
             }
+            Statement::For {
+                init,
+                cond,
+                step,
+                body,
+            } => {
+                if let Some(i) = init {
+                    self.exec_statement(i, capture.as_deref_mut(), top_level)?;
+                }
+                loop {
+                    if self.explicit_exit.is_some()
+                        || self.terminated
+                        || self.return_signal
+                        || self.thrown.is_some()
+                    {
+                        break;
+                    }
+                    if let Some(c) = cond {
+                        if !self.eval_expr(c)?.is_truthy() {
+                            break;
+                        }
+                    }
+                    self.exec_statements(&body.statements, capture.as_deref_mut(), top_level)?;
+                    if self.explicit_exit.is_some()
+                        || self.terminated
+                        || self.return_signal
+                        || self.thrown.is_some()
+                    {
+                        break;
+                    }
+                    match self.loop_signal {
+                        LoopSignal::Break => {
+                            self.loop_signal = LoopSignal::None;
+                            break;
+                        }
+                        LoopSignal::Continue => {
+                            self.loop_signal = LoopSignal::None;
+                        }
+                        LoopSignal::None => {}
+                    }
+                    if let Some(s) = step {
+                        self.exec_statement(s, capture.as_deref_mut(), top_level)?;
+                    }
+                }
+                Ok(())
+            }
             Statement::While { cond, body } => {
                 while self.eval_expr(cond)?.is_truthy() {
                     self.exec_statements(&body.statements, capture.as_deref_mut(), top_level)?;
-                    if self.explicit_exit.is_some() {
+                    if self.explicit_exit.is_some()
+                        || self.terminated
+                        || self.return_signal
+                        || self.thrown.is_some()
+                    {
                         break;
                     }
                     match self.loop_signal {
@@ -473,6 +698,228 @@ impl Executor {
                         LoopSignal::None => {}
                     }
                 }
+                Ok(())
+            }
+            Statement::Do {
+                body,
+                cond,
+                is_until,
+            } => {
+                loop {
+                    self.exec_statements(&body.statements, capture.as_deref_mut(), top_level)?;
+                    if self.explicit_exit.is_some()
+                        || self.terminated
+                        || self.return_signal
+                        || self.thrown.is_some()
+                    {
+                        break;
+                    }
+                    match self.loop_signal {
+                        LoopSignal::Break => {
+                            self.loop_signal = LoopSignal::None;
+                            break;
+                        }
+                        LoopSignal::Continue => {
+                            self.loop_signal = LoopSignal::None;
+                        }
+                        LoopSignal::None => {}
+                    }
+                    let c = self.eval_expr(cond)?.is_truthy();
+                    let keep_going = if *is_until { !c } else { c };
+                    if !keep_going {
+                        break;
+                    }
+                }
+                Ok(())
+            }
+            Statement::Switch {
+                regex,
+                wildcard,
+                case_sensitive,
+                expr,
+                clauses,
+            } => {
+                let target_val = self.eval_expr(expr)?;
+                let items = match target_val {
+                    Value::Array(arr) => arr,
+                    other => vec![other],
+                };
+                let prev_under = self.vars.get("_").cloned();
+                for item in items {
+                    self.vars.insert("_".into(), item.clone());
+                    let mut matched_any = false;
+                    let mut default_body: Option<&Script> = None;
+
+                    for (pat, body) in clauses {
+                        match pat {
+                            SwitchPattern::Default => {
+                                default_body = Some(body);
+                            }
+                            SwitchPattern::Value(pat_expr) => {
+                                let pval = self.eval_expr(pat_expr)?;
+                                let is_match = if *regex {
+                                    let re = RegexBuilder::new(&pval.to_ps_string())
+                                        .case_insensitive(!*case_sensitive)
+                                        .build()
+                                        .map_err(|e| format!("switch -Regex error: {}", e))?;
+                                    re.is_match(&item.to_ps_string())
+                                } else if *wildcard {
+                                    wildcard_match_case(
+                                        &pval.to_ps_string(),
+                                        &item.to_ps_string(),
+                                        *case_sensitive,
+                                    )
+                                } else {
+                                    ps_equals(&item, &pval, *case_sensitive)
+                                };
+
+                                if is_match {
+                                    matched_any = true;
+                                    self.exec_statements(
+                                        &body.statements,
+                                        capture.as_deref_mut(),
+                                        top_level,
+                                    )?;
+                                    if self.loop_signal == LoopSignal::Break {
+                                        self.loop_signal = LoopSignal::None;
+                                        break;
+                                    }
+                                    if self.explicit_exit.is_some()
+                                        || self.terminated
+                                        || self.return_signal
+                                        || self.thrown.is_some()
+                                    {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if !matched_any {
+                        if let Some(db) = default_body {
+                            self.exec_statements(&db.statements, capture.as_deref_mut(), top_level)?;
+                            if self.loop_signal == LoopSignal::Break {
+                                self.loop_signal = LoopSignal::None;
+                            }
+                        }
+                    }
+
+                    if self.explicit_exit.is_some()
+                        || self.terminated
+                        || self.return_signal
+                        || self.thrown.is_some()
+                    {
+                        break;
+                    }
+                }
+                match prev_under {
+                    Some(old) => {
+                        self.vars.insert("_".into(), old);
+                    }
+                    None => {
+                        self.vars.remove("_");
+                    }
+                }
+                Ok(())
+            }
+            Statement::Try {
+                try_body,
+                catch_body,
+                finally_body,
+            } => {
+                if catch_body.is_some() {
+                    self.try_depth += 1;
+                }
+                let try_res =
+                    self.exec_statements(&try_body.statements, capture.as_deref_mut(), top_level);
+                if catch_body.is_some() {
+                    self.try_depth = self.try_depth.saturating_sub(1);
+                }
+                try_res?;
+
+                // Catch both explicit `throw` and `$ErrorActionPreference = 'Stop'` terminating errors!
+                let err_to_catch = if let Some(err) = self.thrown.take() {
+                    Some(err)
+                } else if self.terminated {
+                    self.terminated = false;
+                    let msg = self
+                        .last_error_msg
+                        .take()
+                        .unwrap_or_else(|| "TerminatingError".into());
+                    Some(make_error_object(msg))
+                } else {
+                    None
+                };
+
+                if let Some(err_val) = err_to_catch {
+                    if let Some(cb) = catch_body {
+                        let prev_under = self.vars.insert("_".into(), err_val);
+                        let res = self.exec_statements(
+                            &cb.statements,
+                            capture.as_deref_mut(),
+                            top_level,
+                        );
+                        match prev_under {
+                            Some(old) => {
+                                self.vars.insert("_".into(), old);
+                            }
+                            None => {
+                                self.vars.remove("_");
+                            }
+                        }
+                        res?;
+                    } else {
+                        // No catch block: re-arm the error so it propagates after `finally`
+                        self.thrown = Some(err_val);
+                    }
+                }
+
+                if let Some(fb) = finally_body {
+                    let saved_thrown = self.thrown.take();
+                    let saved_terminated = std::mem::replace(&mut self.terminated, false);
+                    let saved_return = std::mem::replace(&mut self.return_signal, false);
+                    let saved_loop = std::mem::replace(&mut self.loop_signal, LoopSignal::None);
+
+                    self.exec_statements(&fb.statements, capture.as_deref_mut(), top_level)?;
+
+                    if self.thrown.is_none() {
+                        self.thrown = saved_thrown;
+                    }
+                    if !self.terminated {
+                        self.terminated = saved_terminated;
+                    }
+                    if !self.return_signal {
+                        self.return_signal = saved_return;
+                    }
+                    if self.loop_signal == LoopSignal::None {
+                        self.loop_signal = saved_loop;
+                    }
+                }
+                Ok(())
+            }
+            Statement::Throw(expr) => {
+                let msg = match expr {
+                    Some(e) => self.eval_expr(e)?.to_ps_string(),
+                    None => "ScriptHalted".into(),
+                };
+                self.thrown = Some(make_error_object(msg));
+                self.last_success = false;
+                Ok(())
+            }
+            Statement::Return(expr) => {
+                if let Some(e) = expr {
+                    let val = self.eval_expr(e)?;
+                    let mut stream = Vec::new();
+                    flatten_into_stream(val, &mut stream);
+                    if top_level {
+                        self.out_formatter
+                            .push_values(&stream, &mut self.out_buffer);
+                    } else if let Some(buf) = capture.as_deref_mut() {
+                        buf.extend(stream);
+                    }
+                }
+                self.return_signal = true;
                 Ok(())
             }
             Statement::Break => {
@@ -488,7 +935,11 @@ impl Executor {
 
     fn execute_chain(&mut self, chain: &Chain, top_level: bool) -> Result<Vec<Value>, String> {
         let mut all = self.execute_pipeline(&chain.first, top_level)?;
-        if self.explicit_exit.is_some() || self.terminated {
+        if self.explicit_exit.is_some()
+            || self.terminated
+            || self.return_signal
+            || self.thrown.is_some()
+        {
             return Ok(all);
         }
 
@@ -500,7 +951,11 @@ impl Executor {
             if should_run {
                 let more = self.execute_pipeline(pipeline, top_level)?;
                 all.extend(more);
-                if self.explicit_exit.is_some() || self.terminated {
+                if self.explicit_exit.is_some()
+                    || self.terminated
+                    || self.return_signal
+                    || self.thrown.is_some()
+                {
                     break;
                 }
             }
@@ -527,21 +982,25 @@ impl Executor {
                 pipeline_ok = false;
             }
 
-            if self.explicit_exit.is_some() || self.terminated {
+            if self.explicit_exit.is_some()
+                || self.terminated
+                || self.return_signal
+                || self.thrown.is_some()
+            {
                 if top_level && !out_vals.is_empty() {
                     self.out_formatter.push_values(&out_vals, &mut self.out_buffer);
                 }
-                if !err_bytes.is_empty() {
+                if !err_bytes.is_empty() && !(self.terminated && self.try_depth > 0) {
                     let _ = io::stderr().write_all(&err_bytes);
                 }
-                if self.terminated {
+                if self.terminated || self.thrown.is_some() {
                     self.last_success = false;
                 }
                 return Ok(if top_level { Vec::new() } else { out_vals });
             }
 
             if elem.redirections.is_empty() {
-                if !err_bytes.is_empty() {
+                if !err_bytes.is_empty() && !(self.terminated && self.try_depth > 0) {
                     let _ = io::stderr().write_all(&err_bytes);
                 }
                 if is_last {
@@ -595,6 +1054,20 @@ impl Executor {
     ) -> Result<(Vec<Value>, Vec<u8>, bool), String> {
         match &elem.kind {
             ElementKind::Assign { target, op, value } => {
+                // Short-circuit `??=` when target is already non-null!
+                if *op == AssignOp::NullCoalesceSet {
+                    let is_null = match target {
+                        AssignTarget::Env(name) => self.resolve_env(name).is_null(),
+                        AssignTarget::Var(name) => self
+                            .vars
+                            .get(&name.to_ascii_lowercase())
+                            .is_none_or(|v| v.is_null()),
+                    };
+                    if !is_null {
+                        return Ok((Vec::new(), Vec::new(), true));
+                    }
+                }
+
                 let rhs_val = match value {
                     AssignRhs::Expr(e) => self.eval_expr(e)?,
                     AssignRhs::Pipeline(p) => {
@@ -606,7 +1079,7 @@ impl Executor {
                     AssignTarget::Env(name) => {
                         let key = name.to_ascii_uppercase();
                         let new_val = match op {
-                            AssignOp::Set => rhs_val,
+                            AssignOp::Set | AssignOp::NullCoalesceSet => rhs_val,
                             AssignOp::AddSet => {
                                 let cur = self.resolve_env(name);
                                 eval_add(&cur, &rhs_val)?
@@ -630,7 +1103,7 @@ impl Executor {
                     AssignTarget::Var(name) => {
                         let key = name.to_ascii_lowercase();
                         let new_val = match op {
-                            AssignOp::Set => rhs_val,
+                            AssignOp::Set | AssignOp::NullCoalesceSet => rhs_val,
                             AssignOp::AddSet => {
                                 let cur = self.vars.get(&key).cloned().unwrap_or(Value::Null);
                                 eval_add(&cur, &rhs_val)?
@@ -654,6 +1127,11 @@ impl Executor {
                 Ok((Vec::new(), Vec::new(), exit_code == 0))
             }
             ElementKind::Expr(expr) => {
+                // Standalone `$i++` / `++$i` mutates the variable without emitting to pipeline output!
+                if matches!(expr, Expr::PostfixStep { .. } | Expr::PrefixStep { .. }) {
+                    let _ = self.eval_expr(expr)?;
+                    return Ok((Vec::new(), Vec::new(), true));
+                }
                 let val = self.eval_expr(expr)?;
                 let mut stream = Vec::new();
                 flatten_into_stream(val, &mut stream);
@@ -667,6 +1145,13 @@ impl Executor {
                 }
 
                 let mut routed_coreutils = None;
+
+                // 0. User-defined function takes priority over builtins/externals
+                if let Some(func) = self.functions.get(&cmd_name.to_ascii_lowercase()).cloned() {
+                    let vals = self.call_function(&func, &eval_args, input)?;
+                    let ok = self.thrown.is_none() && !self.terminated;
+                    return Ok((vals, Vec::new(), ok));
+                }
 
                 if let Some(builtin) = resolve_builtin(&cmd_name) {
                     if builtin == BuiltinKind::RefreshEnv {
@@ -718,6 +1203,8 @@ impl Executor {
                             let res = res?;
                             if !res.success && self.error_action_is_stop() {
                                 self.terminated = true;
+                                self.last_error_msg =
+                                    Some(String::from_utf8_lossy(&res.stderr).trim().to_string());
                             }
                             return Ok((res.values, res.stderr, res.success));
                         }
@@ -780,7 +1267,19 @@ impl Executor {
                 };
 
                 if platform::is_ps1_script(&exe_path) {
-                    return Err(format!("PowerShell script '{}'", exe_path.display()));
+                    let raw = std::fs::read_to_string(&exe_path).map_err(|e| {
+                        format!("failed reading script '{}': {}", exe_path.display(), e)
+                    })?;
+                    let clean = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+                    let script_ast = match parse_script(clean) {
+                        ParseOutcome::Ast(s) => s,
+                        ParseOutcome::Fallback(r) => return Err(r),
+                    };
+                    let ps1_eval_args: Vec<EvalArg> =
+                        str_args.into_iter().map(|s| EvalArg::Value(Value::String(s))).collect();
+                    let vals = self.call_ps1_script(&script_ast, &ps1_eval_args, input)?;
+                    let ok = self.thrown.is_none() && !self.terminated;
+                    return Ok((vals, Vec::new(), ok));
                 }
 
                 let mut proc_cmd = if cfg!(windows) && platform::is_batch_script(&exe_path) {
@@ -977,12 +1476,27 @@ impl Executor {
                         Value::Hashtable(entries) => Ok(Value::Object(entries)),
                         other => Ok(other),
                     },
+                    CastType::Ordered => match val {
+                        Value::Hashtable(entries) | Value::Object(entries) => {
+                            Ok(Value::Hashtable(entries))
+                        }
+                        other => Ok(other),
+                    },
+                    CastType::Array => match val {
+                        Value::Array(a) => Ok(Value::Array(a)),
+                        Value::Null => Ok(Value::Array(Vec::new())),
+                        other => Ok(Value::Array(vec![other])),
+                    },
                 }
             }
             Expr::Unary { op, expr } => {
                 let val = self.eval_expr(expr)?;
                 match op {
                     UnaryOp::Not => Ok(Value::Bool(!val.is_truthy())),
+                    UnaryOp::BitNot => {
+                        let n = val.to_i64().ok_or("cannot apply '-bnot' to non-integer")?;
+                        Ok(Value::Int(!n))
+                    }
                     UnaryOp::Neg => match val {
                         Value::Int(n) => Ok(Value::Int(-n)),
                         Value::Float(f) => Ok(Value::Float(-f)),
@@ -1017,10 +1531,80 @@ impl Executor {
                 let t = self.eval_expr(target)?;
                 Ok(t.get_property(property))
             }
+            Expr::NullMember { target, property } => {
+                let t = self.eval_expr(target)?;
+                if t.is_null() {
+                    Ok(Value::Null)
+                } else {
+                    Ok(t.get_property(property))
+                }
+            }
             Expr::Index { target, index } => {
                 let t = self.eval_expr(target)?;
                 let i = self.eval_expr(index)?;
                 Ok(t.get_index(&i))
+            }
+            Expr::NullIndex { target, index } => {
+                let t = self.eval_expr(target)?;
+                if t.is_null() {
+                    Ok(Value::Null)
+                } else {
+                    let i = self.eval_expr(index)?;
+                    Ok(t.get_index(&i))
+                }
+            }
+            Expr::MethodCall {
+                target,
+                method,
+                args,
+                null_conditional,
+            } => {
+                let mut evaled_args = Vec::with_capacity(args.len());
+                for a in args {
+                    evaled_args.push(self.eval_expr(a)?);
+                }
+
+                // Support in-place mutating Hashtable methods like `$h.Add('k', 1)` / `$h.Remove('k')`
+                if methods::is_mutating_hashtable_method(method) {
+                    if let Expr::Var(var_name) = target.as_ref() {
+                        let key = var_name.to_ascii_lowercase();
+                        if let Some(val) = self.vars.get_mut(&key) {
+                            if *null_conditional && val.is_null() {
+                                return Ok(Value::Null);
+                            }
+                            if matches!(val, Value::Hashtable(_)) {
+                                return methods::invoke_mutating_hashtable(val, method, &evaled_args);
+                            }
+                        }
+                    }
+                }
+
+                let t = self.eval_expr(target)?;
+                if *null_conditional && t.is_null() {
+                    return Ok(Value::Null);
+                }
+                methods::invoke_method(&t, method, &evaled_args)
+            }
+            Expr::PostfixStep { var_name, delta } => {
+                let key = var_name.to_ascii_lowercase();
+                let cur = self
+                    .vars
+                    .get(&key)
+                    .and_then(|v| v.to_i64())
+                    .unwrap_or(0);
+                self.vars.insert(key, Value::Int(cur + delta));
+                Ok(Value::Int(cur))
+            }
+            Expr::PrefixStep { var_name, delta } => {
+                let key = var_name.to_ascii_lowercase();
+                let cur = self
+                    .vars
+                    .get(&key)
+                    .and_then(|v| v.to_i64())
+                    .unwrap_or(0);
+                let next = cur + delta;
+                self.vars.insert(key, Value::Int(next));
+                Ok(Value::Int(next))
             }
             Expr::Binary { op, lhs, rhs } => self.eval_binary(*op, lhs, rhs),
         }
@@ -1080,6 +1664,36 @@ impl Executor {
                 (Some(a), Some(b)) if b != 0 => Ok(Value::Int(a % b)),
                 _ => Err("invalid operands for '%'".into()),
             },
+            BinaryOp::BitAnd => match (lhs.to_i64(), rhs.to_i64()) {
+                (Some(a), Some(b)) => Ok(Value::Int(a & b)),
+                _ => Err("invalid operands for '-band'".into()),
+            },
+            BinaryOp::BitOr => match (lhs.to_i64(), rhs.to_i64()) {
+                (Some(a), Some(b)) => Ok(Value::Int(a | b)),
+                _ => Err("invalid operands for '-bor'".into()),
+            },
+            BinaryOp::BitXor => match (lhs.to_i64(), rhs.to_i64()) {
+                (Some(a), Some(b)) => Ok(Value::Int(a ^ b)),
+                _ => Err("invalid operands for '-bxor'".into()),
+            },
+            BinaryOp::Shl => match (lhs.to_i64(), rhs.to_i64()) {
+                (Some(a), Some(b)) => Ok(Value::Int(a.wrapping_shl((b & 63) as u32))),
+                _ => Err("invalid operands for '-shl'".into()),
+            },
+            BinaryOp::Shr => match (lhs.to_i64(), rhs.to_i64()) {
+                (Some(a), Some(b)) => Ok(Value::Int(a.wrapping_shr((b & 63) as u32))),
+                _ => Err("invalid operands for '-shr'".into()),
+            },
+            BinaryOp::Format => {
+                let template = lhs.to_ps_string();
+                let fmt_args = match rhs {
+                    Value::Array(items) => items,
+                    other => vec![other],
+                };
+                Ok(Value::String(methods::format_ps_string(
+                    &template, &fmt_args,
+                )?))
+            }
             BinaryOp::Range => {
                 let a = lhs.to_i64().ok_or("non-integer range start")?;
                 let b = rhs.to_i64().ok_or("non-integer range end")?;
@@ -1328,6 +1942,240 @@ impl Executor {
             .map(|(_, v)| Value::String(v.clone()))
             .unwrap_or(Value::Null)
     }
+
+    fn cast_value(&self, cast: CastType, val: Value) -> Result<Value, String> {
+        match cast {
+            CastType::Int => val
+                .to_i64()
+                .map(Value::Int)
+                .ok_or_else(|| format!("cannot cast {:?} to [int]", val)),
+            CastType::Double => val
+                .to_f64()
+                .map(Value::Float)
+                .ok_or_else(|| format!("cannot cast {:?} to [double]", val)),
+            CastType::String => Ok(Value::String(val.to_ps_string())),
+            CastType::Bool => Ok(Value::Bool(val.is_truthy())),
+            CastType::PSCustomObject => match val {
+                Value::Hashtable(entries) => Ok(Value::Object(entries)),
+                other => Ok(other),
+            },
+            CastType::Ordered => match val {
+                Value::Hashtable(entries) | Value::Object(entries) => Ok(Value::Hashtable(entries)),
+                other => Ok(other),
+            },
+            CastType::Array => match val {
+                Value::Array(a) => Ok(Value::Array(a)),
+                Value::Null => Ok(Value::Array(Vec::new())),
+                other => Ok(Value::Array(vec![other])),
+            },
+        }
+    }
+
+    fn bind_params(&mut self, params: &[ParamDef], args: &[EvalArg]) -> Result<(), String> {
+        let mut bound: Vec<Option<Value>> = vec![None; params.len()];
+        let mut extra_positional: Vec<Value> = Vec::new();
+        let mut next_pos = 0usize;
+
+        let mut i = 0;
+        while i < args.len() {
+            if let Some(s) = args[i].as_str() {
+                if let Some(flag) = s.strip_prefix('-') {
+                    if let Some(pidx) = params
+                        .iter()
+                        .position(|p| p.name.eq_ignore_ascii_case(flag))
+                    {
+                        if params[pidx].is_switch {
+                            bound[pidx] = Some(Value::Bool(true));
+                            i += 1;
+                            continue;
+                        } else if i + 1 < args.len() {
+                            let val = eval_arg_to_value(&args[i + 1]);
+                            bound[pidx] = Some(val);
+                            i += 2;
+                            continue;
+                        }
+                    }
+                }
+            }
+
+            let val = eval_arg_to_value(&args[i]);
+            // Find next unbound non-switch positional parameter
+            while next_pos < params.len()
+                && (bound[next_pos].is_some() || params[next_pos].is_switch)
+            {
+                next_pos += 1;
+            }
+            if next_pos < params.len() {
+                bound[next_pos] = Some(val);
+                next_pos += 1;
+            } else {
+                extra_positional.push(val);
+            }
+            i += 1;
+        }
+
+        for (idx, p) in params.iter().enumerate() {
+            let raw_val = match bound[idx].take() {
+                Some(v) => v,
+                None if p.is_switch => Value::Bool(false),
+                None => match &p.default {
+                    Some(def_expr) => self.eval_expr(def_expr)?,
+                    None => Value::Null,
+                },
+            };
+            let final_val = if let Some(cast) = p.cast {
+                self.cast_value(cast, raw_val)?
+            } else {
+                raw_val
+            };
+            self.vars.insert(p.name.to_ascii_lowercase(), final_val);
+        }
+
+        self.vars.insert("args".into(), Value::Array(extra_positional));
+        Ok(())
+    }
+
+    fn call_function(
+        &mut self,
+        func: &FunctionDef,
+        args: &[EvalArg],
+        input: &[Value],
+    ) -> Result<Vec<Value>, String> {
+        let saved_vars = self.vars.clone();
+        let saved_return = std::mem::replace(&mut self.return_signal, false);
+
+        let mut out = Vec::new();
+        let bind_res = self.bind_params(&func.params, args);
+        if let Err(e) = bind_res {
+            self.vars = saved_vars;
+            self.return_signal = saved_return;
+            return Err(e);
+        }
+
+        let exec_res = (|| -> Result<(), String> {
+            if let Some(ref body) = func.body {
+                if !input.is_empty() {
+                    self.vars.insert("input".into(), Value::Array(input.to_vec()));
+                }
+                self.exec_statements(&body.statements, Some(&mut out), false)?;
+            } else {
+                if let Some(ref b) = func.begin {
+                    self.exec_statements(&b.statements, Some(&mut out), false)?;
+                }
+                if !self.return_signal
+                    && self.thrown.is_none()
+                    && !self.terminated
+                    && self.explicit_exit.is_none()
+                {
+                    if let Some(ref p) = func.process {
+                        if input.is_empty() {
+                            self.vars.insert("_".into(), Value::Null);
+                            self.exec_statements(&p.statements, Some(&mut out), false)?;
+                            self.return_signal = false;
+                        } else {
+                            let items = crate::builtins::normalize_pipeline_input(input);
+                            for item in items {
+                                self.vars.insert("_".into(), item);
+                                self.exec_statements(&p.statements, Some(&mut out), false)?;
+                                // In PowerShell, `return` inside `process {}` only ends the current item's invocation.
+                                self.return_signal = false;
+                                if self.thrown.is_some()
+                                    || self.terminated
+                                    || self.explicit_exit.is_some()
+                                {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                if !self.return_signal
+                    && self.thrown.is_none()
+                    && !self.terminated
+                    && self.explicit_exit.is_none()
+                {
+                    if let Some(ref e) = func.end {
+                        self.exec_statements(&e.statements, Some(&mut out), false)?;
+                    }
+                }
+            }
+            Ok(())
+        })();
+
+        // PowerShell 7.3 `clean {}` block ALWAYS runs (even after `return` or `throw`),
+        // and its pipeline output is discarded while side effects are preserved.
+        if let Some(ref clean_blk) = func.clean {
+            let saved_thrown = self.thrown.take();
+            let saved_terminated = std::mem::replace(&mut self.terminated, false);
+            let saved_ret = std::mem::replace(&mut self.return_signal, false);
+            let mut discarded = Vec::new();
+            let _ = self.exec_statements(&clean_blk.statements, Some(&mut discarded), false);
+            if self.thrown.is_none() {
+                self.thrown = saved_thrown;
+            }
+            if !self.terminated {
+                self.terminated = saved_terminated;
+            }
+            self.return_signal = saved_ret;
+        }
+
+        self.vars = saved_vars;
+        self.return_signal = saved_return;
+        exec_res?;
+        Ok(out)
+    }
+
+    fn call_ps1_script(
+        &mut self,
+        script: &Script,
+        args: &[EvalArg],
+        input: &[Value],
+    ) -> Result<Vec<Value>, String> {
+        let saved_vars = self.vars.clone();
+        let saved_return = std::mem::replace(&mut self.return_signal, false);
+
+        let mut out = Vec::new();
+        let start_idx = if let Some(Statement::Param(params)) = script.statements.first() {
+            if let Err(e) = self.bind_params(params, args) {
+                self.vars = saved_vars;
+                self.return_signal = saved_return;
+                return Err(e);
+            }
+            1
+        } else {
+            let pos_vals: Vec<Value> = args.iter().map(eval_arg_to_value).collect();
+            self.vars.insert("args".into(), Value::Array(pos_vals));
+            0
+        };
+
+        if !input.is_empty() {
+            self.vars.insert("input".into(), Value::Array(input.to_vec()));
+        }
+
+        let res = self.exec_statements(&script.statements[start_idx..], Some(&mut out), false);
+        self.vars = saved_vars;
+        self.return_signal = saved_return;
+        res?;
+        Ok(out)
+    }
+}
+
+fn eval_arg_to_value(arg: &EvalArg) -> Value {
+    match arg {
+        EvalArg::Value(v) => v.clone(),
+        EvalArg::List(vals) => Value::Array(vals.clone()),
+        EvalArg::ScriptBlock(_) => Value::Null,
+    }
+}
+
+fn make_error_object(msg: String) -> Value {
+    Value::Object(vec![
+        ("Message".into(), Value::String(msg.clone())),
+        (
+            "Exception".into(),
+            Value::Object(vec![("Message".into(), Value::String(msg))]),
+        ),
+    ])
 }
 
 impl ScriptBlockRunner for Executor {

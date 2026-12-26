@@ -26,6 +26,12 @@ A fast, native Rust PowerShell 7 subset engine with **transparent fallback** to 
   - Pure raw-byte native pipes & file redirections preserving binary NUL/non-UTF-8 payloads without corruption (PS 7.4 `PSNativeCommandPreserveBytePipe`).
   - `$ErrorActionPreference = 'Stop'` and `$PSNativeCommandUseErrorActionPreference = $true` terminating error propagation (PS 7.4).
   - `Join-Path` array `-ChildPath` & multi-base `-Path` (PS 7.6), `Resolve-Path -Relative` / `-RelativeBasePath` / `-Force` (PS 7.4/7.5/7.7), and `Get-Command` (`gcm`, PS 7.7).
+- **Tier 5 (Modern Scripting, Methods & PS 7.3 `clean` Blocks)**:
+  - Here-strings (`@"..."@`, `@'...'@`) and block comments (`<# ... #>`).
+  - Null-coalescing assignment (`??=`), null-conditional access (`${x}?.Prop`, `${x}?[0]`, `${x}?.Method()`), `-f` composite formatting, bitwise ops (`-band`, `-bor`, `-bxor`, `-bnot`, `-shl`, `-shr`), `[ordered]@{}`.
+  - Pure-Rust built-in methods on `String` (`.Trim()`, `.Split()`, `.Replace()`, `.Substring()`, `.StartsWith()`, `.EndsWith()`, `.Contains()`, `.ToLower()`, `.ToUpper()`, `.IndexOf()`, `.PadLeft()`, etc.) and `Hashtable` (`.ContainsKey()`, `.Add()`, `.Remove()`, `.Clear()`, `.Clone()`).
+  - `for` (with `++`/`--`), `do/while`, `do/until`, `switch` (`-Wildcard`/`-Regex`/`-CaseSensitive`/`default`), `try / catch / finally / throw`.
+  - `function` + `param(...)` (types, defaults, `[switch]`), `return`, PS 7.3 `begin / process / end / clean` pipeline blocks, and native `-File` / `.\script.ps1` execution.
 
 ## Environment Variables & Failure Telemetry
 
