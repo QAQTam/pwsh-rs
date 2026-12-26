@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 
 use regex::RegexBuilder;
 
+use crate::i18n;
 use crate::value::{MatchInfo, Value};
 
 use super::{
@@ -150,8 +151,8 @@ pub fn run(eval_args: &[EvalArg], ctx: &mut BuiltinContext<'_>) -> Result<Builti
     if files.is_empty() {
         let full = resolve_path(ctx.cwd, &raw_path);
         return Ok(BuiltinResult::error(format!(
-            "Select-String: Cannot find path '{}' because it does not exist.{eol}",
-            full.display()
+            "{}{eol}",
+            i18n::err_path_not_found("Select-String", &full)
         )));
     }
 
@@ -161,8 +162,8 @@ pub fn run(eval_args: &[EvalArg], ctx: &mut BuiltinContext<'_>) -> Result<Builti
             Ok(c) => c,
             Err(e) => {
                 return Ok(BuiltinResult::error(format!(
-                    "Select-String: The file '{}' cannot be read: {e}{eol}",
-                    full_path.display()
+                    "{}{eol}",
+                    i18n::err_cannot_read_file("Select-String", &full_path, &e)
                 )));
             }
         };

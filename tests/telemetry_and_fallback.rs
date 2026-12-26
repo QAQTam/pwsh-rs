@@ -52,7 +52,13 @@ fn fallback_is_disabled_by_default_and_logs_failures() {
         );
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(
-            stderr.contains("unsupported in native mode") && stderr.contains("PS_FALLBACK=1"),
+            !stderr.contains("PS_FALLBACK=1"),
+            "stderr must not show removed PS_FALLBACK=1 hint for '{}': {}",
+            cmd,
+            stderr
+        );
+        assert!(
+            stderr.contains("pwsh-rs:"),
             "unexpected stderr for '{}': {}",
             cmd,
             stderr
@@ -170,10 +176,61 @@ fn interactive_repl_persists_state_and_survives_errors() {
     assert!(stdout.contains("15"), "stdout:\n{}", stdout);
     assert!(stdout.contains("6"), "stdout:\n{}", stdout);
     assert!(
-        stderr.contains("unsupported in native mode"),
+        stderr.contains("pwsh-rs:") && !stderr.contains("PS_FALLBACK=1"),
         "stderr:\n{}",
         stderr
     );
+}
+
+#[test]
+fn i18n_supports_simplified_chinese_and_english_diagnostics() {
+    let tmp = TempDir::new().unwrap();
+
+    // 1. Simplified Chinese: unknown command with beginner typo suggestion, no PS_FALLBACK hint
+    let zh_typo = Command::new(pwsh_rs_bin())
+        .args(["-NoProfile", "-Command", "lss"])
+        .current_dir(tmp.path())
+        .env("PS_LANG", "zh-CN")
+        .env("PS_LOG", "0")
+        .env_remove("PS_FALLBACK")
+        .output()
+        .unwrap();
+    assert_eq!(zh_typo.status.code(), Some(1));
+    let zh_typo_err = String::from_utf8_lossy(&zh_typo.stderr);
+    assert!(zh_typo_err.contains("找不到命令 'lss'"), "stderr:\n{}", zh_typo_err);
+    assert!(zh_typo_err.contains("你是不是想输入 'ls'"), "stderr:\n{}", zh_typo_err);
+    assert!(!zh_typo_err.contains("PS_FALLBACK=1"));
+
+    // 2. Simplified Chinese: runtime builtin error (`cd` missing dir)
+    let zh_cd = Command::new(pwsh_rs_bin())
+        .args(["-NoProfile", "-Command", "cd no_such_folder_xyz"])
+        .current_dir(tmp.path())
+        .env("PS_LANG", "zh-CN")
+        .env("PS_LOG", "0")
+        .output()
+        .unwrap();
+    assert_eq!(zh_cd.status.code(), Some(1));
+    let zh_cd_err = String::from_utf8_lossy(&zh_cd.stderr);
+    assert!(
+        zh_cd_err.contains("找不到路径") && zh_cd_err.contains("不存在"),
+        "stderr:\n{}",
+        zh_cd_err
+    );
+
+    // 3. English mode via `PS_LANG=en`
+    let en_typo = Command::new(pwsh_rs_bin())
+        .args(["-NoProfile", "-Command", "lss"])
+        .current_dir(tmp.path())
+        .env("PS_LANG", "en")
+        .env("PS_LOG", "0")
+        .env_remove("PS_FALLBACK")
+        .output()
+        .unwrap();
+    assert_eq!(en_typo.status.code(), Some(1));
+    let en_typo_err = String::from_utf8_lossy(&en_typo.stderr);
+    assert!(en_typo_err.contains("command not found: 'lss'"), "stderr:\n{}", en_typo_err);
+    assert!(en_typo_err.contains("did you mean 'ls'"), "stderr:\n{}", en_typo_err);
+    assert!(!en_typo_err.contains("PS_FALLBACK=1"));
 }
 
 #[test]

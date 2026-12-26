@@ -33,6 +33,19 @@ pub fn init_console() {
 #[cfg(not(windows))]
 pub fn init_console() {}
 
+/// Detect whether the current Windows UI language is Chinese (primary LANGID == 0x04).
+#[cfg(windows)]
+pub fn ui_lang_is_chinese() -> bool {
+    use windows_sys::Win32::Globalization::GetUserDefaultUILanguage;
+    let lang_id = unsafe { GetUserDefaultUILanguage() };
+    (lang_id & 0x03FF) == 0x04
+}
+
+#[cfg(not(windows))]
+pub fn ui_lang_is_chinese() -> bool {
+    false
+}
+
 /// Resolve an external executable on Windows using Win32 SearchPathW (via windows-sys 0.101.0)
 /// plus PATHEXT awareness, honoring dynamic session `PATH` overrides when provided.
 #[cfg(windows)]

@@ -181,9 +181,13 @@ fn smart_bilingual_routing_gnu_flags_and_shortcuts() {
         .output()
         .unwrap();
     assert_eq!(strict_gci.status.code(), Some(1));
+    let strict_err = String::from_utf8_lossy(&strict_gci.stderr);
     assert!(
-        String::from_utf8_lossy(&strict_gci.stderr).contains("Get-ChildItem parameter '-la'")
+        strict_err.contains("Get-ChildItem") && strict_err.contains("-la"),
+        "stderr:\n{}",
+        strict_err
     );
+    assert!(!strict_err.contains("PS_FALLBACK=1"));
 
     // 4. `la` and `ll` convenience shortcuts work out of the box
     let la_out = Command::new(pwsh_rs_bin())
@@ -287,7 +291,8 @@ fn refreshenv_and_login_reload_windows_registry_env() {
     );
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
-        stdout.contains("Refreshed environment variables from Windows Registry"),
+        stdout.contains("Refreshed environment variables from Windows Registry")
+            || stdout.contains("已从 Windows 注册表刷新环境变量"),
         "stdout:\n{}",
         stdout
     );

@@ -3,6 +3,7 @@ use std::time::Instant;
 
 use crate::exec::{ExecOutcome, Executor};
 use crate::fallback::run_fallback_with_env;
+use crate::i18n;
 use crate::parser::{ParseOutcome, parse_script};
 use crate::style;
 use crate::telemetry::{EventOutcome, StatsOptions, record_event, run_stats};
@@ -17,11 +18,7 @@ pub fn run_repl(
     let color_err = style::stderr_color_enabled();
 
     if !no_logo {
-        let banner = format!(
-            "PowerShell-rs {} (native mode; PS_FALLBACK={}; type 'exit' to quit)",
-            env!("CARGO_PKG_VERSION"),
-            if fallback_enabled { "1" } else { "0" }
-        );
+        let banner = i18n::repl_banner(env!("CARGO_PKG_VERSION"));
         println!("{}", style::paint(&banner, style::DIM, color_out));
     }
 
@@ -63,7 +60,7 @@ pub fn run_repl(
             }
             Ok(_) => {}
             Err(e) => {
-                let msg = format!("pwsh-rs: stdin read error: {}", e);
+                let msg = i18n::err_stdin_read(&e);
                 eprintln!("{}", style::paint(&msg, style::ERROR, color_err));
                 return 1;
             }
@@ -172,10 +169,7 @@ fn handle_repl_unsupported(
     if !fallback_enabled {
         let ms = start.elapsed().as_secs_f64() * 1000.0;
         record_event(gap_outcome, Some(reason), input, 1, ms);
-        let msg = format!(
-            "pwsh-rs: unsupported in native mode: {} (set PS_FALLBACK=1 to delegate to pwsh)",
-            reason
-        );
+        let msg = i18n::format_unsupported(reason);
         eprintln!("{}", style::paint(&msg, style::ERROR, style::stderr_color_enabled()));
         return;
     }
@@ -204,7 +198,10 @@ fn handle_repl_unsupported(
             let ms = start.elapsed().as_secs_f64() * 1000.0;
             let msg = format!("fallback failed ({}): {}", reason, e);
             record_event(EventOutcome::FallbackErr, Some(&msg), input, 1, ms);
-            eprintln!("pwsh-rs: fallback to pwsh failed: {}", e);
+            eprintln!(
+                "{}",
+                style::paint(&i18n::err_fallback_failed(&e), style::ERROR, style::stderr_color_enabled())
+            );
         }
     }
 }

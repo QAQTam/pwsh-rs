@@ -4,6 +4,7 @@ pub mod cli;
 pub mod coreutils;
 pub mod exec;
 pub mod fallback;
+pub mod i18n;
 pub mod lexer;
 pub mod output;
 pub mod parser;

@@ -5,6 +5,7 @@ use std::time::Instant;
 use pwsh_rs::cli::{CliAction, parse_args};
 use pwsh_rs::exec::{ExecOutcome, Executor};
 use pwsh_rs::fallback::run_fallback;
+use pwsh_rs::i18n;
 use pwsh_rs::parser::{ParseOutcome, parse_script};
 use pwsh_rs::platform;
 use pwsh_rs::repl::run_repl;
@@ -37,7 +38,8 @@ fn main() -> ExitCode {
 
     if let Some(ref wd) = parsed_cli.working_directory {
         if let Err(e) = env::set_current_dir(wd) {
-            eprintln!("pwsh-rs: failed to set working directory '{}': {}", wd, e);
+            let msg = i18n::err_workdir(wd, &e);
+            eprintln!("{}", style::paint(&msg, style::ERROR, style::stderr_color_enabled()));
             return ExitCode::from(1);
         }
     }
@@ -160,10 +162,7 @@ fn handle_unsupported(
     if !fallback_enabled {
         let ms = start.elapsed().as_secs_f64() * 1000.0;
         record_event(gap_outcome, Some(reason), command_text, 1, ms);
-        let msg = format!(
-            "pwsh-rs: unsupported in native mode: {} (set PS_FALLBACK=1 to delegate to pwsh)",
-            reason
-        );
+        let msg = i18n::format_unsupported(reason);
         eprintln!("{}", style::paint(&msg, style::ERROR, style::stderr_color_enabled()));
         return ExitCode::from(1);
     }
@@ -186,7 +185,10 @@ fn handle_unsupported(
             let ms = start.elapsed().as_secs_f64() * 1000.0;
             let msg = format!("fallback failed ({}): {}", reason, e);
             record_event(EventOutcome::FallbackErr, Some(&msg), command_text, 1, ms);
-            eprintln!("pwsh-rs: fallback to pwsh failed: {}", e);
+            eprintln!(
+                "{}",
+                style::paint(&i18n::err_fallback_failed(&e), style::ERROR, style::stderr_color_enabled())
+            );
             ExitCode::from(1)
         }
     }

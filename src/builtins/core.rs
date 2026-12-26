@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 
+use crate::i18n;
 use crate::output::render_values_standalone;
 use crate::platform;
 use crate::value::{Value, flatten_into_stream};
@@ -217,10 +218,7 @@ pub fn run_refresh_env(
             if quiet {
                 Ok(BuiltinResult::empty(true))
             } else {
-                let msg = format!(
-                    "Refreshed environment variables from Windows Registry (loaded {}, updated {}, added {}).",
-                    stats.total_loaded, stats.updated, stats.added
-                );
+                let msg = i18n::refreshenv_summary(stats.total_loaded, stats.updated, stats.added);
                 Ok(BuiltinResult::values(vec![Value::String(msg)]))
             }
         }

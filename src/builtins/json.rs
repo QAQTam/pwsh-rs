@@ -1,3 +1,4 @@
+use crate::i18n;
 use crate::value::{Value, flatten_into_stream};
 
 use super::{
@@ -107,7 +108,8 @@ pub fn run(
                 Ok(v) => v,
                 Err(e) => {
                     return Ok(BuiltinResult::error(format!(
-                        "ConvertFrom-Json: Conversion from JSON failed with error: {e}{eol}"
+                        "{}{eol}",
+                        i18n::err_json_parse(&e)
                     )));
                 }
             };

@@ -1,6 +1,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use crate::i18n;
 use crate::platform;
 use crate::value::{FsEntry, Value, make_fs_entry};
 
@@ -298,8 +299,8 @@ fn run_set_location(args: &[String], cwd: &mut PathBuf) -> Result<BuiltinResult,
         Ok(BuiltinResult::empty(true))
     } else {
         Ok(BuiltinResult::error(format!(
-            "Set-Location: Cannot find path '{}' because it does not exist.{eol}",
-            target.display()
+            "{}{eol}",
+            i18n::err_path_not_found("Set-Location", &target)
         )))
     }
 }
@@ -486,8 +487,8 @@ fn run_resolve_path(args: &[String], cwd: &Path) -> Result<BuiltinResult, String
             Ok(BuiltinResult::values(vec![Value::PathInfo(display)]))
         }
         Err(_) => Ok(BuiltinResult::error(format!(
-            "Resolve-Path: Cannot find path '{}' because it does not exist.{eol}",
-            full.display()
+            "{}{eol}",
+            i18n::err_path_not_found("Resolve-Path", &full)
         ))),
     }
 }
@@ -555,8 +556,8 @@ fn run_get_child_item(args: &[String], cwd: &Path) -> Result<BuiltinResult, Stri
     };
     if !root_raw.exists() {
         return Ok(BuiltinResult::error(format!(
-            "Get-ChildItem: Cannot find path '{}' because it does not exist.{eol}",
-            root_raw.display()
+            "{}{eol}",
+            i18n::err_path_not_found("Get-ChildItem", &root_raw)
         )));
     }
 
@@ -721,8 +722,8 @@ fn run_new_item(invoker_name: &str, args: &[String], cwd: &Path) -> Result<Built
         "directory" | "dir" | "d" => {
             if target_raw.exists() && !force {
                 return Ok(BuiltinResult::error(format!(
-                    "New-Item: An item with the specified name {} already exists.{eol}",
-                    target_raw.display()
+                    "{}{eol}",
+                    i18n::err_item_exists("New-Item", &target_raw)
                 )));
             }
             fs::create_dir_all(&target_raw).map_err(|e| e.to_string())?;
@@ -730,8 +731,8 @@ fn run_new_item(invoker_name: &str, args: &[String], cwd: &Path) -> Result<Built
         "file" | "f" => {
             if target_raw.exists() && !force {
                 return Ok(BuiltinResult::error(format!(
-                    "New-Item: The file '{}' already exists.{eol}",
-                    target_raw.display()
+                    "{}{eol}",
+                    i18n::err_item_exists("New-Item", &target_raw)
                 )));
             }
             if force {
@@ -784,8 +785,8 @@ fn run_remove_item(args: &[String], cwd: &Path) -> Result<BuiltinResult, String>
     let full = resolve_path(cwd, &raw);
     if !full.exists() {
         return Ok(BuiltinResult::error(format!(
-            "Remove-Item: Cannot find path '{}' because it does not exist.{eol}",
-            full.display()
+            "{}{eol}",
+            i18n::err_path_not_found("Remove-Item", &full)
         )));
     }
     let res = if full.is_dir() {
@@ -847,8 +848,8 @@ fn run_copy_item(args: &[String], cwd: &Path) -> Result<BuiltinResult, String> {
     let dst = resolve_path(cwd, &dst_raw);
     if !src.exists() {
         return Ok(BuiltinResult::error(format!(
-            "Copy-Item: Cannot find path '{}' because it does not exist.{eol}",
-            src.display()
+            "{}{eol}",
+            i18n::err_path_not_found("Copy-Item", &src)
         )));
     }
 
@@ -929,8 +930,8 @@ fn run_move_item(args: &[String], cwd: &Path) -> Result<BuiltinResult, String> {
     let dst = resolve_path(cwd, &dst_raw);
     if !src.exists() {
         return Ok(BuiltinResult::error(format!(
-            "Move-Item: Cannot find path '{}' because it does not exist.{eol}",
-            src.display()
+            "{}{eol}",
+            i18n::err_path_not_found("Move-Item", &src)
         )));
     }
     let final_dst = if dst.is_dir() {
@@ -978,8 +979,8 @@ fn run_rename_item(args: &[String], cwd: &Path) -> Result<BuiltinResult, String>
     let src = resolve_path(cwd, &src_raw);
     if !src.exists() {
         return Ok(BuiltinResult::error(format!(
-            "Rename-Item: Cannot find path '{}' because it does not exist.{eol}",
-            src.display()
+            "{}{eol}",
+            i18n::err_path_not_found("Rename-Item", &src)
         )));
     }
     let parent = src.parent().unwrap_or(cwd);

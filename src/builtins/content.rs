@@ -1,6 +1,7 @@
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 
+use crate::i18n;
 use crate::value::Value;
 
 use super::{
@@ -175,8 +176,8 @@ pub fn run(
                     }
                 }
                 Err(e) => Ok(BuiltinResult::error(format!(
-                    "Get-Content: Cannot find path '{}' ({e}).{eol}",
-                    full.display()
+                    "{}{eol}",
+                    i18n::err_cannot_read_file("Get-Content", &full, &e)
                 ))),
             }
         }
@@ -265,8 +266,8 @@ pub fn run(
             let full = resolve_path(ctx.cwd, &p);
             if !full.exists() {
                 return Ok(BuiltinResult::error(format!(
-                    "Clear-Content: Cannot find path '{}' because it does not exist.{eol}",
-                    full.display()
+                    "{}{eol}",
+                    i18n::err_path_not_found("Clear-Content", &full)
                 )));
             }
             fs::write(&full, b"").map_err(|e| e.to_string())?;
