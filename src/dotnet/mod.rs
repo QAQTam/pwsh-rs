@@ -231,6 +231,11 @@ pub trait DotNetObject: Send + Sync + fmt::Debug {
         None
     }
 
+    /// Optional underlying ScriptBlock (e.g. `System.Text.RegularExpressions.MatchEvaluator`).
+    fn as_script_block(&self) -> Option<&crate::ast::Script> {
+        None
+    }
+
     /// Optional base type chain check for `-is` / `catch [BaseType]`.
     fn is_instance_of(&self, target_lower: &str) -> bool {
         let full = self.type_name().to_ascii_lowercase();

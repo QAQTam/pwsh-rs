@@ -63,6 +63,13 @@ impl DateTimeObj {
             ),
             "o" | "O" => self.dt.timestamp().to_string(),
             "d" => format!("{:02}/{:02}/{:04}", self.dt.month(), self.dt.day(), self.dt.year()),
+            "D" => format!(
+                "{}, {} {}, {:04}",
+                weekday_name(self.dt.weekday()),
+                month_name(self.dt.month()),
+                self.dt.day(),
+                self.dt.year()
+            ),
             "t" => format!("{:02}:{:02}", self.dt.hour(), self.dt.minute()),
             "T" => format!(
                 "{:02}:{:02}:{:02}",
@@ -138,6 +145,7 @@ impl DotNetObject for DateTimeObj {
                 Ok(InvokeResult::Value(Value::String(s)))
             }
             "toshortdatestring" => Ok(InvokeResult::Value(Value::String(self.format_str("d")))),
+            "tolongdatestring" => Ok(InvokeResult::Value(Value::String(self.format_str("D")))),
             "toshorttimestring" => Ok(InvokeResult::Value(Value::String(self.format_str("t")))),
             "tolongtimestring" => Ok(InvokeResult::Value(Value::String(self.format_str("T")))),
             "touniversaltime" => {
@@ -917,6 +925,24 @@ fn parse_zdt(raw: &str) -> Result<(ZonedDateTime, bool), DotNetError> {
     )))
 }
 
+fn month_name(m: i8) -> &'static str {
+    match m {
+        1 => "January",
+        2 => "February",
+        3 => "March",
+        4 => "April",
+        5 => "May",
+        6 => "June",
+        7 => "July",
+        8 => "August",
+        9 => "September",
+        10 => "October",
+        11 => "November",
+        12 => "December",
+        _ => "",
+    }
+}
+
 fn weekday_name(w: jiff::civil::Weekday) -> &'static str {
     match w {
         jiff::civil::Weekday::Sunday => "Sunday",
@@ -947,9 +973,13 @@ fn format_dotnet_pattern(dt: &ZonedDateTime, fmt: &str) -> String {
                 _ => out.push_str(&format!("{}", dt.year())),
             },
             'M' => match count {
+                4.. => out.push_str(month_name(dt.month())),
+                3 => {
+                    let mn = month_name(dt.month());
+                    out.push_str(mn.get(..3).unwrap_or(mn));
+                }
                 2 => out.push_str(&format!("{:02}", dt.month())),
-                1 => out.push_str(&format!("{}", dt.month())),
-                _ => out.push_str(&format!("{:02}", dt.month())),
+                _ => out.push_str(&format!("{}", dt.month())),
             },
             'd' => match count {
                 2 => out.push_str(&format!("{:02}", dt.day())),

@@ -654,8 +654,13 @@ fn lex_word(chars: &[char], mut i: usize, in_hashtable: bool) -> Result<(Word, u
                     ));
                 }
             } else if ch == '`' && i + 1 < chars.len() {
-                buf.push(decode_backtick_escape(chars[i + 1]));
-                i += 2;
+                if let Some((uc, next_i)) = try_decode_unicode_escape(chars, i + 1) {
+                    buf.push(uc);
+                    i = next_i;
+                } else {
+                    buf.push(decode_backtick_escape(chars[i + 1]));
+                    i += 2;
+                }
             } else if ch == '$' && i + 1 < chars.len() && chars[i + 1] == '(' {
                 if !buf.is_empty() {
                     parts.push(WordPart::Literal(std::mem::take(&mut buf)));
@@ -732,6 +737,10 @@ fn lex_word(chars: &[char], mut i: usize, in_hashtable: bool) -> Result<(Word, u
                 i += 1;
             }
         }
+        // Check for decimal literal suffix (`1.1d`, `5D`)
+        if i < chars.len() && matches!(chars[i], 'd' | 'D') {
+            i += 1;
+        }
         // Stop cleanly if followed by `..`, operator, or delimiter
         if i >= chars.len()
             || is_word_terminator(chars[i])
@@ -774,8 +783,13 @@ fn lex_word(chars: &[char], mut i: usize, in_hashtable: bool) -> Result<(Word, u
             continue;
         }
         if ch == '`' && i + 1 < chars.len() {
-            buf.push(decode_backtick_escape(chars[i + 1]));
-            i += 2;
+            if let Some((uc, next_i)) = try_decode_unicode_escape(chars, i + 1) {
+                buf.push(uc);
+                i = next_i;
+            } else {
+                buf.push(decode_backtick_escape(chars[i + 1]));
+                i += 2;
+            }
             continue;
         }
         if ch == '$' {
@@ -968,6 +982,29 @@ fn is_word_terminator(ch: char) -> bool {
     matches!(ch, ' ' | '\t' | '\r' | '\n' | ';' | '|' | '&')
 }
 
+fn try_decode_unicode_escape(chars: &[char], idx: usize) -> Option<(char, usize)> {
+    if chars.get(idx) != Some(&'u') || chars.get(idx + 1) != Some(&'{') {
+        return None;
+    }
+    let mut k = idx + 2;
+    let mut val = 0u32;
+    let mut digits = 0usize;
+    while k < chars.len() && chars[k] != '}' {
+        let d = chars[k].to_digit(16)?;
+        digits += 1;
+        if digits > 6 {
+            return None;
+        }
+        val = (val << 4) | d;
+        k += 1;
+    }
+    if digits == 0 || chars.get(k) != Some(&'}') {
+        return None;
+    }
+    let ch = char::from_u32(val)?;
+    Some((ch, k + 1))
+}
+
 fn decode_backtick_escape(ch: char) -> char {
     match ch {
         'n' => '\n',
@@ -1051,8 +1088,13 @@ fn lex_here_string(chars: &[char], start: usize) -> Result<(Word, usize), String
     while j < body_chars.len() {
         let ch = body_chars[j];
         if ch == '`' && j + 1 < body_chars.len() {
-            buf.push(decode_backtick_escape(body_chars[j + 1]));
-            j += 2;
+            if let Some((uc, next_j)) = try_decode_unicode_escape(&body_chars, j + 1) {
+                buf.push(uc);
+                j = next_j;
+            } else {
+                buf.push(decode_backtick_escape(body_chars[j + 1]));
+                j += 2;
+            }
         } else if ch == '$' && j + 1 < body_chars.len() && body_chars[j + 1] == '(' {
             if !buf.is_empty() {
                 parts.push(WordPart::Literal(std::mem::take(&mut buf)));

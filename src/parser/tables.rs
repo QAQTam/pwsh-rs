@@ -104,6 +104,18 @@ pub(super) fn parse_ps_int(s: &str) -> Option<i64> {
     Some(if neg { signed.wrapping_neg() } else { signed })
 }
 
+pub(super) fn parse_ps_decimal(s: &str) -> Option<f64> {
+    let base = s.strip_suffix(['d', 'D'])?;
+    if base.is_empty()
+        || !base
+            .bytes()
+            .all(|b| b.is_ascii_digit() || b == b'.' || b == b'-')
+    {
+        return None;
+    }
+    base.parse::<f64>().ok().filter(|f| f.is_finite())
+}
+
 pub(super) fn token_to_assign_op(t: &Token) -> Option<AssignOp> {
     match t {
         Token::Assign => Some(AssignOp::Set),

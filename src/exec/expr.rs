@@ -222,77 +222,32 @@ impl Executor {
                 for a in args {
                     evaled_args.push(self.eval_expr(a)?);
                 }
-
-                // Support in-place mutating Hashtable methods like `$h.Add('k', 1)` / `$h.Remove('k')`
-                if methods::is_mutating_hashtable_method(method) {
-                    let var_target = match target.as_ref() {
-                        Expr::Var(n) => Some((VarScope::Unqualified, n.as_str())),
-                        Expr::ScopedVar(s, n) => Some((*s, n.as_str())),
-                        _ => None,
-                    };
-                    if let Some((scope, var_name)) = var_target {
-                        if let Some(val) = self.get_var_mut_scoped(scope, var_name) {
-                            if *null_conditional && val.is_null() {
-                                return Ok(Value::Null);
-                            }
-                            if matches!(val, Value::Hashtable(_)) {
-                                return methods::invoke_mutating_hashtable(val, method, &evaled_args);
-                            }
-                        }
-                    }
-                }
-
+                self.invoke_method_on_expr(target, method, &evaled_args, *null_conditional, false)
+            }
+            Expr::DynamicMethodCall {
+                target,
+                method,
+                args,
+                null_conditional,
+            } => {
                 let t = self.eval_expr(target)?;
                 if *null_conditional && t.is_null() {
                     return Ok(Value::Null);
                 }
-                // PowerShell 7 intrinsic collection methods `.Where({ ... })` and `.ForEach({ ... })`
-                if method.eq_ignore_ascii_case("where") {
-                    if let Some(Value::ScriptBlock(sb)) = evaled_args.first() {
-                        let items = match t {
-                            Value::Null => Vec::new(),
-                            Value::Array(a) => a,
-                            other => vec![other],
-                        };
-                        let mut kept = Vec::new();
-                        for item in items {
-                            let res = self.eval_block_with_item(sb, &item)?;
-                            if collapse_values(res).is_truthy() {
-                                kept.push(item);
-                            }
-                        }
-                        return Ok(Value::Array(kept));
-                    }
+                let method_name = self.eval_expr(method)?.to_ps_string();
+                if method_name.trim().is_empty() {
+                    self.thrown = Some(make_typed_error_object(
+                        "MethodNotFound",
+                        "Method invocation failed because the method name is empty.".into(),
+                    ));
+                    self.last_success = false;
+                    return Ok(Value::Null);
                 }
-                if method.eq_ignore_ascii_case("foreach") {
-                    if let Some(Value::ScriptBlock(sb)) = evaled_args.first() {
-                        let items = match t {
-                            Value::Null => Vec::new(),
-                            Value::Array(a) => a,
-                            other => vec![other],
-                        };
-                        let mut out = Vec::new();
-                        for item in items {
-                            out.extend(self.eval_block_with_item(sb, &item)?);
-                        }
-                        return Ok(Value::Array(out));
-                    }
+                let mut evaled_args = Vec::with_capacity(args.len());
+                for a in args {
+                    evaled_args.push(self.eval_expr(a)?);
                 }
-                if let Value::DotNetObj(ref obj_arc) = t {
-                    if method.eq_ignore_ascii_case("gettype") {
-                        return methods::invoke_method(&t, method, &evaled_args);
-                    }
-                    let res = obj_arc
-                        .lock()
-                        .map_err(|_| "DotNetObj lock poisoned".to_string())?
-                        .invoke(method, &evaled_args);
-                    return match res {
-                        Ok(InvokeResult::Value(v)) => Ok(v),
-                        Ok(InvokeResult::ReturnSelf) => Ok(Value::DotNetObj(std::sync::Arc::clone(obj_arc))),
-                        Err(e) => self.handle_dotnet_error(e),
-                    };
-                }
-                methods::invoke_method(&t, method, &evaled_args)
+                self.invoke_method_on_target(target, t, &method_name, &evaled_args, *null_conditional)
             }
             Expr::StaticMember { target, property } => {
                 let type_name = self.resolve_static_target_type(target)?;
@@ -381,6 +336,113 @@ impl Executor {
             }
             Expr::Binary { op, lhs, rhs } => self.eval_binary(*op, lhs, rhs),
         }
+    }
+
+    fn invoke_method_on_expr(
+        &mut self,
+        target: &Expr,
+        method: &str,
+        evaled_args: &[Value],
+        null_conditional: bool,
+        _dynamic: bool,
+    ) -> Result<Value, String> {
+        // Support in-place mutating Hashtable methods like `$h.Add('k', 1)` / `$h.Remove('k')`
+        if methods::is_mutating_hashtable_method(method) {
+            let var_target = match target {
+                Expr::Var(n) => Some((VarScope::Unqualified, n.as_str())),
+                Expr::ScopedVar(s, n) => Some((*s, n.as_str())),
+                _ => None,
+            };
+            if let Some((scope, var_name)) = var_target {
+                if let Some(val) = self.get_var_mut_scoped(scope, var_name) {
+                    if null_conditional && val.is_null() {
+                        return Ok(Value::Null);
+                    }
+                    if matches!(val, Value::Hashtable(_)) {
+                        return methods::invoke_mutating_hashtable(val, method, evaled_args);
+                    }
+                }
+            }
+        }
+        let t = self.eval_expr(target)?;
+        if null_conditional && t.is_null() {
+            return Ok(Value::Null);
+        }
+        self.invoke_method_on_target(target, t, method, evaled_args, null_conditional)
+    }
+
+    fn invoke_method_on_target(
+        &mut self,
+        target: &Expr,
+        t: Value,
+        method: &str,
+        evaled_args: &[Value],
+        null_conditional: bool,
+    ) -> Result<Value, String> {
+        if methods::is_mutating_hashtable_method(method) && matches!(t, Value::Hashtable(_)) {
+            let var_target = match target {
+                Expr::Var(n) => Some((VarScope::Unqualified, n.as_str())),
+                Expr::ScopedVar(s, n) => Some((*s, n.as_str())),
+                _ => None,
+            };
+            if let Some((scope, var_name)) = var_target {
+                if let Some(val) = self.get_var_mut_scoped(scope, var_name) {
+                    if null_conditional && val.is_null() {
+                        return Ok(Value::Null);
+                    }
+                    if matches!(val, Value::Hashtable(_)) {
+                        return methods::invoke_mutating_hashtable(val, method, evaled_args);
+                    }
+                }
+            }
+        }
+        // PowerShell 7 intrinsic collection methods `.Where({ ... })` and `.ForEach({ ... })`
+        if method.eq_ignore_ascii_case("where") {
+            if let Some(Value::ScriptBlock(sb)) = evaled_args.first() {
+                let items = match t {
+                    Value::Null => Vec::new(),
+                    Value::Array(a) => a,
+                    other => vec![other],
+                };
+                let mut kept = Vec::new();
+                for item in items {
+                    let res = self.eval_block_with_item(sb, &item)?;
+                    if collapse_values(res).is_truthy() {
+                        kept.push(item);
+                    }
+                }
+                return Ok(Value::Array(kept));
+            }
+        }
+        if method.eq_ignore_ascii_case("foreach") {
+            if let Some(Value::ScriptBlock(sb)) = evaled_args.first() {
+                let items = match t {
+                    Value::Null => Vec::new(),
+                    Value::Array(a) => a,
+                    other => vec![other],
+                };
+                let mut out = Vec::new();
+                for item in items {
+                    out.extend(self.eval_block_with_item(sb, &item)?);
+                }
+                return Ok(Value::Array(out));
+            }
+        }
+        if let Value::DotNetObj(ref obj_arc) = t {
+            if method.eq_ignore_ascii_case("gettype") {
+                return methods::invoke_method(&t, method, evaled_args);
+            }
+            let res = obj_arc
+                .lock()
+                .map_err(|_| "DotNetObj lock poisoned".to_string())?
+                .invoke(method, evaled_args);
+            return match res {
+                Ok(InvokeResult::Value(v)) => Ok(v),
+                Ok(InvokeResult::ReturnSelf) => Ok(Value::DotNetObj(std::sync::Arc::clone(obj_arc))),
+                Err(e) => self.handle_dotnet_error(e),
+            };
+        }
+        methods::invoke_method(&t, method, evaled_args)
     }
 
     pub(super) fn resolve_static_target_type(&mut self, target: &Expr) -> Result<String, String> {
@@ -505,7 +567,52 @@ impl Executor {
                 )?))
             }
             BinaryOp::Range => {
-                // PowerShell 7 character range expansion: `'A'..'E'`, `'c'..'a'`
+                let is_explicit_char_range =
+                    matches!(lhs_expr, Expr::Cast { type_name: CastType::Char, .. })
+                        || matches!(rhs_expr, Expr::Cast { type_name: CastType::Char, .. });
+                let to_range_int = |v: &Value| -> Option<i64> {
+                    match v {
+                        Value::Null => Some(0),
+                        Value::Bool(b) => Some(if *b { 1 } else { 0 }),
+                        Value::Int(n) => Some(*n),
+                        Value::Float(f) if f.is_finite() => Some(f.round_ties_even() as i64),
+                        Value::String(s) => {
+                            let t = s.trim();
+                            if t.is_empty() {
+                                Some(0)
+                            } else if let Ok(n) = t.parse::<i64>() {
+                                Some(n)
+                            } else {
+                                t.parse::<f64>()
+                                    .ok()
+                                    .filter(|f| f.is_finite())
+                                    .map(|f| f.round_ties_even() as i64)
+                            }
+                        }
+                        _ => None,
+                    }
+                };
+                if !is_explicit_char_range {
+                    if let (Some(a), Some(b)) = (to_range_int(&lhs), to_range_int(&rhs)) {
+                        if (b as i128 - a as i128).abs() > 100_000 {
+                            return Err("range too large".into());
+                        }
+                        let mut vals = Vec::new();
+                        if a <= b {
+                            for n in a..=b {
+                                vals.push(Value::Int(n));
+                            }
+                        } else {
+                            let mut n = a;
+                            while n >= b {
+                                vals.push(Value::Int(n));
+                                n -= 1;
+                            }
+                        }
+                        return Ok(Value::Array(vals));
+                    }
+                }
+                // PowerShell 7 character range expansion: `'A'..'E'`, `'c'..'a'`, `[char]'0'..[char]'9'`
                 if let (Value::String(sa), Value::String(sb)) = (&lhs, &rhs) {
                     let ca: Vec<char> = sa.chars().collect();
                     let cb: Vec<char> = sb.chars().collect();
@@ -537,9 +644,9 @@ impl Executor {
                         return Ok(Value::Array(vals));
                     }
                 }
-                let a = lhs.to_i64().ok_or("non-integer range start")?;
-                let b = rhs.to_i64().ok_or("non-integer range end")?;
-                if (b - a).abs() > 100_000 {
+                let a = to_range_int(&lhs).ok_or("non-integer range start")?;
+                let b = to_range_int(&rhs).ok_or("non-integer range end")?;
+                if (b as i128 - a as i128).abs() > 100_000 {
                     return Err("range too large".into());
                 }
                 let mut vals = Vec::new();
@@ -638,6 +745,7 @@ impl Executor {
                 let mut singleline = false;
                 let mut simple_match = false;
                 let mut explicit_regex = false;
+                let mut explicit_capture = false;
                 for opt in opts_str.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()) {
                     match opt.to_ascii_lowercase().as_str() {
                         "simplematch" => simple_match = true,
@@ -647,7 +755,8 @@ impl Executor {
                         "ignorepatternwhitespace" => ignore_ws = true,
                         "multiline" => multiline = true,
                         "singleline" => singleline = true,
-                        "cultureinvariant" | "explicitcapture" => {}
+                        "explicitcapture" => explicit_capture = true,
+                        "cultureinvariant" => {}
                         other => return Err(format!("unsupported -split option '{}'", other)),
                     }
                 }
@@ -676,7 +785,7 @@ impl Executor {
                 let mut out = Vec::new();
                 for item in inputs {
                     let s = item.to_ps_string();
-                    for part in ps_regex_split(&s, &re, max_substrings) {
+                    for part in ps_regex_split(&s, &re, max_substrings, explicit_capture) {
                         out.push(Value::String(part));
                     }
                 }
@@ -695,8 +804,17 @@ impl Executor {
                     .build()
                     .map_err(|e| format!("invalid -replace regex '{}': {}", pat, e))?;
 
-                // PowerShell 7 ScriptBlock substitution callback: `"ID 000123" -replace "\b0+", { "X" * $_.Value.Length }`
-                if let Value::ScriptBlock(sb) = repl_val {
+                // PowerShell 7 ScriptBlock / MatchEvaluator substitution callback
+                let callback: Option<(Script, bool)> = match &repl_val {
+                    Value::ScriptBlock(sb) => Some((sb.clone(), false)),
+                    Value::DotNetObj(obj_arc) => obj_arc
+                        .lock()
+                        .ok()
+                        .and_then(|g| g.as_script_block().cloned())
+                        .map(|sb| (sb, true)),
+                    _ => None,
+                };
+                if let Some((sb, is_match_evaluator)) = callback {
                     let mut replace_one = |s: &str| -> Result<String, String> {
                         let mut result = String::with_capacity(s.len());
                         let mut last_end = 0usize;
@@ -704,7 +822,11 @@ impl Executor {
                             let m = caps.get(0).unwrap();
                             result.push_str(s.get(last_end..m.start()).unwrap_or_default());
                             let match_obj = make_regex_match_object(s, &caps);
-                            let out_vals = self.eval_block_with_item(&sb, &match_obj)?;
+                            let out_vals = if is_match_evaluator {
+                                self.eval_match_evaluator(&sb, &match_obj)?
+                            } else {
+                                self.eval_block_with_item(&sb, &match_obj)?
+                            };
                             let replacement = collapse_values(out_vals).to_ps_string();
                             result.push_str(&replacement);
                             last_end = m.end();

@@ -87,6 +87,16 @@ pub fn invoke_method(target: &Value, method: &str, args: &[Value]) -> Result<Val
     let lower = method.to_ascii_lowercase();
 
     if lower == "tostring" {
+        if let Value::Object(entries) = target {
+            let is_error_record = entries.iter().any(|(k, _)| k.eq_ignore_ascii_case("ErrorType"))
+                && entries
+                    .iter()
+                    .any(|(k, _)| k.eq_ignore_ascii_case("FullyQualifiedErrorId"))
+                && entries.iter().any(|(k, _)| k.eq_ignore_ascii_case("Exception"));
+            if is_error_record {
+                return Ok(Value::String(target.get_property("Message").to_ps_string()));
+            }
+        }
         return Ok(Value::String(target.to_ps_string()));
     }
     if lower == "gettype" {

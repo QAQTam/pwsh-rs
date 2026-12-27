@@ -298,6 +298,7 @@ impl Executor {
                         .unwrap_or(Value::Null);
                 }
                 "home" => return self.home_dir().map(Value::String).unwrap_or(Value::Null),
+                "pid" => return Value::Int(std::process::id() as i64),
                 "pwd" => {
                     return Value::PathInfo(
                         crate::builtins::strip_verbatim_prefix(&self.cwd)
@@ -798,6 +799,10 @@ impl Executor {
                     Value::Null
                 }
             }
+            "matchevaluator" | "system.text.regularexpressions.matchevaluator" => match val {
+                Value::ScriptBlock(sb) => dotnet::regex_type::wrap_match_evaluator(sb.clone()),
+                _ => Value::Null,
+            },
             _ => Value::Null,
         }
     }

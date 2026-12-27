@@ -277,6 +277,14 @@ impl Executor {
     }
 
 
+    pub(super) fn eval_match_evaluator(
+        &mut self,
+        block: &Script,
+        match_obj: &Value,
+    ) -> Result<Vec<Value>, String> {
+        self.call_script_block(block, &[EvalArg::Value(match_obj.clone())], &[])
+    }
+
     pub(super) fn new_parallel_worker(
         cwd: PathBuf,
         env_map: HashMap<String, (String, String)>,

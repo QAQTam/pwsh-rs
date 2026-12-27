@@ -355,6 +355,19 @@ impl Executor {
                 self.preflight_expr(target)?;
                 self.preflight_expr(property)
             }
+            Expr::DynamicMethodCall {
+                target,
+                method,
+                args,
+                ..
+            } => {
+                self.preflight_expr(target)?;
+                self.preflight_expr(method)?;
+                for a in args {
+                    self.preflight_expr(a)?;
+                }
+                Ok(())
+            }
             Expr::Index { target, index } | Expr::NullIndex { target, index } => {
                 self.preflight_expr(target)?;
                 self.preflight_expr(index)

@@ -19,7 +19,12 @@ pub(super) fn eval_arg_to_value(arg: &EvalArg) -> Value {
 /// - `max > 0`: split from left into at most `max` substrings
 /// - `max < 0`: split from right into at most `|max|` substrings
 /// - Capturing groups in the regex are preserved in output (matching .NET `Regex.Split`).
-pub(super) fn ps_regex_split(text: &str, re: &regex::Regex, max_substrings: i64) -> Vec<String> {
+pub(super) fn ps_regex_split(
+    text: &str,
+    re: &regex::Regex,
+    max_substrings: i64,
+    explicit_capture: bool,
+) -> Vec<String> {
     if max_substrings == 1 || max_substrings == -1 {
         return vec![text.to_string()];
     }
@@ -40,12 +45,16 @@ pub(super) fn ps_regex_split(text: &str, re: &regex::Regex, max_substrings: i64)
         &caps[..]
     };
 
+    let capture_names: Vec<Option<&str>> = re.capture_names().collect();
     let mut out = Vec::new();
     let mut last_end = 0usize;
     for cap in selected {
         let m = cap.get(0).unwrap();
         out.push(text.get(last_end..m.start()).unwrap_or_default().to_string());
         for g in 1..cap.len() {
+            if explicit_capture && capture_names.get(g).copied().flatten().is_none() {
+                continue;
+            }
             if let Some(gm) = cap.get(g) {
                 out.push(gm.as_str().to_string());
             }

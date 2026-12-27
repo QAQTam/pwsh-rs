@@ -2,7 +2,7 @@ use crate::ast::*;
 use crate::lexer::{SpannedToken, Token};
 
 use super::Parser;
-use super::tables::{parse_comparison_op, parse_ps_int, resolve_cast_type};
+use super::tables::{parse_comparison_op, parse_ps_decimal, parse_ps_int, resolve_cast_type};
 
 impl Parser {
     pub(super) fn parse_expr(&mut self) -> Result<Expr, String> {
@@ -647,6 +647,21 @@ impl Parser {
         match self.peek() {
             Some(Token::LParen) => {
                 let prop_expr = self.parse_paren_expr()?;
+                if matches!(
+                    self.peek_spanned(),
+                    Some(SpannedToken {
+                        kind: Token::LParen,
+                        spaced: false
+                    })
+                ) {
+                    let args = self.parse_method_args()?;
+                    return Ok(Expr::DynamicMethodCall {
+                        target: Box::new(target),
+                        method: Box::new(prop_expr),
+                        args,
+                        null_conditional,
+                    });
+                }
                 Ok(Expr::DynamicMember {
                     target: Box::new(target),
                     property: Box::new(prop_expr),
@@ -704,6 +719,21 @@ impl Parser {
                 } else {
                     Expr::String(w)
                 };
+                if matches!(
+                    self.peek_spanned(),
+                    Some(SpannedToken {
+                        kind: Token::LParen,
+                        spaced: false
+                    })
+                ) {
+                    let args = self.parse_method_args()?;
+                    return Ok(Expr::DynamicMethodCall {
+                        target: Box::new(target),
+                        method: Box::new(prop_expr),
+                        args,
+                        null_conditional,
+                    });
+                }
                 Ok(Expr::DynamicMember {
                     target: Box::new(target),
                     property: Box::new(prop_expr),
@@ -814,6 +844,9 @@ impl Parser {
                                 return Ok(Expr::Int(n));
                             }
                             if let Ok(f) = s.parse::<f64>() {
+                                return Ok(Expr::Float(f));
+                            }
+                            if let Some(f) = parse_ps_decimal(s) {
                                 return Ok(Expr::Float(f));
                             }
                             return Ok(Expr::String(w));

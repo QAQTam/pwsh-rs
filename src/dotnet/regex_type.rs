@@ -13,6 +13,27 @@ pub fn register(reg: &mut DotNetRegistry) {
     reg.register(WildcardPatternType);
 }
 
+#[derive(Debug)]
+struct MatchEvaluatorObj(crate::ast::Script);
+
+impl DotNetObject for MatchEvaluatorObj {
+    fn type_name(&self) -> &'static str {
+        "System.Text.RegularExpressions.MatchEvaluator"
+    }
+
+    fn to_ps_string(&self) -> String {
+        "System.Text.RegularExpressions.MatchEvaluator".into()
+    }
+
+    fn as_script_block(&self) -> Option<&crate::ast::Script> {
+        Some(&self.0)
+    }
+}
+
+pub fn wrap_match_evaluator(script: crate::ast::Script) -> Value {
+    wrap_obj(MatchEvaluatorObj(script))
+}
+
 // --- [RegexOptions] bitflags ---
 
 const OPT_NONE: i64 = 0;

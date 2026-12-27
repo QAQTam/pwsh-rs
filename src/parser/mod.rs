@@ -1,7 +1,10 @@
 mod expr;
 mod tables;
 
-use tables::{expr_to_assign_target, is_assignable_expr, parse_ps_int, resolve_cast_type, token_to_assign_op};
+use tables::{
+    expr_to_assign_target, is_assignable_expr, parse_ps_decimal, parse_ps_int, resolve_cast_type,
+    token_to_assign_op,
+};
 
 use crate::ast::*;
 use crate::lexer::{LexOutcome, SpannedToken, Token, tokenize};
@@ -1121,7 +1124,9 @@ impl Parser {
                                 return true;
                             }
                             if !s.is_empty()
-                                && (parse_ps_int(s).is_some() || s.parse::<f64>().is_ok())
+                                && (parse_ps_int(s).is_some()
+                                    || s.parse::<f64>().is_ok()
+                                    || parse_ps_decimal(s).is_some())
                             {
                                 return true;
                             }

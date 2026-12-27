@@ -305,6 +305,12 @@ pub enum Expr {
         args: Vec<Expr>,
         null_conditional: bool,
     },
+    DynamicMethodCall {
+        target: Box<Expr>,
+        method: Box<Expr>,
+        args: Vec<Expr>,
+        null_conditional: bool,
+    },
     StaticMember {
         target: Box<Expr>,
         property: String,
