@@ -5,59 +5,6 @@ use crate::value::{Value, flatten_into_stream};
 
 use super::{BuiltinKind, BuiltinResult, EvalArg, eol, is_param, resolve_path};
 
-pub fn preflight(kind: BuiltinKind, raw_args: &[Option<String>]) -> Result<(), String> {
-    let cmd_name = match kind {
-        BuiltinKind::InvokeRestMethod => "Invoke-RestMethod",
-        BuiltinKind::InvokeWebRequest => "Invoke-WebRequest",
-        _ => unreachable!(),
-    };
-
-    let mut i = 0;
-    while i < raw_args.len() {
-        if let Some(a) = &raw_args[i] {
-            if a.starts_with('-') {
-                if is_param(
-                    a,
-                    &[
-                        "-skipcertificatecheck",
-                        "-skiphttperrorcheck",
-                        "-usebasicparsing",
-                        "-passthru",
-                        "-noproxy",
-                    ],
-                ) {
-                    i += 1;
-                    continue;
-                }
-                if is_param(
-                    a,
-                    &[
-                        "-uri",
-                        "-method",
-                        "-headers",
-                        "-body",
-                        "-contenttype",
-                        "-useragent",
-                        "-outfile",
-                        "-infile",
-                        "-timeoutsec",
-                        "-maximumredirection",
-                        "-proxy",
-                        "-authentication",
-                        "-token",
-                    ],
-                ) {
-                    i += 2;
-                    continue;
-                }
-                return Err(format!("{} parameter '{}'", cmd_name, a));
-            }
-        }
-        i += 1;
-    }
-    Ok(())
-}
-
 struct WebRequestOptions {
     uri: String,
     method: String,
@@ -166,7 +113,8 @@ pub fn run(
     if response.status_code >= 400 && !opts.skip_http_error_check {
         let snippet = decode_body_text(&response.body);
         let preview = if snippet.len() > 300 {
-            format!("{}...", &snippet[..snippet.floor_char_boundary(300)])
+            let cut = snippet.floor_char_boundary(300);
+            format!("{}...", snippet.get(..cut).unwrap_or(&snippet))
         } else {
             snippet
         };

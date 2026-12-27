@@ -1,0 +1,296 @@
+name	module	status	pwsh_rs_params	matched_params	missing_params_sample
+Add-Content	Microsoft.PowerShell.Commands.Management	implemented	5	0	
+Add-History	System.Management.Automation	missing	0	0	
+Add-Member	Microsoft.PowerShell.Commands.Utility	missing	0	0	
+Add-Type	Microsoft.PowerShell.Commands.Utility	missing	0	0	
+Clear-Content	Microsoft.PowerShell.Commands.Management	implemented	3	0	
+Clear-History	System.Management.Automation	missing	0	0	
+Clear-Item	Microsoft.PowerShell.Commands.Management	missing	0	0	
+Clear-ItemProperty	Microsoft.PowerShell.Commands.Management	missing	0	0	
+Clear-RecycleBin	Microsoft.PowerShell.Commands.Management	missing	0	0	
+Clear-Screen	System.Management.Automation	missing	0	0	
+Clear-Variable	Microsoft.PowerShell.Commands.Utility	implemented	6	6	append,description,option,value,valueonly,visibility
+Compare-Object	Microsoft.PowerShell.Commands.Utility	implemented	9	7	ignorewhitespace
+Connect-PSSession	System.Management.Automation	missing	0	0	
+Connect-WSMan	Microsoft.WSMan.Management	missing	0	0	
+Convert-Path	Microsoft.PowerShell.Commands.Management	missing	0	0	
+ConvertFrom-CliXml	Microsoft.PowerShell.Commands.Utility	missing	0	0	
+ConvertFrom-Csv	Microsoft.PowerShell.Commands.Utility	implemented	3	3	append,encoding,force,includetypeinformation,literalpath,noclobber,noheader,path
+ConvertFrom-Json	Microsoft.PowerShell.Commands.Utility	implemented	4	4	datekind
+ConvertFrom-Markdown	Microsoft.PowerShell.Commands.Utility	missing	0	0	
+ConvertFrom-SddlString	Microsoft.PowerShell.Commands.Utility	missing	0	0	
+ConvertFrom-SecureString	Microsoft.PowerShell.Security	missing	0	0	
+ConvertFrom-StringData	Microsoft.PowerShell.Commands.Utility	missing	0	0	
+ConvertTo-CliXml	Microsoft.PowerShell.Commands.Utility	missing	0	0	
+ConvertTo-Csv	Microsoft.PowerShell.Commands.Utility	implemented	4	3	append,encoding,force,header,includetypeinformation,literalpath,noclobber,noheader
+ConvertTo-Html	Microsoft.PowerShell.Commands.Utility	missing	0	0	
+ConvertTo-Json	Microsoft.PowerShell.Commands.Utility	implemented	4	4	enumsasstrings,escapehandling
+ConvertTo-SecureString	Microsoft.PowerShell.Security	missing	0	0	
+ConvertTo-Xml	Microsoft.PowerShell.Commands.Utility	missing	0	0	
+Copy-Item	Microsoft.PowerShell.Commands.Management	implemented	5	4	container,credential,description,itemtype,literalname,name,newname,passthru
+Copy-ItemProperty	Microsoft.PowerShell.Commands.Management	missing	0	0	
+Debug-Job	System.Management.Automation	missing	0	0	
+Debug-Process	Microsoft.PowerShell.Commands.Management	missing	0	0	
+Debug-Runspace	Microsoft.PowerShell.Commands.Utility	missing	0	0	
+Disable-ExperimentalFeature	System.Management.Automation	missing	0	0	
+Disable-PSBreakpoint	Microsoft.PowerShell.Commands.Utility	missing	0	0	
+Disable-PSRemotingNoun	System.Management.Automation	missing	0	0	
+Disable-PSSessionConfigurationNoun	System.Management.Automation	missing	0	0	
+Disable-RunspaceDebug	Microsoft.PowerShell.Commands.Utility	missing	0	0	
+Disable-WSManCredSSP	Microsoft.WSMan.Management	missing	0	0	
+Disconnect-PSSession	System.Management.Automation	missing	0	0	
+Disconnect-WSMan	Microsoft.WSMan.Management	missing	0	0	
+Enable-ExperimentalFeature	System.Management.Automation	missing	0	0	
+Enable-PSBreakpoint	Microsoft.PowerShell.Commands.Utility	missing	0	0	
+Enable-PSRemotingNoun	System.Management.Automation	missing	0	0	
+Enable-PSSessionConfigurationNoun	System.Management.Automation	missing	0	0	
+Enable-RunspaceDebug	Microsoft.PowerShell.Commands.Utility	missing	0	0	
+Enable-WSManCredSSP	Microsoft.WSMan.Management	missing	0	0	
+Enter-PSHostProcess	System.Management.Automation	missing	0	0	
+Enter-PSSession	System.Management.Automation	missing	0	0	
+Exit-PSHostProcess	System.Management.Automation	missing	0	0	
+Exit-PSSession	System.Management.Automation	missing	0	0	
+Export-Alias	Microsoft.PowerShell.Commands.Utility	missing	0	0	
+Export-Clixml	Microsoft.PowerShell.Commands.Utility	missing	0	0	
+Export-Csv	Microsoft.PowerShell.Commands.Utility	missing	0	0	
+Export-FormatData	Microsoft.PowerShell.Commands.Utility	missing	0	0	
+Export-ModuleMember	System.Management.Automation	missing	0	0	
+Export-PSSession	Microsoft.PowerShell.Commands.Utility	missing	0	0	
+ForEach-Object	System.Management.Automation	implemented	6	6	argumentlist,asjob,ccontains,ceq,cge,cgt,cin,cle
+Format-Custom	Microsoft.PowerShell.Commands.Utility	missing	0	0	
+Format-Default	System.Management.Automation	missing	0	0	
+Format-Hex	Microsoft.PowerShell.Commands.Utility	missing	0	0	
+Format-List	Microsoft.PowerShell.Commands.Utility	implemented	6	0	
+Format-Table	Microsoft.PowerShell.Commands.Utility	implemented	9	0	
+Format-Wide	Microsoft.PowerShell.Commands.Utility	missing	0	0	
+Get-Acl	Microsoft.PowerShell.Security	missing	0	0	
+Get-Alias	Microsoft.PowerShell.Commands.Utility	implemented	1	1	definition,exclude,scope
+Get-AuthenticodeSignature	Microsoft.PowerShell.Security	missing	0	0	
+Get-ChildItem	Microsoft.PowerShell.Commands.Management	implemented	11	5	
+Get-CimInstance	Microsoft.Management.Infrastructure.CimCmdlets	implemented	5	4	cimsession,computername,inputobject,keyonly,operationtimeoutsec,query,querydialect,resourceuri
+Get-CimSession	Microsoft.Management.Infrastructure.CimCmdlets	missing	0	0	
+Get-Clipboard	Microsoft.PowerShell.Commands.Management	implemented	2	1	delimiter
+Get-CmsMessage	Microsoft.PowerShell.Security	missing	0	0	
+Get-Command	System.Management.Automation	implemented	1	1	all,argumentlist,commandtype,excludemodule,fullyqualifiedmodule,fuzzyminimumdistance,listimported,module
+Get-ComputerInfo	Microsoft.PowerShell.Commands.Management	missing	0	0	
+Get-Content	Microsoft.PowerShell.Commands.Management	implemented	9	2	readcount
+Get-Counter	Microsoft.PowerShell.Commands.Diagnostics	missing	0	0	
+Get-Credential	Microsoft.PowerShell.Security	missing	0	0	
+Get-Culture	Microsoft.PowerShell.Commands.Utility	missing	0	0	
+Get-Date	Microsoft.PowerShell.Commands.Utility	implemented	12	12	displayhint
+Get-Error	Microsoft.PowerShell.Commands.Utility	missing	0	0	
+Get-Event	Microsoft.PowerShell.Commands.Utility	missing	0	0	
+Get-EventSubscriber	Microsoft.PowerShell.Commands.Utility	missing	0	0	
+Get-ExecutionPolicy	Microsoft.PowerShell.Security	missing	0	0	
+Get-ExperimentalFeature	System.Management.Automation	missing	0	0	
+Get-FileHash	Microsoft.PowerShell.Commands.Utility	implemented	3	2	inputstream
+Get-FormatData	Microsoft.PowerShell.Commands.Utility	missing	0	0	
+Get-Help	System.Management.Automation	missing	0	0	
+Get-History	System.Management.Automation	missing	0	0	
+Get-Host	Microsoft.PowerShell.Commands.Utility	missing	0	0	
+Get-HotFix	Microsoft.PowerShell.Commands.Management	missing	0	0	
+Get-Item	Microsoft.PowerShell.Commands.Management	implemented	3	2	container,credential,description,destination,itemtype,literalname,name,newname
+Get-ItemProperty	Microsoft.PowerShell.Commands.Management	implemented	5	3	
+Get-ItemPropertyValue	Microsoft.PowerShell.Commands.Management	implemented	5	3	
+Get-Job	System.Management.Automation	missing	0	0	
+Get-Location	Microsoft.PowerShell.Commands.Management	implemented	0	0	container,credential,description,destination,itemtype,literalname,literalpath,name
+Get-MarkdownOption	Microsoft.PowerShell.Commands.Utility	missing	0	0	
+Get-Member	Microsoft.PowerShell.Commands.Utility	implemented	6	6	
+Get-Module	System.Management.Automation	missing	0	0	
+Get-Noun	Microsoft.Management.Infrastructure.CimCmdlets	missing	0	0	
+Get-PfxCertificate	Microsoft.PowerShell.Security	missing	0	0	
+Get-Process	Microsoft.PowerShell.Commands.Management	implemented	2	2	any,argumentlist,credential,environment,filepath,fileversioninfo,force,includeusername
+Get-PSBreakpoint	Microsoft.PowerShell.Commands.Utility	missing	0	0	
+Get-PSCallStack	Microsoft.PowerShell.Commands.Utility	missing	0	0	
+Get-PSDrive	Microsoft.PowerShell.Commands.Management	implemented	3	3	container,credential,description,destination,itemtype,literalname,literalpath,newname
+Get-PSHostProcessInfo	System.Management.Automation	missing	0	0	
+Get-PSProvider	Microsoft.PowerShell.Commands.Management	missing	0	0	
+Get-PSSession	System.Management.Automation	missing	0	0	
+Get-PSSessionCapability	System.Management.Automation	missing	0	0	
+Get-PSSessionConfigurationNoun	System.Management.Automation	missing	0	0	
+Get-PSSubsystem	System.Management.Automation	missing	0	0	
+Get-Random	Microsoft.PowerShell.Commands.Utility	missing	0	0	
+Get-Runspace	Microsoft.PowerShell.Commands.Utility	missing	0	0	
+Get-RunspaceDebug	Microsoft.PowerShell.Commands.Utility	missing	0	0	
+Get-SecureRandom	Microsoft.PowerShell.Commands.Utility	missing	0	0	
+Get-Service	Microsoft.PowerShell.Commands.Management	missing	0	0	
+Get-TimeZone	Microsoft.PowerShell.Commands.Management	missing	0	0	
+Get-TraceSource	Microsoft.PowerShell.Commands.Utility	missing	0	0	
+Get-TypeData	Microsoft.PowerShell.Commands.Utility	missing	0	0	
+Get-UICulture	Microsoft.PowerShell.Commands.Utility	missing	0	0	
+Get-Unique	Microsoft.PowerShell.Commands.Utility	implemented	4	3	caseinsensitive
+Get-Uptime	Microsoft.PowerShell.Commands.Utility	missing	0	0	
+Get-Variable	Microsoft.PowerShell.Commands.Utility	implemented	5	5	append,description,force,option,passthru,value,visibility
+Get-Verb	Microsoft.PowerShell.Commands.Utility	missing	0	0	
+Get-WinEvent	Microsoft.PowerShell.Commands.Diagnostics	missing	0	0	
+Get-WSManCredSSP	Microsoft.WSMan.Management	missing	0	0	
+Get-WSManInstance	Microsoft.WSMan.Management	missing	0	0	
+Group-Object	Microsoft.PowerShell.Commands.Utility	implemented	4	2	asstring
+Import-Alias	Microsoft.PowerShell.Commands.Utility	missing	0	0	
+Import-Clixml	Microsoft.PowerShell.Commands.Utility	missing	0	0	
+Import-Csv	Microsoft.PowerShell.Commands.Utility	missing	0	0	
+Import-LocalizedData	Microsoft.PowerShell.Commands.Utility	missing	0	0	
+Import-Module	System.Management.Automation	missing	0	0	
+Import-PowerShellDataFile	Microsoft.PowerShell.Commands.Utility	missing	0	0	
+Import-PSSession	Microsoft.PowerShell.Commands.Utility	missing	0	0	
+Invoke-CimMethod	Microsoft.Management.Infrastructure.CimCmdlets	missing	0	0	
+Invoke-Command	System.Management.Automation	missing	0	0	
+Invoke-Expression	Microsoft.PowerShell.Commands.Utility	implemented	1	1	
+Invoke-History	System.Management.Automation	missing	0	0	
+Invoke-Item	Microsoft.PowerShell.Commands.Management	missing	0	0	
+Invoke-RestMethod	Microsoft.PowerShell.Commands.Utility	implemented	18	0	followrellink,maximumfollowrellink,responseheadersvariable,statuscodevariable
+Invoke-WebRequest	Microsoft.PowerShell.Commands.Utility	implemented	18	0	
+Invoke-WSManAction	Microsoft.WSMan.Management	missing	0	0	
+Join-Path	Microsoft.PowerShell.Commands.Management	implemented	3	3	extension,resolve
+Join-String	Microsoft.PowerShell.Commands.Utility	implemented	6	6	formatstring,inputobject,useculture
+Measure-Command	Microsoft.PowerShell.Commands.Utility	implemented	1	1	inputobject
+Measure-Object	Microsoft.PowerShell.Commands.Utility	implemented	8	8	allstats,ignorewhitespace,inputobject,standarddeviation
+Move-Item	Microsoft.PowerShell.Commands.Management	implemented	4	3	container,credential,description,itemtype,literalname,name,newname,passthru
+Move-ItemProperty	Microsoft.PowerShell.Commands.Management	missing	0	0	
+New-Alias	Microsoft.PowerShell.Commands.Utility	missing	0	0	
+New-CimInstance	Microsoft.Management.Infrastructure.CimCmdlets	missing	0	0	
+New-CimSession	Microsoft.Management.Infrastructure.CimCmdlets	missing	0	0	
+New-CimSessionOption	Microsoft.Management.Infrastructure.CimCmdlets	missing	0	0	
+New-Event	Microsoft.PowerShell.Commands.Utility	missing	0	0	
+New-FileCatalog	Microsoft.PowerShell.Security	missing	0	0	
+New-Guid	Microsoft.PowerShell.Commands.Utility	implemented	0	0	empty,inputobject
+New-Item	Microsoft.PowerShell.Commands.Management	implemented	6	4	container,credential,description,destination,literalname,literalpath,newname,passthru
+New-ItemProperty	Microsoft.PowerShell.Commands.Management	missing	0	0	
+New-Module	System.Management.Automation	missing	0	0	
+New-ModuleManifest	System.Management.Automation	missing	0	0	
+New-Object	Microsoft.PowerShell.Commands.Utility	implemented	4	4	strict
+New-PSDrive	Microsoft.PowerShell.Commands.Management	missing	0	0	
+New-PSRoleCapabilityFile	System.Management.Automation	missing	0	0	
+New-PSSession	System.Management.Automation	missing	0	0	
+New-PSSessionConfigurationFile	System.Management.Automation	missing	0	0	
+New-PSSessionOption	System.Management.Automation	missing	0	0	
+New-PSTransportOption	System.Management.Automation	missing	0	0	
+New-Service	Microsoft.PowerShell.Commands.Management	missing	0	0	
+New-TemporaryDirectory	Microsoft.PowerShell.Commands.Utility	missing	0	0	
+New-TemporaryFile	Microsoft.PowerShell.Commands.Utility	missing	0	0	
+New-TimeSpan	Microsoft.PowerShell.Commands.Utility	missing	0	0	
+New-Variable	Microsoft.PowerShell.Commands.Utility	missing	0	0	
+New-WinEvent	Microsoft.PowerShell.Commands.Diagnostics	missing	0	0	
+New-WSManInstance	Microsoft.WSMan.Management	missing	0	0	
+New-WSManSessionOption	Microsoft.WSMan.Management	missing	0	0	
+Out-Default	System.Management.Automation	missing	0	0	
+Out-File	Microsoft.PowerShell.Commands.Utility	implemented	10	8	
+Out-GridView	Microsoft.PowerShell.Commands.Utility	missing	0	0	
+Out-Host	System.Management.Automation	missing	0	0	
+Out-LineOutput	System.Management.Automation	missing	0	0	
+Out-Null	System.Management.Automation	implemented	0	0	inputobject,paging,transcript
+Out-Printer	Microsoft.PowerShell.Commands.Utility	missing	0	0	
+Out-String	Microsoft.PowerShell.Commands.Utility	implemented	1	1	nonewline,width
+Pop-Location	Microsoft.PowerShell.Commands.Management	implemented	0	0	container,credential,description,destination,itemtype,literalname,literalpath,name
+Protect-CmsMessage	Microsoft.PowerShell.Security	missing	0	0	
+Push-Location	Microsoft.PowerShell.Commands.Management	implemented	2	2	container,credential,description,destination,itemtype,literalname,name,newname
+Read-Host	Microsoft.PowerShell.Commands.Utility	missing	0	0	
+Receive-Job	System.Management.Automation	missing	0	0	
+Receive-PSSession	System.Management.Automation	missing	0	0	
+Register-ArgumentCompleter	System.Management.Automation	missing	0	0	
+Register-CimIndicationEvent	Microsoft.Management.Infrastructure.CimCmdlets	missing	0	0	
+Register-EngineEvent	Microsoft.PowerShell.Commands.Utility	missing	0	0	
+Register-ObjectEvent	Microsoft.PowerShell.Commands.Utility	missing	0	0	
+Register-PSSessionConfigurationNoun	System.Management.Automation	missing	0	0	
+Remove-Alias	Microsoft.PowerShell.Commands.Utility	missing	0	0	
+Remove-CimInstance	Microsoft.Management.Infrastructure.CimCmdlets	missing	0	0	
+Remove-CimSession	Microsoft.Management.Infrastructure.CimCmdlets	missing	0	0	
+Remove-Event	Microsoft.PowerShell.Commands.Utility	missing	0	0	
+Remove-Item	Microsoft.PowerShell.Commands.Management	implemented	4	3	container,credential,description,destination,itemtype,literalname,name,newname
+Remove-ItemProperty	Microsoft.PowerShell.Commands.Management	missing	0	0	
+Remove-Job	System.Management.Automation	missing	0	0	
+Remove-Module	System.Management.Automation	missing	0	0	
+Remove-PSBreakpoint	Microsoft.PowerShell.Commands.Utility	missing	0	0	
+Remove-PSDrive	Microsoft.PowerShell.Commands.Management	missing	0	0	
+Remove-PSSession	System.Management.Automation	missing	0	0	
+Remove-Service	Microsoft.PowerShell.Commands.Management	missing	0	0	
+Remove-TypeData	Microsoft.PowerShell.Commands.Utility	missing	0	0	
+Remove-Variable	Microsoft.PowerShell.Commands.Utility	implemented	5	5	append,description,option,passthru,value,valueonly,visibility
+Remove-WSManInstance	Microsoft.WSMan.Management	missing	0	0	
+Rename-Computer	Microsoft.PowerShell.Commands.Management	missing	0	0	
+Rename-Item	Microsoft.PowerShell.Commands.Management	implemented	4	3	container,credential,description,destination,itemtype,literalname,name,passthru
+Rename-ItemProperty	Microsoft.PowerShell.Commands.Management	missing	0	0	
+Resolve-Path	Microsoft.PowerShell.Commands.Management	implemented	5	4	
+Restart-Computer	Microsoft.PowerShell.Commands.Management	missing	0	0	
+Restart-Service	Microsoft.PowerShell.Commands.Management	missing	0	0	
+Resume-Service	Microsoft.PowerShell.Commands.Management	missing	0	0	
+Save-Help	System.Management.Automation	missing	0	0	
+Select-Object	Microsoft.PowerShell.Commands.Utility	implemented	7	7	caseinsensitive,excludeproperty,index,inputobject,skipindex,wait
+Select-String	Microsoft.PowerShell.Commands.Utility	implemented	9	8	allmatches,culture,encoding,exclude,include,inputobject,noemphasis,raw
+Select-Xml	Microsoft.PowerShell.Commands.Utility	missing	0	0	
+Send-MailMessage	Microsoft.PowerShell.Commands.Utility	missing	0	0	
+Set-Acl	Microsoft.PowerShell.Security	missing	0	0	
+Set-Alias	Microsoft.PowerShell.Commands.Utility	missing	0	0	
+Set-AuthenticodeSignature	Microsoft.PowerShell.Security	missing	0	0	
+Set-CimInstance	Microsoft.Management.Infrastructure.CimCmdlets	missing	0	0	
+Set-Clipboard	Microsoft.PowerShell.Commands.Management	implemented	3	2	asosc52
+Set-Content	Microsoft.PowerShell.Commands.Management	implemented	5	0	
+Set-Date	Microsoft.PowerShell.Commands.Utility	missing	0	0	
+Set-ExecutionPolicy	Microsoft.PowerShell.Security	missing	0	0	
+Set-Item	Microsoft.PowerShell.Commands.Management	missing	0	0	
+Set-ItemProperty	Microsoft.PowerShell.Commands.Management	missing	0	0	
+Set-Location	Microsoft.PowerShell.Commands.Management	implemented	2	2	container,credential,description,destination,itemtype,literalname,name,newname
+Set-MarkdownOption	Microsoft.PowerShell.Commands.Utility	missing	0	0	
+Set-PSBreakpoint	Microsoft.PowerShell.Commands.Utility	missing	0	0	
+Set-PSDebug	System.Management.Automation	missing	0	0	
+Set-PSSessionConfigurationNoun	System.Management.Automation	missing	0	0	
+Set-Service	Microsoft.PowerShell.Commands.Management	missing	0	0	
+Set-StrictMode	System.Management.Automation	implemented	2	2	argumentlist,asjob,begin,ccontains,ceq,cge,cgt,cin
+Set-TimeZone	Microsoft.PowerShell.Commands.Management	missing	0	0	
+Set-TraceSource	Microsoft.PowerShell.Commands.Utility	missing	0	0	
+Set-Variable	Microsoft.PowerShell.Commands.Utility	implemented	7	7	append,exclude,include,valueonly,visibility
+Set-WSManInstance	Microsoft.WSMan.Management	missing	0	0	
+Set-WSManQuickConfig	Microsoft.WSMan.Management	missing	0	0	
+Show-Command	Microsoft.PowerShell.Commands.Utility	missing	0	0	
+Show-Markdown	Microsoft.PowerShell.Commands.Utility	missing	0	0	
+Sort-Object	Microsoft.PowerShell.Commands.Utility	implemented	4	2	bottom,stable,top
+Split-Path	Microsoft.PowerShell.Commands.Management	implemented	7	7	isabsolute,qualifier,resolve
+Start-Job	System.Management.Automation	missing	0	0	
+Start-Process	Microsoft.PowerShell.Commands.Management	implemented	12	10	any,credential,environment,fileversioninfo,force,id,includeusername,loaduserprofile
+Start-Service	Microsoft.PowerShell.Commands.Management	missing	0	0	
+Start-Sleep	Microsoft.PowerShell.Commands.Utility	implemented	4	2	duration
+Start-Transcript	Microsoft.PowerShell.ConsoleHost	missing	0	0	
+Stop-Computer	Microsoft.PowerShell.Commands.Management	missing	0	0	
+Stop-Job	System.Management.Automation	missing	0	0	
+Stop-Process	Microsoft.PowerShell.Commands.Management	implemented	5	4	any,argumentlist,credential,environment,filepath,fileversioninfo,includeusername,loaduserprofile
+Stop-Service	Microsoft.PowerShell.Commands.Management	missing	0	0	
+Stop-Transcript	Microsoft.PowerShell.ConsoleHost	missing	0	0	
+Suspend-Service	Microsoft.PowerShell.Commands.Management	missing	0	0	
+Switch-Process	System.Management.Automation	missing	0	0	
+Tee-Object	Microsoft.PowerShell.Commands.Utility	implemented	4	4	encoding,inputobject
+Test-Connection	Microsoft.PowerShell.Commands.Management	missing	0	0	
+Test-FileCatalog	Microsoft.PowerShell.Security	missing	0	0	
+Test-Json	Microsoft.PowerShell.Commands.Utility	missing	0	0	
+Test-ModuleManifest	System.Management.Automation	missing	0	0	
+Test-Path	Microsoft.PowerShell.Commands.Management	implemented	3	3	isvalid
+Test-PSSessionConfigurationFile	System.Management.Automation	missing	0	0	
+Test-WSMan	Microsoft.WSMan.Management	missing	0	0	
+Throw-Error	Microsoft.PowerShell.Commands.Utility	missing	0	0	
+Trace-Command	Microsoft.PowerShell.Commands.Utility	missing	0	0	
+Unblock-File	Microsoft.PowerShell.Commands.Utility	missing	0	0	
+Unprotect-CmsMessage	Microsoft.PowerShell.Security	missing	0	0	
+Unregister-Event	Microsoft.PowerShell.Commands.Utility	missing	0	0	
+Unregister-PSSessionConfigurationNoun	System.Management.Automation	missing	0	0	
+Update-FormatData	Microsoft.PowerShell.Commands.Utility	missing	0	0	
+Update-Help	System.Management.Automation	missing	0	0	
+Update-List	Microsoft.PowerShell.Commands.Utility	missing	0	0	
+Update-TypeData	Microsoft.PowerShell.Commands.Utility	missing	0	0	
+Wait-Debugger	Microsoft.PowerShell.Commands.Utility	missing	0	0	
+Wait-Event	Microsoft.PowerShell.Commands.Utility	missing	0	0	
+Wait-Job	System.Management.Automation	missing	0	0	
+Wait-Process	Microsoft.PowerShell.Commands.Management	missing	0	0	
+Where-Object	System.Management.Automation	implemented	33	31	argumentlist,asjob,begin,end,inputobject,is,isnot,membername
+Write-Debug	Microsoft.PowerShell.Commands.Utility	implemented	1	1	category,categoryactivity,categoryreason,categorytargetname,categorytargettype,errorid,errorrecord,exception
+Write-Error	Microsoft.PowerShell.Commands.Utility	implemented	5	5	categoryactivity,categoryreason,categorytargetname,categorytargettype,errorrecord,exception,messagedata,tags
+Write-Host	Microsoft.PowerShell.Commands.Utility	implemented	5	3	
+Write-Information	Microsoft.PowerShell.Commands.Utility	implemented	2	2	category,categoryactivity,categoryreason,categorytargetname,categorytargettype,errorid,errorrecord,exception
+Write-Output	Microsoft.PowerShell.Commands.Utility	implemented	2	2	
+Write-Progress	Microsoft.PowerShell.Commands.Utility	missing	0	0	
+Write-Verbose	Microsoft.PowerShell.Commands.Utility	implemented	1	1	category,categoryactivity,categoryreason,categorytargetname,categorytargettype,errorid,errorrecord,exception
+Write-Warning	Microsoft.PowerShell.Commands.Utility	implemented	1	1	category,categoryactivity,categoryreason,categorytargetname,categorytargettype,errorid,errorrecord,exception
+Compress-Archive	Microsoft.PowerShell.Archive	extra	7	0	
+Expand-Archive	Microsoft.PowerShell.Archive	extra	5	0	
+Get-NetTCPConnection	NetTCPIP	extra	6	0	
+refreshenv	pwsh-rs	extra	2	0	
+Resolve-DnsName	DnsClient	extra	6	0	
+Test-NetConnection	NetTCPIP	extra	4	0	

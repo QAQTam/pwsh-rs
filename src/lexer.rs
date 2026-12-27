@@ -45,6 +45,8 @@ pub enum Token {
     QuestionQuestion,       // ??
     Colon,                  // :
     ColonColon,             // ::
+    /// Verbatim argument tail after `--%` stop-parsing marker.
+    Verbatim(String),
     Redir {
         stream: RedirStream,
         append: bool,
@@ -133,8 +135,11 @@ pub fn tokenize(input: &str) -> LexOutcome {
             continue;
         }
 
-        // Here-strings @" ... "@ and @' ... '@
-        if ch == '@' && i + 1 < chars.len() && matches!(chars[i + 1], '"' | '\'') {
+        // Here-strings @" ... "@ and @' ... '@ (supporting Unicode smart quotes)
+        if ch == '@'
+            && i + 1 < chars.len()
+            && (is_double_quote(chars[i + 1]) || is_single_quote(chars[i + 1]))
+        {
             let spaced = saw_space;
             saw_space = false;
             match lex_here_string(&chars, i) {
@@ -255,6 +260,53 @@ pub fn tokenize(input: &str) -> LexOutcome {
         if let Some((tok, next_i)) = try_lex_redirection(&chars, i) {
             tokens.push(SpannedToken { kind: tok, spaced });
             i = next_i;
+            continue;
+        }
+
+        // Stop-parsing token `--%` (reads verbatim until newline or unquoted `|` / `&&`)
+        if spaced
+            && i + 2 < chars.len()
+            && is_dash(chars[i])
+            && is_dash(chars[i + 1])
+            && chars[i + 2] == '%'
+            && (i + 3 >= chars.len()
+                || matches!(chars[i + 3], ' ' | '\t' | '\r' | '\n'))
+        {
+            i += 3;
+            while i < chars.len() && matches!(chars[i], ' ' | '\t') {
+                i += 1;
+            }
+            let start = i;
+            let mut in_quotes = false;
+            while i < chars.len() {
+                let c = chars[i];
+                if c == '\r' || c == '\n' {
+                    break;
+                }
+                if is_double_quote(c) {
+                    in_quotes = !in_quotes;
+                    i += 1;
+                    continue;
+                }
+                if !in_quotes
+                    && (c == '|'
+                        || (c == '&' && i + 1 < chars.len() && chars[i + 1] == '&'))
+                {
+                    break;
+                }
+                i += 1;
+            }
+            let mut end = i;
+            while end > start && matches!(chars[end - 1], ' ' | '\t') {
+                end -= 1;
+            }
+            if end > start {
+                let raw: String = chars[start..end].iter().collect();
+                tokens.push(SpannedToken {
+                    kind: Token::Verbatim(raw),
+                    spaced,
+                });
+            }
             continue;
         }
 
@@ -534,14 +586,26 @@ fn try_lex_redirection(chars: &[char], i: usize) -> Option<(Token, usize)> {
     None
 }
 
+fn is_single_quote(ch: char) -> bool {
+    matches!(ch, '\'' | '\u{2018}' | '\u{2019}' | '\u{201a}' | '\u{201b}')
+}
+
+fn is_double_quote(ch: char) -> bool {
+    matches!(ch, '"' | '\u{201c}' | '\u{201d}' | '\u{201e}')
+}
+
+fn is_dash(ch: char) -> bool {
+    matches!(ch, '-' | '\u{2013}' | '\u{2014}' | '\u{2015}')
+}
+
 fn lex_word(chars: &[char], mut i: usize, in_hashtable: bool) -> Result<(Word, usize), String> {
-    // Single-quoted literal string
-    if chars[i] == '\'' {
+    // Single-quoted literal string (including Unicode smart single quotes per CharTraits.cs)
+    if is_single_quote(chars[i]) {
         i += 1;
         let mut buf = String::new();
         while i < chars.len() {
-            if chars[i] == '\'' {
-                if i + 1 < chars.len() && chars[i + 1] == '\'' {
+            if is_single_quote(chars[i]) {
+                if i + 1 < chars.len() && is_single_quote(chars[i + 1]) {
                     buf.push('\'');
                     i += 2;
                 } else {
@@ -563,15 +627,15 @@ fn lex_word(chars: &[char], mut i: usize, in_hashtable: bool) -> Result<(Word, u
         return Err("unterminated single-quoted string".into());
     }
 
-    // Double-quoted expandable string (supports $var, $env:VAR, and $(subexpr)!)
-    if chars[i] == '"' {
+    // Double-quoted expandable string (supports $var, $env:VAR, $(subexpr), and smart double quotes!)
+    if is_double_quote(chars[i]) {
         i += 1;
         let mut parts = Vec::new();
         let mut buf = String::new();
         while i < chars.len() {
             let ch = chars[i];
-            if ch == '"' {
-                if i + 1 < chars.len() && chars[i + 1] == '"' {
+            if is_double_quote(ch) {
+                if i + 1 < chars.len() && is_double_quote(chars[i + 1]) {
                     buf.push('"');
                     i += 2;
                 } else {
@@ -686,6 +750,7 @@ fn lex_word(chars: &[char], mut i: usize, in_hashtable: bool) -> Result<(Word, u
     // General bare word (command names, file paths like `sub\note.txt`, flags like `-PathType`, `cmd.exe`, `/d`)
     let mut parts = Vec::new();
     let mut buf = String::new();
+    let word_start = i;
 
     while i < chars.len() {
         let ch = chars[i];
@@ -698,6 +763,14 @@ fn lex_word(chars: &[char], mut i: usize, in_hashtable: bool) -> Result<(Word, u
         // Stop before '=' inside hashtable literals so `@{Name='Alice';Age=30}` lexes cleanly!
         if in_hashtable && ch == '=' {
             break;
+        }
+        // Normalize leading Unicode dashes (– / — / ―) on unquoted flags/switches (CharTraits.cs)
+        if (i == word_start || (i == word_start + 1 && is_dash(chars[word_start])))
+            && is_dash(ch)
+        {
+            buf.push('-');
+            i += 1;
+            continue;
         }
         if ch == '`' && i + 1 < chars.len() {
             buf.push(decode_backtick_escape(chars[i + 1]));
@@ -897,8 +970,7 @@ fn decode_backtick_escape(ch: char) -> char {
 
 /// Lex PowerShell here-strings: `@'\n...\n'@` (verbatim) and `@"\n...\n"@` (expandable).
 fn lex_here_string(chars: &[char], start: usize) -> Result<(Word, usize), String> {
-    let quote = chars[start + 1];
-    let single = quote == '\'';
+    let single = is_single_quote(chars[start + 1]);
     let mut i = start + 2;
 
     // Only horizontal whitespace allowed before the opening newline
@@ -913,13 +985,18 @@ fn lex_here_string(chars: &[char], start: usize) -> Result<(Word, usize), String
         return Err("invalid here-string header".into());
     }
 
-    // Collect body lines until a line starting at column 0 with `quote` + `@`
+    // Collect body lines until a line starting at column 0 with matching quote + `@`
     let mut body_chars: Vec<char> = Vec::new();
     let mut at_line_start = true;
     let mut closed = false;
 
     while i < chars.len() {
-        if at_line_start && chars[i] == quote && i + 1 < chars.len() && chars[i + 1] == '@' {
+        let closing_quote = if single {
+            is_single_quote(chars[i])
+        } else {
+            is_double_quote(chars[i])
+        };
+        if at_line_start && closing_quote && i + 1 < chars.len() && chars[i + 1] == '@' {
             // Strip the single trailing newline immediately preceding the closing `'@` / `"@`
             if body_chars.last() == Some(&'\n') {
                 body_chars.pop();

@@ -100,7 +100,7 @@ fn build_match_value(text: &str, caps: Option<regex::Captures<'_>>) -> Value {
     };
     let m0 = caps.get(0).unwrap();
     let val_str = m0.as_str().to_string();
-    let char_index = text[..m0.start()].chars().count() as i64;
+    let char_index = text.get(..m0.start()).unwrap_or_default().chars().count() as i64;
     let char_len = val_str.encode_utf16().count() as i64;
     let groups: Vec<Value> = (0..caps.len())
         .map(|i| {

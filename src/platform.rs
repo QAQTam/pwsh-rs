@@ -6,12 +6,16 @@ use std::time::SystemTime;
 pub fn init_console() {
     use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
     use windows_sys::Win32::System::Console::{
-        ENABLE_VIRTUAL_TERMINAL_PROCESSING, GetConsoleMode, GetConsoleOutputCP, GetStdHandle,
-        STD_ERROR_HANDLE, STD_OUTPUT_HANDLE, SetConsoleMode, SetConsoleOutputCP,
+        ENABLE_VIRTUAL_TERMINAL_PROCESSING, GetConsoleCP, GetConsoleMode, GetConsoleOutputCP,
+        GetStdHandle, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE, SetConsoleCP, SetConsoleMode,
+        SetConsoleOutputCP,
     };
 
     unsafe {
-        // Ensure UTF-8 console output codepage when attached to a console (65001 = CP_UTF8).
+        // Ensure UTF-8 console input & output codepages when attached to a console (65001 = CP_UTF8).
+        if GetConsoleCP() != 0 {
+            let _ = SetConsoleCP(65001);
+        }
         if GetConsoleOutputCP() != 0 {
             let _ = SetConsoleOutputCP(65001);
         }
@@ -559,32 +563,26 @@ fn read_reg_env_key(
     Ok(entries)
 }
 
-#[cfg(windows)]
-fn expand_percent_vars(
+pub fn expand_percent_vars(
     input: &str,
     lookup: &std::collections::HashMap<String, String>,
 ) -> String {
     let mut out = String::with_capacity(input.len());
-    let bytes = input.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            if let Some(rel_end) = input[i + 1..].find('%') {
-                let end = i + 1 + rel_end;
-                let var_name = &input[i + 1..end];
-                if !var_name.is_empty() {
-                    if let Some(val) = lookup.get(&var_name.to_ascii_uppercase()) {
-                        out.push_str(val);
-                        i = end + 1;
-                        continue;
-                    }
-                }
-            }
+    let mut rest = input;
+    while let Some((before, after_open)) = rest.split_once('%') {
+        out.push_str(before);
+        if let Some((var_name, after_close)) = after_open.split_once('%')
+            && !var_name.is_empty()
+            && let Some(val) = lookup.get(&var_name.to_ascii_uppercase())
+        {
+            out.push_str(val);
+            rest = after_close;
+            continue;
         }
-        let ch = input[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
+        out.push('%');
+        rest = after_open;
     }
+    out.push_str(rest);
     out
 }
 

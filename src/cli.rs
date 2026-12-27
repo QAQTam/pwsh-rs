@@ -5,6 +5,12 @@ use base64::Engine;
 
 use crate::telemetry::StatsOptions;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InventoryFormat {
+    Tsv,
+    Json,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CliAction {
     Command(String),
@@ -12,6 +18,7 @@ pub enum CliAction {
     Interactive,
     Version,
     Stats(StatsOptions),
+    Inventory(InventoryFormat),
     Fallback(String),
 }
 
@@ -49,6 +56,30 @@ pub fn parse_args(args: &[String]) -> Result<ParsedCli, String> {
     let mut working_directory = None;
 
     let mut i = 0;
+    // Handle `pwsh-rs --inventory [--json|--tsv]`
+    if args
+        .first()
+        .is_some_and(|a| a.eq_ignore_ascii_case("--inventory"))
+    {
+        let mut fmt = InventoryFormat::Tsv;
+        for opt in &args[1..] {
+            match opt.to_ascii_lowercase().as_str() {
+                "--json" => fmt = InventoryFormat::Json,
+                "--tsv" => fmt = InventoryFormat::Tsv,
+                other => return Err(format!("unknown --inventory option '{}'", other)),
+            }
+        }
+        return Ok(ParsedCli {
+            no_profile: true,
+            non_interactive: true,
+            no_logo: true,
+            no_exit: false,
+            login: false,
+            working_directory: None,
+            action: CliAction::Inventory(fmt),
+        });
+    }
+
     // Handle `pwsh-rs --stats [--failures] [--reset] [--export-toml] [--limit N] [--log PATH]`
     if args.first().is_some_and(|a| a.eq_ignore_ascii_case("--stats")) {
         let mut opts = StatsOptions {

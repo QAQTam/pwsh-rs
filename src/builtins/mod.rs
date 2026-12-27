@@ -5,6 +5,7 @@ pub mod core;
 pub mod format;
 pub mod fs;
 pub mod json;
+pub mod metadata;
 pub mod pipeline;
 pub mod registry;
 pub mod search;
@@ -192,104 +193,10 @@ pub enum BuiltinKind {
     GetCimInstance,
 }
 
-/// Resolve built-in name or standard PowerShell alias (case-insensitive).
+/// Resolve built-in name or standard PowerShell alias (case-insensitive)
+/// via the single-source `metadata::CMDLET_SPECS` registry.
 pub fn resolve_builtin(name: &str) -> Option<BuiltinKind> {
-    match name.to_ascii_lowercase().as_str() {
-        // Core
-        "write-output" | "echo" | "write" => Some(BuiltinKind::WriteOutput),
-        "write-host" => Some(BuiltinKind::WriteHost),
-        "write-warning" => Some(BuiltinKind::WriteWarning),
-        "write-error" => Some(BuiltinKind::WriteError),
-        "write-verbose" => Some(BuiltinKind::WriteVerbose),
-        "write-debug" => Some(BuiltinKind::WriteDebug),
-        "write-information" => Some(BuiltinKind::WriteInformation),
-        "out-null" => Some(BuiltinKind::OutNull),
-        "out-string" => Some(BuiltinKind::OutString),
-        "join-string" => Some(BuiltinKind::JoinString),
-        "refreshenv" | "update-environment" => Some(BuiltinKind::RefreshEnv),
-        "get-command" | "gcm" => Some(BuiltinKind::GetCommand),
-        "get-alias" | "gal" => Some(BuiltinKind::GetAlias),
-        "new-guid" => Some(BuiltinKind::NewGuid),
-        "invoke-expression" | "iex" => Some(BuiltinKind::InvokeExpression),
-        // Content
-        "get-content" | "cat" | "gc" | "type" => Some(BuiltinKind::GetContent),
-        "set-content" | "sc" => Some(BuiltinKind::SetContent),
-        "add-content" | "ac" => Some(BuiltinKind::AddContent),
-        "clear-content" | "clc" => Some(BuiltinKind::ClearContent),
-        "out-file" => Some(BuiltinKind::OutFile),
-        // Location
-        "get-location" | "pwd" | "gl" => Some(BuiltinKind::GetLocation),
-        "set-location" | "cd" | "chdir" | "sl" => Some(BuiltinKind::SetLocation),
-        "push-location" | "pushd" => Some(BuiltinKind::PushLocation),
-        "pop-location" | "popd" => Some(BuiltinKind::PopLocation),
-        // Paths
-        "test-path" => Some(BuiltinKind::TestPath),
-        "join-path" => Some(BuiltinKind::JoinPath),
-        "split-path" => Some(BuiltinKind::SplitPath),
-        "resolve-path" | "rvpa" => Some(BuiltinKind::ResolvePath),
-        // Filesystem items
-        "get-childitem" | "ls" | "dir" | "gci" => Some(BuiltinKind::GetChildItem),
-        "get-item" | "gi" => Some(BuiltinKind::GetItem),
-        "new-item" | "ni" | "mkdir" | "md" => Some(BuiltinKind::NewItem),
-        "remove-item" | "rm" | "ri" | "del" | "erase" | "rd" | "rmdir" => {
-            Some(BuiltinKind::RemoveItem)
-        }
-        "copy-item" | "cp" | "cpi" | "copy" => Some(BuiltinKind::CopyItem),
-        "move-item" | "mv" | "mi" | "move" => Some(BuiltinKind::MoveItem),
-        "rename-item" | "rni" | "ren" => Some(BuiltinKind::RenameItem),
-        // Search
-        "select-string" | "sls" => Some(BuiltinKind::SelectString),
-        // Tier 3 Pipeline
-        "where-object" | "where" | "?" => Some(BuiltinKind::WhereObject),
-        "foreach-object" | "foreach" | "%" => Some(BuiltinKind::ForEachObject),
-        "select-object" | "select" => Some(BuiltinKind::SelectObject),
-        "sort-object" | "sort" => Some(BuiltinKind::SortObject),
-        "measure-object" | "measure" => Some(BuiltinKind::MeasureObject),
-        // Tier 3 JSON
-        "convertfrom-json" => Some(BuiltinKind::ConvertFromJson),
-        "convertto-json" => Some(BuiltinKind::ConvertToJson),
-        // Tier 6 Modern Utility & Data
-        "get-date" => Some(BuiltinKind::GetDate),
-        "get-filehash" => Some(BuiltinKind::GetFileHash),
-        "start-sleep" | "sleep" => Some(BuiltinKind::StartSleep),
-        "measure-command" => Some(BuiltinKind::MeasureCommand),
-        "convertfrom-csv" => Some(BuiltinKind::ConvertFromCsv),
-        "convertto-csv" => Some(BuiltinKind::ConvertToCsv),
-        "group-object" | "group" => Some(BuiltinKind::GroupObject),
-        "tee-object" | "tee" => Some(BuiltinKind::TeeObject),
-        // System & Network (Batch 1)
-        "get-process" | "ps" | "gps" => Some(BuiltinKind::GetProcess),
-        "stop-process" | "kill" | "spps" => Some(BuiltinKind::StopProcess),
-        "get-nettcpconnection" => Some(BuiltinKind::GetNetTcpConnection),
-        "start-process" | "start" | "saps" => Some(BuiltinKind::StartProcess),
-        // Web, Clipboard & Archive (Batch 3 — no curl/wget aliases per PS 7 rules)
-        "invoke-restmethod" | "irm" => Some(BuiltinKind::InvokeRestMethod),
-        "invoke-webrequest" | "iwr" => Some(BuiltinKind::InvokeWebRequest),
-        "get-clipboard" | "gcb" => Some(BuiltinKind::GetClipboard),
-        "set-clipboard" | "scb" => Some(BuiltinKind::SetClipboard),
-        "compress-archive" => Some(BuiltinKind::CompressArchive),
-        "expand-archive" => Some(BuiltinKind::ExpandArchive),
-        // Format, Reflection, Variables, Registry & Net Diagnostics (Batch 4)
-        "format-table" | "ft" => Some(BuiltinKind::FormatTable),
-        "format-list" | "fl" => Some(BuiltinKind::FormatList),
-        "get-member" | "gm" => Some(BuiltinKind::GetMember),
-        "compare-object" | "diff" | "compare" => Some(BuiltinKind::CompareObject),
-        "get-unique" | "gu" => Some(BuiltinKind::GetUnique),
-        "get-variable" | "gv" => Some(BuiltinKind::GetVariable),
-        "set-variable" | "sv" => Some(BuiltinKind::SetVariable),
-        "remove-variable" | "rv" => Some(BuiltinKind::RemoveVariable),
-        "clear-variable" | "clv" => Some(BuiltinKind::ClearVariable),
-        "new-object" => Some(BuiltinKind::NewObject),
-        "test-netconnection" | "tnc" => Some(BuiltinKind::TestNetConnection),
-        "resolve-dnsname" => Some(BuiltinKind::ResolveDnsName),
-        "get-itemproperty" | "gp" => Some(BuiltinKind::GetItemProperty),
-        "get-itempropertyvalue" | "gpv" => Some(BuiltinKind::GetItemPropertyValue),
-        // QAQHarness compatibility (Batch 5)
-        "set-strictmode" => Some(BuiltinKind::SetStrictMode),
-        "get-psdrive" | "gdr" => Some(BuiltinKind::GetPSDrive),
-        "get-ciminstance" | "gcim" => Some(BuiltinKind::GetCimInstance),
-        _ => None,
-    }
+    metadata::resolve_spec(name).map(|s| s.kind)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -418,97 +325,15 @@ pub fn extract_common_eval_args(args: &[EvalArg]) -> Result<(Vec<EvalArg>, Commo
     Ok((cleaned, common))
 }
 
-/// Static preflight check using raw flag names extracted from AST arguments.
+/// Static preflight check using raw flag names validated against the single-source
+/// `metadata::CMDLET_SPECS` registry (eliminates preflight/metadata drift).
 pub fn preflight_builtin(
     kind: BuiltinKind,
     invoker_name: &str,
     raw_args: &[Option<String>],
 ) -> Result<(), String> {
     let stripped = strip_common_raw_flags(raw_args);
-    let raw_args = stripped.as_slice();
-    match kind {
-        BuiltinKind::WriteOutput
-        | BuiltinKind::WriteHost
-        | BuiltinKind::WriteWarning
-        | BuiltinKind::WriteError
-        | BuiltinKind::WriteVerbose
-        | BuiltinKind::WriteDebug
-        | BuiltinKind::WriteInformation
-        | BuiltinKind::OutNull
-        | BuiltinKind::OutString
-        | BuiltinKind::JoinString
-        | BuiltinKind::RefreshEnv
-        | BuiltinKind::GetCommand
-        | BuiltinKind::GetAlias
-        | BuiltinKind::NewGuid
-        | BuiltinKind::InvokeExpression
-        | BuiltinKind::SetStrictMode => core::preflight(kind, raw_args),
-        BuiltinKind::GetContent
-        | BuiltinKind::SetContent
-        | BuiltinKind::AddContent
-        | BuiltinKind::ClearContent
-        | BuiltinKind::OutFile => content::preflight(kind, raw_args),
-        BuiltinKind::GetLocation
-        | BuiltinKind::SetLocation
-        | BuiltinKind::PushLocation
-        | BuiltinKind::PopLocation
-        | BuiltinKind::TestPath
-        | BuiltinKind::JoinPath
-        | BuiltinKind::SplitPath
-        | BuiltinKind::ResolvePath
-        | BuiltinKind::GetChildItem
-        | BuiltinKind::GetItem
-        | BuiltinKind::NewItem
-        | BuiltinKind::RemoveItem
-        | BuiltinKind::CopyItem
-        | BuiltinKind::MoveItem
-        | BuiltinKind::RenameItem => fs::preflight(kind, invoker_name, raw_args),
-        BuiltinKind::SelectString => search::preflight(raw_args),
-        BuiltinKind::WhereObject
-        | BuiltinKind::ForEachObject
-        | BuiltinKind::SelectObject
-        | BuiltinKind::SortObject
-        | BuiltinKind::MeasureObject => pipeline::preflight(kind, raw_args),
-        BuiltinKind::ConvertFromJson | BuiltinKind::ConvertToJson => json::preflight(kind, raw_args),
-        BuiltinKind::GetDate
-        | BuiltinKind::GetFileHash
-        | BuiltinKind::StartSleep
-        | BuiltinKind::MeasureCommand
-        | BuiltinKind::ConvertFromCsv
-        | BuiltinKind::ConvertToCsv
-        | BuiltinKind::GroupObject
-        | BuiltinKind::TeeObject => utility::preflight(kind, raw_args),
-        BuiltinKind::GetProcess
-        | BuiltinKind::StopProcess
-        | BuiltinKind::GetNetTcpConnection
-        | BuiltinKind::TestNetConnection
-        | BuiltinKind::ResolveDnsName
-        | BuiltinKind::StartProcess
-        | BuiltinKind::GetPSDrive
-        | BuiltinKind::GetCimInstance => system::preflight(kind, raw_args),
-        BuiltinKind::InvokeRestMethod | BuiltinKind::InvokeWebRequest => {
-            web::preflight(kind, raw_args)
-        }
-        BuiltinKind::GetClipboard | BuiltinKind::SetClipboard => {
-            clipboard::preflight(kind, raw_args)
-        }
-        BuiltinKind::CompressArchive | BuiltinKind::ExpandArchive => {
-            archive::preflight(kind, raw_args)
-        }
-        BuiltinKind::FormatTable
-        | BuiltinKind::FormatList
-        | BuiltinKind::GetMember
-        | BuiltinKind::CompareObject
-        | BuiltinKind::GetUnique => format::preflight(kind, raw_args),
-        BuiltinKind::GetItemProperty | BuiltinKind::GetItemPropertyValue => {
-            registry::preflight(kind, raw_args)
-        }
-        BuiltinKind::GetVariable
-        | BuiltinKind::SetVariable
-        | BuiltinKind::RemoveVariable
-        | BuiltinKind::ClearVariable
-        | BuiltinKind::NewObject => Ok(()),
-    }
+    metadata::spec_for(kind).validate_raw_args(invoker_name, &stripped)
 }
 
 pub fn run_builtin(

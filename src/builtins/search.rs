@@ -11,36 +11,6 @@ use super::{
     wildcard_match,
 };
 
-pub fn preflight(raw_args: &[Option<String>]) -> Result<(), String> {
-    let mut i = 0;
-    while i < raw_args.len() {
-        if let Some(a) = &raw_args[i] {
-            if a.starts_with('-') {
-                if is_param(
-                    a,
-                    &[
-                        "-casesensitive",
-                        "-simplematch",
-                        "-list",
-                        "-quiet",
-                        "-notmatch",
-                    ],
-                ) {
-                    i += 1;
-                    continue;
-                }
-                if is_param(a, &["-pattern", "-path", "-literalpath", "-context"]) {
-                    i += 2;
-                    continue;
-                }
-                return Err(format!("Select-String parameter '{}'", a));
-            }
-        }
-        i += 1;
-    }
-    Ok(())
-}
-
 pub fn run(eval_args: &[EvalArg], ctx: &mut BuiltinContext<'_>) -> Result<BuiltinResult, String> {
     let eol = eol();
 

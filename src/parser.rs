@@ -977,6 +977,17 @@ impl Parser {
 
     fn parse_command_arg(&mut self) -> Result<CommandArg, String> {
         match self.peek() {
+            Some(Token::Verbatim(_)) => {
+                if let Some(SpannedToken {
+                    kind: Token::Verbatim(raw),
+                    ..
+                }) = self.next()
+                {
+                    Ok(CommandArg::Verbatim(raw))
+                } else {
+                    unreachable!()
+                }
+            }
             Some(Token::LBrace) => {
                 let script = self.parse_braced_script()?;
                 Ok(CommandArg::ScriptBlock(script))

@@ -15,60 +15,6 @@ use super::{
     resolve_path, strip_verbatim_prefix, wildcard_match,
 };
 
-pub fn preflight(kind: BuiltinKind, raw_args: &[Option<String>]) -> Result<(), String> {
-    match kind {
-        BuiltinKind::CompressArchive => {
-            let mut i = 0;
-            while i < raw_args.len() {
-                if let Some(a) = &raw_args[i] {
-                    if a.starts_with('-') {
-                        if is_param(a, &["-force", "-update", "-passthru"]) {
-                            i += 1;
-                            continue;
-                        }
-                        if is_param(
-                            a,
-                            &[
-                                "-path",
-                                "-literalpath",
-                                "-destinationpath",
-                                "-compressionlevel",
-                            ],
-                        ) {
-                            i += 2;
-                            continue;
-                        }
-                        return Err(format!("Compress-Archive parameter '{}'", a));
-                    }
-                }
-                i += 1;
-            }
-            Ok(())
-        }
-        BuiltinKind::ExpandArchive => {
-            let mut i = 0;
-            while i < raw_args.len() {
-                if let Some(a) = &raw_args[i] {
-                    if a.starts_with('-') {
-                        if is_param(a, &["-force", "-passthru"]) {
-                            i += 1;
-                            continue;
-                        }
-                        if is_param(a, &["-path", "-literalpath", "-destinationpath"]) {
-                            i += 2;
-                            continue;
-                        }
-                        return Err(format!("Expand-Archive parameter '{}'", a));
-                    }
-                }
-                i += 1;
-            }
-            Ok(())
-        }
-        _ => unreachable!(),
-    }
-}
-
 pub fn run(
     kind: BuiltinKind,
     args: &[EvalArg],

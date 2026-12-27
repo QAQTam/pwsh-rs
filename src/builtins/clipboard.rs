@@ -4,52 +4,6 @@ use super::{
     BuiltinContext, BuiltinKind, BuiltinResult, EvalArg, eol, input_to_lines, is_param,
 };
 
-pub fn preflight(kind: BuiltinKind, raw_args: &[Option<String>]) -> Result<(), String> {
-    match kind {
-        BuiltinKind::GetClipboard => {
-            let mut i = 0;
-            while i < raw_args.len() {
-                if let Some(a) = &raw_args[i] {
-                    if a.starts_with('-') {
-                        if is_param(a, &["-raw"]) {
-                            i += 1;
-                            continue;
-                        }
-                        if is_param(a, &["-format"]) {
-                            i += 2;
-                            continue;
-                        }
-                        return Err(format!("Get-Clipboard parameter '{}'", a));
-                    }
-                }
-                i += 1;
-            }
-            Ok(())
-        }
-        BuiltinKind::SetClipboard => {
-            let mut i = 0;
-            while i < raw_args.len() {
-                if let Some(a) = &raw_args[i] {
-                    if a.starts_with('-') {
-                        if is_param(a, &["-append", "-passthru"]) {
-                            i += 1;
-                            continue;
-                        }
-                        if is_param(a, &["-value"]) {
-                            i += 2;
-                            continue;
-                        }
-                        return Err(format!("Set-Clipboard parameter '{}'", a));
-                    }
-                }
-                i += 1;
-            }
-            Ok(())
-        }
-        _ => unreachable!(),
-    }
-}
-
 pub fn run(
     kind: BuiltinKind,
     args: &[EvalArg],

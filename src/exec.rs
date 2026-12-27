@@ -4,7 +4,7 @@ use std::env;
 use std::fs::OpenOptions;
 use std::io::{self, Write};
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 use regex::RegexBuilder;
 
@@ -19,12 +19,20 @@ use crate::coreutils::CoreutilsBridge;
 use crate::dotnet::{self, DotNetCtx, DotNetError, InvokeResult};
 use crate::i18n;
 use crate::methods;
+use crate::native_args::{self, NativeArg};
 use crate::output::{OutDefaultFormatter, render_values_standalone};
 use crate::parser::{ParseOutcome, parse_script};
 use crate::platform;
 use crate::proc_guard;
 use crate::style;
 use crate::value::{Value, flatten_into_stream, ps_compare, ps_equals};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ArgOrigin {
+    Normal,
+    UnquotedWord,
+    Verbatim,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExecOutcome {
@@ -171,6 +179,14 @@ impl Executor {
         self.vars
             .get("psnativecommanduseerroractionpreference")
             .is_some_and(|v| v.is_truthy())
+    }
+
+    fn native_argument_passing_style(&self) -> native_args::ArgumentStyle {
+        let raw = self
+            .vars
+            .get("psnativecommandargumentpassing")
+            .map(|v| v.to_ps_string());
+        native_args::ArgumentStyle::from_preference(raw.as_deref())
     }
 
     pub fn set_script_path(&mut self, script_path: &std::path::Path) {
@@ -915,7 +931,7 @@ impl Executor {
             CommandArg::Word(w) => self.preflight_word(w),
             CommandArg::Expr(e) => self.preflight_expr(e),
             CommandArg::ScriptBlock(s) => self.preflight_script(s),
-            CommandArg::Splat(_) => Ok(()),
+            CommandArg::Splat(_) | CommandArg::Verbatim(_) => Ok(()),
             CommandArg::List(items) => {
                 for it in items {
                     self.preflight_command_arg(it)?;
@@ -1951,17 +1967,27 @@ impl Executor {
                     }
                 }
 
-                // Native external executable or coreutils applet (with PS 7.5 unquoted `~` expansion)
+                // Native external executable or coreutils applet (with PS 7.5 unquoted `~` expansion
+                // and `$PSNativeCommandArgumentPassing` Standard / Windows / Legacy dispatch)
                 let home = self.home_dir();
-                let mut str_args = Vec::new();
-                for (eval_arg, is_unquoted_word) in eval_args_flagged {
+                let mut native_args: Vec<NativeArg> = Vec::new();
+                for (eval_arg, origin) in eval_args_flagged {
                     match eval_arg {
                         EvalArg::Value(v) => {
                             let s = v.to_ps_string();
-                            if is_unquoted_word {
-                                str_args.push(expand_tilde_with_home(&s, home.as_deref()));
-                            } else {
-                                str_args.push(s);
+                            match origin {
+                                ArgOrigin::UnquotedWord => native_args.push(NativeArg {
+                                    text: expand_tilde_with_home(&s, home.as_deref()),
+                                    verbatim: false,
+                                }),
+                                ArgOrigin::Verbatim => native_args.push(NativeArg {
+                                    text: s,
+                                    verbatim: true,
+                                }),
+                                ArgOrigin::Normal => native_args.push(NativeArg {
+                                    text: s,
+                                    verbatim: false,
+                                }),
                             }
                         }
                         EvalArg::List(vals) => {
@@ -1970,7 +1996,10 @@ impl Executor {
                                 .map(|v| v.to_ps_string())
                                 .collect::<Vec<_>>()
                                 .join(",");
-                            str_args.push(joined);
+                            native_args.push(NativeArg {
+                                text: joined,
+                                verbatim: false,
+                            });
                         }
                         EvalArg::ScriptBlock(_) => {
                             return Err("script block passed to external executable".into());
@@ -2000,8 +2029,10 @@ impl Executor {
                         ParseOutcome::Ast(s) => s,
                         ParseOutcome::Fallback(r) => return Err(r),
                     };
-                    let ps1_eval_args: Vec<EvalArg> =
-                        str_args.into_iter().map(|s| EvalArg::Value(Value::String(s))).collect();
+                    let ps1_eval_args: Vec<EvalArg> = native_args
+                        .into_iter()
+                        .map(|a| EvalArg::Value(Value::String(a.text)))
+                        .collect();
                     let prev_root = self.vars.get("psscriptroot").cloned();
                     let prev_cmd_path = self.vars.get("pscommandpath").cloned();
                     self.set_script_path(&exe_path);
@@ -2031,18 +2062,9 @@ impl Executor {
                     return Ok((vals, Vec::new(), ok));
                 }
 
-                let mut proc_cmd = if cfg!(windows) && platform::is_batch_script(&exe_path) {
-                    let mut c = Command::new("cmd.exe");
-                    c.arg("/d").arg("/c").arg(&exe_path).args(&str_args);
-                    c
-                } else {
-                    let mut c = Command::new(&exe_path);
-                    if !prefix_args.is_empty() {
-                        c.args(&prefix_args);
-                    }
-                    c.args(&str_args);
-                    c
-                };
+                let arg_style = self.native_argument_passing_style();
+                let mut proc_cmd =
+                    native_args::build_command(&exe_path, &prefix_args, &native_args, arg_style);
 
                 proc_cmd.current_dir(&self.cwd);
                 proc_cmd.env_clear();
@@ -2164,7 +2186,7 @@ impl Executor {
     fn eval_command_args(
         &mut self,
         args: &[CommandArg],
-    ) -> Result<Vec<(EvalArg, bool)>, String> {
+    ) -> Result<Vec<(EvalArg, ArgOrigin)>, String> {
         let mut out = Vec::with_capacity(args.len());
         for arg in args {
             match arg {
@@ -2181,38 +2203,63 @@ impl Executor {
                                 };
                                 match v {
                                     Value::Bool(true) => {
-                                        out.push((EvalArg::Value(Value::String(flag)), false));
+                                        out.push((
+                                            EvalArg::Value(Value::String(flag)),
+                                            ArgOrigin::Normal,
+                                        ));
                                     }
                                     Value::Bool(false) => {
                                         // Omit switch when splatted with `$false`
                                     }
                                     Value::ScriptBlock(sb) => {
-                                        out.push((EvalArg::Value(Value::String(flag)), false));
-                                        out.push((EvalArg::ScriptBlock(sb), false));
+                                        out.push((
+                                            EvalArg::Value(Value::String(flag)),
+                                            ArgOrigin::Normal,
+                                        ));
+                                        out.push((EvalArg::ScriptBlock(sb), ArgOrigin::Normal));
                                     }
                                     other => {
-                                        out.push((EvalArg::Value(Value::String(flag)), false));
-                                        out.push((EvalArg::Value(other), false));
+                                        out.push((
+                                            EvalArg::Value(Value::String(flag)),
+                                            ArgOrigin::Normal,
+                                        ));
+                                        out.push((EvalArg::Value(other), ArgOrigin::Normal));
                                     }
                                 }
                             }
                         }
                         Value::Array(items) => {
                             for item in items {
-                                out.push((EvalArg::Value(item), false));
+                                out.push((EvalArg::Value(item), ArgOrigin::Normal));
                             }
                         }
                         other => {
-                            out.push((EvalArg::Value(other), false));
+                            out.push((EvalArg::Value(other), ArgOrigin::Normal));
                         }
                     }
                 }
+                CommandArg::Verbatim(raw) => {
+                    let lookup: HashMap<String, String> = self
+                        .env_map
+                        .iter()
+                        .map(|(k, (_, v))| (k.to_ascii_uppercase(), v.clone()))
+                        .collect();
+                    let expanded = platform::expand_percent_vars(raw, &lookup);
+                    out.push((
+                        EvalArg::Value(Value::String(expanded)),
+                        ArgOrigin::Verbatim,
+                    ));
+                }
                 other => {
-                    let is_unquoted_word = matches!(
+                    let origin = if matches!(
                         other,
                         CommandArg::Word(w) if !w.quoted && !w.single_quoted
-                    );
-                    out.push((self.eval_command_arg(other)?, is_unquoted_word));
+                    ) {
+                        ArgOrigin::UnquotedWord
+                    } else {
+                        ArgOrigin::Normal
+                    };
+                    out.push((self.eval_command_arg(other)?, origin));
                 }
             }
         }
@@ -2225,6 +2272,7 @@ impl Executor {
             CommandArg::Expr(e) => Ok(EvalArg::Value(self.eval_expr(e)?)),
             CommandArg::ScriptBlock(s) => Ok(EvalArg::ScriptBlock(s.clone())),
             CommandArg::Splat(var_name) => Ok(EvalArg::Value(self.resolve_var(var_name))),
+            CommandArg::Verbatim(raw) => Ok(EvalArg::Value(Value::String(raw.clone()))),
             CommandArg::List(items) => {
                 let mut vals = Vec::with_capacity(items.len());
                 for item in items {
@@ -2921,14 +2969,14 @@ impl Executor {
                         let mut last_end = 0usize;
                         for caps in re.captures_iter(s) {
                             let m = caps.get(0).unwrap();
-                            result.push_str(&s[last_end..m.start()]);
+                            result.push_str(s.get(last_end..m.start()).unwrap_or_default());
                             let match_obj = make_regex_match_object(s, &caps);
                             let out_vals = self.eval_block_with_item(&sb, &match_obj)?;
                             let replacement = collapse_values(out_vals).to_ps_string();
                             result.push_str(&replacement);
                             last_end = m.end();
                         }
-                        result.push_str(&s[last_end..]);
+                        result.push_str(s.get(last_end..).unwrap_or_default());
                         Ok(result)
                     };
                     return match lhs {
@@ -3881,7 +3929,7 @@ fn ps_regex_split(text: &str, re: &regex::Regex, max_substrings: i64) -> Vec<Str
     let mut last_end = 0usize;
     for cap in selected {
         let m = cap.get(0).unwrap();
-        out.push(text[last_end..m.start()].to_string());
+        out.push(text.get(last_end..m.start()).unwrap_or_default().to_string());
         for g in 1..cap.len() {
             if let Some(gm) = cap.get(g) {
                 out.push(gm.as_str().to_string());
@@ -3889,7 +3937,7 @@ fn ps_regex_split(text: &str, re: &regex::Regex, max_substrings: i64) -> Vec<Str
         }
         last_end = m.end();
     }
-    out.push(text[last_end..].to_string());
+    out.push(text.get(last_end..).unwrap_or_default().to_string());
     out
 }
 
@@ -4000,7 +4048,11 @@ fn set_container_index(container: &mut Value, idx: &Value, new_val: Value) {
 fn make_regex_match_object(full_text: &str, caps: &regex::Captures<'_>) -> Value {
     let m0 = caps.get(0).unwrap();
     let val_str = m0.as_str().to_string();
-    let char_index = full_text[..m0.start()].chars().count() as i64;
+    let char_index = full_text
+        .get(..m0.start())
+        .unwrap_or_default()
+        .chars()
+        .count() as i64;
     let char_len = val_str.encode_utf16().count() as i64;
     let groups: Vec<Value> = (0..caps.len())
         .map(|i| {

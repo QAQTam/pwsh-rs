@@ -39,52 +39,41 @@ impl RegistryHive {
     }
 }
 
+fn strip_prefix_ascii_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    s.get(..prefix.len())
+        .filter(|pfx| pfx.eq_ignore_ascii_case(prefix))
+        .and_then(|_| s.get(prefix.len()..))
+}
+
 /// Detect whether `raw` targets a PowerShell virtual provider (`Env:`, `HKCU:`, `HKLM:`, etc.).
 pub fn parse_provider_path(raw: &str) -> Option<ProviderPath> {
     let trimmed = raw.trim();
-    let lower = trimmed.to_ascii_lowercase();
 
-    if let Some(rest) = lower.strip_prefix("env:") {
-        let orig_rest = &trimmed[4..];
+    if let Some(orig_rest) = strip_prefix_ascii_ci(trimmed, "env:") {
         let clean = orig_rest.trim_start_matches(['\\', '/']);
-        let _ = rest;
         return Some(ProviderPath::Env {
             name: clean.to_string(),
         });
     }
 
-    let reg_rest = if let Some(after) = lower.strip_prefix("registry::") {
-        let orig_after = &trimmed["registry::".len()..];
-        let _ = after;
-        orig_after
-    } else {
-        trimmed
-    };
-    let rl = reg_rest.to_ascii_lowercase();
+    let reg_rest = strip_prefix_ascii_ci(trimmed, "registry::").unwrap_or(trimmed);
 
-    let (hive, prefix_len) = if rl.starts_with("hkcu:") {
-        (RegistryHive::Hkcu, 5)
-    } else if rl.starts_with("hklm:") {
-        (RegistryHive::Hklm, 5)
-    } else if rl.starts_with("hkcr:") {
-        (RegistryHive::Hkcr, 5)
-    } else if rl.starts_with("hku:") {
-        (RegistryHive::Hku, 4)
-    } else if rl.starts_with("hkey_current_user") {
-        (RegistryHive::Hkcu, "hkey_current_user".len())
-    } else if rl.starts_with("hkey_local_machine") {
-        (RegistryHive::Hklm, "hkey_local_machine".len())
-    } else if rl.starts_with("hkey_classes_root") {
-        (RegistryHive::Hkcr, "hkey_classes_root".len())
-    } else if rl.starts_with("hkey_users") {
-        (RegistryHive::Hku, "hkey_users".len())
-    } else {
-        return None;
-    };
+    const HIVES: &[(RegistryHive, &str)] = &[
+        (RegistryHive::Hkcu, "hkcu:"),
+        (RegistryHive::Hklm, "hklm:"),
+        (RegistryHive::Hkcr, "hkcr:"),
+        (RegistryHive::Hku, "hku:"),
+        (RegistryHive::Hkcu, "hkey_current_user"),
+        (RegistryHive::Hklm, "hkey_local_machine"),
+        (RegistryHive::Hkcr, "hkey_classes_root"),
+        (RegistryHive::Hku, "hkey_users"),
+    ];
 
-    let subkey = reg_rest[prefix_len..]
-        .trim_start_matches(['\\', '/'])
-        .replace('/', "\\");
+    let (hive, rest) = HIVES
+        .iter()
+        .find_map(|&(hive, prefix)| strip_prefix_ascii_ci(reg_rest, prefix).map(|r| (hive, r)))?;
+
+    let subkey = rest.trim_start_matches(['\\', '/']).replace('/', "\\");
     let ps_prefix = format!(
         "Microsoft.PowerShell.Core\\Registry::{}",
         hive.display_short()
@@ -94,29 +83,6 @@ pub fn parse_provider_path(raw: &str) -> Option<ProviderPath> {
         subkey,
         ps_prefix,
     })
-}
-
-pub fn preflight(kind: BuiltinKind, raw_args: &[Option<String>]) -> Result<(), String> {
-    let cmd = match kind {
-        BuiltinKind::GetItemProperty => "Get-ItemProperty",
-        BuiltinKind::GetItemPropertyValue => "Get-ItemPropertyValue",
-        _ => unreachable!(),
-    };
-    const VALUES: &[&str] = &["-path", "-literalpath", "-name", "-include", "-exclude"];
-    let mut i = 0;
-    while i < raw_args.len() {
-        if let Some(a) = &raw_args[i] {
-            if a.starts_with('-') {
-                if resolve_flag(a, VALUES).is_some() {
-                    i += 2;
-                    continue;
-                }
-                return Err(format!("{} parameter '{}'", cmd, a));
-            }
-        }
-        i += 1;
-    }
-    Ok(())
 }
 
 pub fn run_item_property(

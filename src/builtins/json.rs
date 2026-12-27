@@ -6,52 +6,6 @@ use super::{
     normalize_pipeline_input,
 };
 
-pub fn preflight(kind: BuiltinKind, raw_args: &[Option<String>]) -> Result<(), String> {
-    match kind {
-        BuiltinKind::ConvertFromJson => {
-            let mut i = 0;
-            while i < raw_args.len() {
-                if let Some(a) = &raw_args[i] {
-                    if a.starts_with('-') {
-                        if is_param(a, &["-noenumerate", "-ashashtable"]) {
-                            i += 1;
-                            continue;
-                        }
-                        if is_param(a, &["-inputobject", "-depth"]) {
-                            i += 2;
-                            continue;
-                        }
-                        return Err(format!("ConvertFrom-Json parameter '{}'", a));
-                    }
-                }
-                i += 1;
-            }
-            Ok(())
-        }
-        BuiltinKind::ConvertToJson => {
-            let mut i = 0;
-            while i < raw_args.len() {
-                if let Some(a) = &raw_args[i] {
-                    if a.starts_with('-') {
-                        if is_param(a, &["-compress", "-asarray"]) {
-                            i += 1;
-                            continue;
-                        }
-                        if is_param(a, &["-depth", "-inputobject"]) {
-                            i += 2;
-                            continue;
-                        }
-                        return Err(format!("ConvertTo-Json parameter '{}'", a));
-                    }
-                }
-                i += 1;
-            }
-            Ok(())
-        }
-        _ => unreachable!(),
-    }
-}
-
 pub fn run(
     kind: BuiltinKind,
     args: &[EvalArg],

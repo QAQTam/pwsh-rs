@@ -280,7 +280,9 @@ fn invoke_string_method(
             let tail: String = chars[start..].iter().collect();
             let idx = tail
                 .find(&sub)
-                .map(|byte_idx| (start + tail[..byte_idx].chars().count()) as i64)
+                .map(|byte_idx| {
+                    (start + tail.get(..byte_idx).unwrap_or_default().chars().count()) as i64
+                })
                 .unwrap_or(-1);
             Ok(Value::Int(idx))
         }
@@ -288,7 +290,7 @@ fn invoke_string_method(
             let sub = args.first().map(|v| v.to_ps_string()).unwrap_or_default();
             let idx = s
                 .rfind(&sub)
-                .map(|byte_idx| s[..byte_idx].chars().count() as i64)
+                .map(|byte_idx| s.get(..byte_idx).unwrap_or_default().chars().count() as i64)
                 .unwrap_or(-1);
             Ok(Value::Int(idx))
         }
@@ -454,8 +456,9 @@ fn format_placeholder(spec: &str, args: &[Value]) -> Result<String, String> {
 }
 
 fn apply_format_spec(val: &Value, spec: &str) -> String {
-    let first = spec.chars().next().unwrap_or(' ');
-    let prec_str = &spec[first.len_utf8()..];
+    let mut chars = spec.chars();
+    let first = chars.next().unwrap_or(' ');
+    let prec_str = chars.as_str();
     let prec: Option<usize> = if prec_str.is_empty() {
         None
     } else {

@@ -182,6 +182,8 @@ pub enum CommandArg {
     ScriptBlock(Script),
     /// Parameter splatting: `@params` (expands Hashtable into `-Key Val` pairs or Array into positional args)
     Splat(String),
+    /// Verbatim stop-parsing remainder introduced by `--%` (expands `%ENV%` only).
+    Verbatim(String),
     /// Comma-separated argument list such as `Select-Object Name, Length`
     List(Vec<CommandArg>),
 }

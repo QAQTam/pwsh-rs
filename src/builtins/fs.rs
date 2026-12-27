@@ -10,281 +10,6 @@ use super::{
     resolve_flag, resolve_path, strip_verbatim_prefix, wildcard_match,
 };
 
-pub fn preflight(
-    kind: BuiltinKind,
-    invoker_name: &str,
-    raw_args: &[Option<String>],
-) -> Result<(), String> {
-    let str_args: Vec<String> = raw_args
-        .iter()
-        .map(|o| o.clone().unwrap_or_else(|| "<expr>".into()))
-        .collect();
-    let args = &str_args;
-
-    match kind {
-        BuiltinKind::GetLocation => {
-            if !args.is_empty() {
-                return Err("Get-Location with parameters".into());
-            }
-            Ok(())
-        }
-        BuiltinKind::SetLocation => {
-            if args.len() > 1 {
-                if args.len() == 2 && is_param(&args[0], &["-path", "-literalpath"]) {
-                    return Ok(());
-                }
-                return Err("Set-Location with flags/multiple args".into());
-            }
-            if let Some(a) = args.first() {
-                if a.starts_with('-') {
-                    return Err(format!("Set-Location parameter '{}'", a));
-                }
-            }
-            Ok(())
-        }
-        BuiltinKind::PushLocation => {
-            if args.len() > 1 {
-                if args.len() == 2 && is_param(&args[0], &["-path", "-literalpath"]) {
-                    return Ok(());
-                }
-                return Err("Push-Location with flags/multiple args".into());
-            }
-            if let Some(a) = args.first() {
-                if a.starts_with('-') {
-                    return Err(format!("Push-Location parameter '{}'", a));
-                }
-            }
-            Ok(())
-        }
-        BuiltinKind::PopLocation => {
-            if !args.is_empty() {
-                return Err("Pop-Location with parameters".into());
-            }
-            Ok(())
-        }
-        BuiltinKind::TestPath => {
-            let mut i = 0;
-            while i < args.len() {
-                let a = &args[i];
-                if a.starts_with('-') {
-                    if is_param(a, &["-path", "-literalpath", "-pathtype"]) {
-                        i += 2;
-                    } else {
-                        return Err(format!("Test-Path parameter '{}'", a));
-                    }
-                } else {
-                    i += 1;
-                }
-            }
-            Ok(())
-        }
-        BuiltinKind::JoinPath => {
-            let mut i = 0;
-            while i < args.len() {
-                let a = &args[i];
-                if a.starts_with('-') {
-                    if is_param(a, &["-path", "-childpath", "-additionalchildpath"]) {
-                        i += 2;
-                    } else {
-                        return Err(format!("Join-Path parameter '{}'", a));
-                    }
-                } else {
-                    i += 1;
-                }
-            }
-            Ok(())
-        }
-        BuiltinKind::SplitPath => {
-            let mut i = 0;
-            while i < args.len() {
-                let a = &args[i];
-                if a.starts_with('-') {
-                    if is_param(
-                        a,
-                        &["-parent", "-leaf", "-leafbase", "-extension", "-noqualifier"],
-                    ) {
-                        i += 1;
-                    } else if is_param(a, &["-path", "-literalpath"]) {
-                        i += 2;
-                    } else {
-                        return Err(format!("Split-Path parameter '{}'", a));
-                    }
-                } else {
-                    i += 1;
-                }
-            }
-            Ok(())
-        }
-        BuiltinKind::ResolvePath => {
-            let mut i = 0;
-            while i < args.len() {
-                let a = &args[i];
-                if a.starts_with('-') {
-                    if is_param(a, &["-relative", "-force"]) {
-                        i += 1;
-                    } else if is_param(a, &["-path", "-literalpath", "-relativebasepath"]) {
-                        i += 2;
-                    } else {
-                        return Err(format!("Resolve-Path parameter '{}'", a));
-                    }
-                } else {
-                    i += 1;
-                }
-            }
-            Ok(())
-        }
-        BuiltinKind::GetChildItem => {
-            const GCI_ALL: &[&str] = &[
-                "-name",
-                "-recurse",
-                "-file",
-                "-directory",
-                "-force",
-                "-path",
-                "-literalpath",
-                "-filter",
-                "-include",
-                "-exclude",
-                "-depth",
-                "-erroraction",
-                "-ea",
-            ];
-            let mut i = 0;
-            while i < args.len() {
-                let a = &args[i];
-                if a.starts_with('-') {
-                    match resolve_flag(a, GCI_ALL) {
-                        Some("-name" | "-recurse" | "-file" | "-directory" | "-force") => {
-                            i += 1;
-                        }
-                        Some(_) => {
-                            i += 2;
-                        }
-                        None => return Err(format!("Get-ChildItem parameter '{}'", a)),
-                    }
-                } else {
-                    i += 1;
-                }
-            }
-            Ok(())
-        }
-        BuiltinKind::GetItem => {
-            let mut i = 0;
-            while i < args.len() {
-                let a = &args[i];
-                if a.starts_with('-') {
-                    if is_param(a, &["-force"]) {
-                        i += 1;
-                    } else if is_param(a, &["-path", "-literalpath"]) {
-                        i += 2;
-                    } else {
-                        return Err(format!("Get-Item parameter '{}'", a));
-                    }
-                } else {
-                    i += 1;
-                }
-            }
-            Ok(())
-        }
-        BuiltinKind::NewItem => {
-            let is_mkdir = invoker_name.eq_ignore_ascii_case("mkdir")
-                || invoker_name.eq_ignore_ascii_case("md");
-            let mut i = 0;
-            while i < args.len() {
-                let a = &args[i];
-                if a.starts_with('-') {
-                    if is_param(a, &["-force"]) {
-                        i += 1;
-                    } else if is_param(a, &["-path", "-name", "-itemtype", "-type", "-value"]) {
-                        i += 2;
-                    } else {
-                        return Err(format!("New-Item parameter '{}'", a));
-                    }
-                } else {
-                    i += 1;
-                }
-            }
-            if !is_mkdir && args.is_empty() {
-                return Err("New-Item without args".into());
-            }
-            Ok(())
-        }
-        BuiltinKind::RemoveItem => {
-            let mut i = 0;
-            while i < args.len() {
-                let a = &args[i];
-                if a.starts_with('-') {
-                    if is_param(a, &["-recurse", "-force"]) {
-                        i += 1;
-                    } else if is_param(a, &["-path", "-literalpath", "-erroraction", "-ea"]) {
-                        i += 2;
-                    } else {
-                        return Err(format!("Remove-Item parameter '{}'", a));
-                    }
-                } else {
-                    i += 1;
-                }
-            }
-            Ok(())
-        }
-        BuiltinKind::CopyItem => {
-            let mut i = 0;
-            while i < args.len() {
-                let a = &args[i];
-                if a.starts_with('-') {
-                    if is_param(a, &["-recurse", "-force"]) {
-                        i += 1;
-                    } else if is_param(a, &["-path", "-literalpath", "-destination"]) {
-                        i += 2;
-                    } else {
-                        return Err(format!("Copy-Item parameter '{}'", a));
-                    }
-                } else {
-                    i += 1;
-                }
-            }
-            Ok(())
-        }
-        BuiltinKind::MoveItem => {
-            let mut i = 0;
-            while i < args.len() {
-                let a = &args[i];
-                if a.starts_with('-') {
-                    if is_param(a, &["-force"]) {
-                        i += 1;
-                    } else if is_param(a, &["-path", "-literalpath", "-destination"]) {
-                        i += 2;
-                    } else {
-                        return Err(format!("Move-Item parameter '{}'", a));
-                    }
-                } else {
-                    i += 1;
-                }
-            }
-            Ok(())
-        }
-        BuiltinKind::RenameItem => {
-            let mut i = 0;
-            while i < args.len() {
-                let a = &args[i];
-                if a.starts_with('-') {
-                    if is_param(a, &["-force"]) {
-                        i += 1;
-                    } else if is_param(a, &["-path", "-literalpath", "-newname"]) {
-                        i += 2;
-                    } else {
-                        return Err(format!("Rename-Item parameter '{}'", a));
-                    }
-                } else {
-                    i += 1;
-                }
-            }
-            Ok(())
-        }
-        _ => unreachable!(),
-    }
-}
-
 pub fn run(
     kind: BuiltinKind,
     invoker_name: &str,
@@ -388,9 +113,13 @@ fn run_test_path(args: &[String], cwd: &Path) -> Result<BuiltinResult, String> {
     if p.contains('*') || p.contains('?') {
         return Err("Test-Path wildcard".into());
     }
-    // Support PowerShell `Env:\VAR` provider syntax
-    if p.len() >= 4 && p[..4].eq_ignore_ascii_case("env:") {
-        let var_name = p[4..].trim_start_matches(['\\', '/']);
+    // Support PowerShell `Env:\VAR` provider syntax (char-boundary safe for multibyte paths)
+    if let Some(rest) = p
+        .get(..4)
+        .filter(|pfx| pfx.eq_ignore_ascii_case("env:"))
+        .and_then(|_| p.get(4..))
+    {
+        let var_name = rest.trim_start_matches(['\\', '/']);
         let exists = if var_name.is_empty() {
             true
         } else {
@@ -519,13 +248,10 @@ fn run_split_path(args: &[String]) -> Result<BuiltinResult, String> {
             .extension()
             .map(|e| format!(".{}", e.to_string_lossy()))
             .unwrap_or_default(),
-        "noqualifier" => {
-            if let Some(pos) = raw.find(':') {
-                raw[pos + 1..].to_string()
-            } else {
-                raw
-            }
-        }
+        "noqualifier" => raw
+            .split_once(':')
+            .map(|(_, rest)| rest.to_string())
+            .unwrap_or(raw),
         _ => unreachable!(),
     };
     Ok(BuiltinResult::values(vec![Value::String(result)]))

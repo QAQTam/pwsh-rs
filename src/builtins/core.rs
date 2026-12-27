@@ -14,199 +14,6 @@ use super::{
     resolve_builtin,
 };
 
-pub fn preflight(kind: BuiltinKind, raw_args: &[Option<String>]) -> Result<(), String> {
-    match kind {
-        BuiltinKind::WriteOutput => {
-            for a in raw_args.iter().flatten() {
-                if a.starts_with('-') && !a.eq_ignore_ascii_case("-noenumerate") {
-                    if a.eq_ignore_ascii_case("-inputobject") {
-                        continue;
-                    }
-                    if a.len() > 1 && a.chars().nth(1).is_some_and(|c| c.is_ascii_alphabetic()) {
-                        return Err(format!("Write-Output parameter '{}'", a));
-                    }
-                }
-            }
-            Ok(())
-        }
-        BuiltinKind::WriteHost => {
-            let mut i = 0;
-            while i < raw_args.len() {
-                if let Some(a) = &raw_args[i] {
-                    if a.starts_with('-') {
-                        if is_param(a, &["-nonewline"]) {
-                            i += 1;
-                            continue;
-                        }
-                        if is_param(
-                            a,
-                            &["-object", "-separator", "-foregroundcolor", "-backgroundcolor"],
-                        ) {
-                            i += 2;
-                            continue;
-                        }
-                        if a.len() > 1 && a.chars().nth(1).is_some_and(|c| c.is_ascii_alphabetic()) {
-                            return Err(format!("Write-Host parameter '{}'", a));
-                        }
-                    }
-                }
-                i += 1;
-            }
-            Ok(())
-        }
-        BuiltinKind::WriteWarning
-        | BuiltinKind::WriteError
-        | BuiltinKind::WriteVerbose
-        | BuiltinKind::WriteDebug
-        | BuiltinKind::WriteInformation => {
-            let mut i = 0;
-            while i < raw_args.len() {
-                if let Some(a) = &raw_args[i] {
-                    if a.starts_with('-') {
-                        if is_param(
-                            a,
-                            &[
-                                "-message",
-                                "-messagedata",
-                                "-category",
-                                "-errorid",
-                                "-targetobject",
-                                "-recommendedaction",
-                                "-tags",
-                            ],
-                        ) {
-                            i += 2;
-                            continue;
-                        }
-                    }
-                }
-                i += 1;
-            }
-            Ok(())
-        }
-        BuiltinKind::OutNull => {
-            if !raw_args.is_empty() {
-                return Err("Out-Null with parameters".into());
-            }
-            Ok(())
-        }
-        BuiltinKind::OutString => {
-            for a in raw_args.iter().flatten() {
-                if a.starts_with('-') && !is_param(a, &["-stream"]) {
-                    return Err(format!("Out-String parameter '{}'", a));
-                }
-            }
-            Ok(())
-        }
-        BuiltinKind::JoinString => {
-            let mut i = 0;
-            while i < raw_args.len() {
-                if let Some(a) = &raw_args[i] {
-                    if a.starts_with('-') {
-                        if is_param(a, &["-singlequote", "-doublequote"]) {
-                            i += 1;
-                            continue;
-                        }
-                        if is_param(
-                            a,
-                            &["-separator", "-property", "-outputprefix", "-outputsuffix"],
-                        ) {
-                            i += 2;
-                            continue;
-                        }
-                        return Err(format!("Join-String parameter '{}'", a));
-                    }
-                }
-                i += 1;
-            }
-            Ok(())
-        }
-        BuiltinKind::RefreshEnv => {
-            for a in raw_args.iter().flatten() {
-                if !is_param(a, &["-quiet", "-q"]) {
-                    return Err(format!("refreshenv parameter '{}'", a));
-                }
-            }
-            Ok(())
-        }
-        BuiltinKind::GetCommand => {
-            let mut i = 0;
-            while i < raw_args.len() {
-                if let Some(a) = &raw_args[i] {
-                    if a.starts_with('-') {
-                        if is_param(a, &["-name", "-erroraction", "-ea"]) {
-                            i += 2;
-                            continue;
-                        }
-                        return Err(format!("Get-Command parameter '{}'", a));
-                    }
-                }
-                i += 1;
-            }
-            Ok(())
-        }
-        BuiltinKind::GetAlias => {
-            let mut i = 0;
-            while i < raw_args.len() {
-                if let Some(a) = &raw_args[i] {
-                    if a.starts_with('-') {
-                        if is_param(a, &["-name", "-erroraction", "-ea"]) {
-                            i += 2;
-                            continue;
-                        }
-                        return Err(format!("Get-Alias parameter '{}'", a));
-                    }
-                }
-                i += 1;
-            }
-            Ok(())
-        }
-        BuiltinKind::NewGuid => {
-            if !raw_args.is_empty() {
-                return Err("New-Guid with parameters".into());
-            }
-            Ok(())
-        }
-        BuiltinKind::InvokeExpression => {
-            let mut i = 0;
-            while i < raw_args.len() {
-                if let Some(a) = &raw_args[i] {
-                    if a.starts_with('-') {
-                        if is_param(a, &["-command"]) {
-                            i += 2;
-                            continue;
-                        }
-                        return Err(format!("Invoke-Expression parameter '{}'", a));
-                    }
-                }
-                i += 1;
-            }
-            Ok(())
-        }
-        BuiltinKind::SetStrictMode => {
-            let mut i = 0;
-            while i < raw_args.len() {
-                if let Some(a) = &raw_args[i] {
-                    if a.starts_with('-') {
-                        if is_param(a, &["-off"]) {
-                            i += 1;
-                            continue;
-                        }
-                        if is_param(a, &["-version"]) {
-                            i += 2;
-                            continue;
-                        }
-                        return Err(format!("Set-StrictMode parameter '{}'", a));
-                    }
-                }
-                i += 1;
-            }
-            Ok(())
-        }
-        _ => unreachable!(),
-    }
-}
-
 pub fn run(
     kind: BuiltinKind,
     args: &[EvalArg],
@@ -221,21 +28,39 @@ pub fn run(
         }
         BuiltinKind::OutNull => Ok(BuiltinResult::empty(true)),
         BuiltinKind::WriteOutput => {
-            let mut out = Vec::new();
+            let mut no_enumerate = false;
+            let mut pending: Vec<&EvalArg> = Vec::new();
             let mut i = 0;
             while i < args.len() {
                 if let Some(s) = args[i].as_str() {
+                    if is_param(&s, &["-noenumerate"]) {
+                        no_enumerate = true;
+                        i += 1;
+                        continue;
+                    }
                     if s.eq_ignore_ascii_case("-inputobject") {
                         i += 1;
                         if i < args.len() {
-                            push_eval_arg(&args[i], &mut out);
+                            pending.push(&args[i]);
                         }
                         i += 1;
                         continue;
                     }
                 }
-                push_eval_arg(&args[i], &mut out);
+                pending.push(&args[i]);
                 i += 1;
+            }
+            let mut out = Vec::new();
+            for arg in pending {
+                if no_enumerate {
+                    match arg {
+                        EvalArg::Value(v) => out.push(v.clone()),
+                        EvalArg::List(vals) => out.push(Value::Array(vals.clone())),
+                        EvalArg::ScriptBlock(_) => {}
+                    }
+                } else {
+                    push_eval_arg(arg, &mut out);
+                }
             }
             Ok(BuiltinResult::values(out))
         }
@@ -620,129 +445,11 @@ fn make_cmd_info(cmd_type: &str, name: &str, source: &str) -> Value {
 }
 
 fn official_module_name(kind: BuiltinKind) -> &'static str {
-    match kind {
-        BuiltinKind::GetContent
-        | BuiltinKind::SetContent
-        | BuiltinKind::AddContent
-        | BuiltinKind::ClearContent
-        | BuiltinKind::GetLocation
-        | BuiltinKind::SetLocation
-        | BuiltinKind::PushLocation
-        | BuiltinKind::PopLocation
-        | BuiltinKind::TestPath
-        | BuiltinKind::JoinPath
-        | BuiltinKind::SplitPath
-        | BuiltinKind::ResolvePath
-        | BuiltinKind::GetChildItem
-        | BuiltinKind::GetItem
-        | BuiltinKind::NewItem
-        | BuiltinKind::RemoveItem
-        | BuiltinKind::CopyItem
-        | BuiltinKind::MoveItem
-        | BuiltinKind::RenameItem
-        | BuiltinKind::GetProcess
-        | BuiltinKind::StopProcess
-        | BuiltinKind::StartProcess
-        | BuiltinKind::GetClipboard
-        | BuiltinKind::SetClipboard
-        | BuiltinKind::GetItemProperty
-        | BuiltinKind::GetItemPropertyValue
-        | BuiltinKind::GetPSDrive => "Microsoft.PowerShell.Management",
-        BuiltinKind::GetCommand
-        | BuiltinKind::WhereObject
-        | BuiltinKind::ForEachObject
-        | BuiltinKind::SetStrictMode => "Microsoft.PowerShell.Core",
-        BuiltinKind::GetCimInstance => "CimCmdlets",
-        BuiltinKind::CompressArchive | BuiltinKind::ExpandArchive => {
-            "Microsoft.PowerShell.Archive"
-        }
-        BuiltinKind::GetNetTcpConnection | BuiltinKind::TestNetConnection => "NetTCPIP",
-        BuiltinKind::ResolveDnsName => "DnsClient",
-        _ => "Microsoft.PowerShell.Utility",
-    }
+    super::metadata::spec_for(kind).module
 }
 
 fn canonical_builtin_name(kind: BuiltinKind) -> &'static str {
-    match kind {
-        BuiltinKind::WriteOutput => "Write-Output",
-        BuiltinKind::WriteHost => "Write-Host",
-        BuiltinKind::WriteWarning => "Write-Warning",
-        BuiltinKind::WriteError => "Write-Error",
-        BuiltinKind::WriteVerbose => "Write-Verbose",
-        BuiltinKind::WriteDebug => "Write-Debug",
-        BuiltinKind::WriteInformation => "Write-Information",
-        BuiltinKind::OutNull => "Out-Null",
-        BuiltinKind::OutString => "Out-String",
-        BuiltinKind::JoinString => "Join-String",
-        BuiltinKind::RefreshEnv => "refreshenv",
-        BuiltinKind::GetCommand => "Get-Command",
-        BuiltinKind::GetAlias => "Get-Alias",
-        BuiltinKind::NewGuid => "New-Guid",
-        BuiltinKind::InvokeExpression => "Invoke-Expression",
-        BuiltinKind::GetContent => "Get-Content",
-        BuiltinKind::SetContent => "Set-Content",
-        BuiltinKind::AddContent => "Add-Content",
-        BuiltinKind::ClearContent => "Clear-Content",
-        BuiltinKind::OutFile => "Out-File",
-        BuiltinKind::GetLocation => "Get-Location",
-        BuiltinKind::SetLocation => "Set-Location",
-        BuiltinKind::PushLocation => "Push-Location",
-        BuiltinKind::PopLocation => "Pop-Location",
-        BuiltinKind::TestPath => "Test-Path",
-        BuiltinKind::JoinPath => "Join-Path",
-        BuiltinKind::SplitPath => "Split-Path",
-        BuiltinKind::ResolvePath => "Resolve-Path",
-        BuiltinKind::GetChildItem => "Get-ChildItem",
-        BuiltinKind::GetItem => "Get-Item",
-        BuiltinKind::NewItem => "New-Item",
-        BuiltinKind::RemoveItem => "Remove-Item",
-        BuiltinKind::CopyItem => "Copy-Item",
-        BuiltinKind::MoveItem => "Move-Item",
-        BuiltinKind::RenameItem => "Rename-Item",
-        BuiltinKind::SelectString => "Select-String",
-        BuiltinKind::WhereObject => "Where-Object",
-        BuiltinKind::ForEachObject => "ForEach-Object",
-        BuiltinKind::SelectObject => "Select-Object",
-        BuiltinKind::SortObject => "Sort-Object",
-        BuiltinKind::MeasureObject => "Measure-Object",
-        BuiltinKind::ConvertFromJson => "ConvertFrom-Json",
-        BuiltinKind::ConvertToJson => "ConvertTo-Json",
-        BuiltinKind::GetDate => "Get-Date",
-        BuiltinKind::GetFileHash => "Get-FileHash",
-        BuiltinKind::StartSleep => "Start-Sleep",
-        BuiltinKind::MeasureCommand => "Measure-Command",
-        BuiltinKind::ConvertFromCsv => "ConvertFrom-Csv",
-        BuiltinKind::ConvertToCsv => "ConvertTo-Csv",
-        BuiltinKind::GroupObject => "Group-Object",
-        BuiltinKind::TeeObject => "Tee-Object",
-        BuiltinKind::GetProcess => "Get-Process",
-        BuiltinKind::StopProcess => "Stop-Process",
-        BuiltinKind::GetNetTcpConnection => "Get-NetTCPConnection",
-        BuiltinKind::StartProcess => "Start-Process",
-        BuiltinKind::InvokeRestMethod => "Invoke-RestMethod",
-        BuiltinKind::InvokeWebRequest => "Invoke-WebRequest",
-        BuiltinKind::GetClipboard => "Get-Clipboard",
-        BuiltinKind::SetClipboard => "Set-Clipboard",
-        BuiltinKind::CompressArchive => "Compress-Archive",
-        BuiltinKind::ExpandArchive => "Expand-Archive",
-        BuiltinKind::FormatTable => "Format-Table",
-        BuiltinKind::FormatList => "Format-List",
-        BuiltinKind::GetMember => "Get-Member",
-        BuiltinKind::CompareObject => "Compare-Object",
-        BuiltinKind::GetUnique => "Get-Unique",
-        BuiltinKind::GetVariable => "Get-Variable",
-        BuiltinKind::SetVariable => "Set-Variable",
-        BuiltinKind::RemoveVariable => "Remove-Variable",
-        BuiltinKind::ClearVariable => "Clear-Variable",
-        BuiltinKind::NewObject => "New-Object",
-        BuiltinKind::TestNetConnection => "Test-NetConnection",
-        BuiltinKind::ResolveDnsName => "Resolve-DnsName",
-        BuiltinKind::GetItemProperty => "Get-ItemProperty",
-        BuiltinKind::GetItemPropertyValue => "Get-ItemPropertyValue",
-        BuiltinKind::SetStrictMode => "Set-StrictMode",
-        BuiltinKind::GetPSDrive => "Get-PSDrive",
-        BuiltinKind::GetCimInstance => "Get-CimInstance",
-    }
+    super::metadata::spec_for(kind).name
 }
 
 fn run_get_alias(args: &[EvalArg]) -> Result<BuiltinResult, String> {
@@ -775,81 +482,7 @@ fn run_get_alias(args: &[EvalArg]) -> Result<BuiltinResult, String> {
         i += 1;
     }
 
-    const BUILTIN_ALIASES: &[(&str, &str)] = &[
-        ("?", "Where-Object"),
-        ("%", "ForEach-Object"),
-        ("ac", "Add-Content"),
-        ("cat", "Get-Content"),
-        ("cd", "Set-Location"),
-        ("chdir", "Set-Location"),
-        ("clc", "Clear-Content"),
-        ("clv", "Clear-Variable"),
-        ("compare", "Compare-Object"),
-        ("copy", "Copy-Item"),
-        ("cp", "Copy-Item"),
-        ("cpi", "Copy-Item"),
-        ("del", "Remove-Item"),
-        ("diff", "Compare-Object"),
-        ("dir", "Get-ChildItem"),
-        ("echo", "Write-Output"),
-        ("erase", "Remove-Item"),
-        ("fl", "Format-List"),
-        ("foreach", "ForEach-Object"),
-        ("ft", "Format-Table"),
-        ("gal", "Get-Alias"),
-        ("gc", "Get-Content"),
-        ("gcb", "Get-Clipboard"),
-        ("gci", "Get-ChildItem"),
-        ("gcm", "Get-Command"),
-        ("gi", "Get-Item"),
-        ("gl", "Get-Location"),
-        ("gm", "Get-Member"),
-        ("gp", "Get-ItemProperty"),
-        ("gps", "Get-Process"),
-        ("gpv", "Get-ItemPropertyValue"),
-        ("group", "Group-Object"),
-        ("gu", "Get-Unique"),
-        ("gv", "Get-Variable"),
-        ("irm", "Invoke-RestMethod"),
-        ("iwr", "Invoke-WebRequest"),
-        ("kill", "Stop-Process"),
-        ("ls", "Get-ChildItem"),
-        ("md", "New-Item"),
-        ("measure", "Measure-Object"),
-        ("mi", "Move-Item"),
-        ("mkdir", "New-Item"),
-        ("move", "Move-Item"),
-        ("mv", "Move-Item"),
-        ("ni", "New-Item"),
-        ("popd", "Pop-Location"),
-        ("ps", "Get-Process"),
-        ("pushd", "Push-Location"),
-        ("pwd", "Get-Location"),
-        ("rd", "Remove-Item"),
-        ("ren", "Rename-Item"),
-        ("ri", "Remove-Item"),
-        ("rm", "Remove-Item"),
-        ("rmdir", "Remove-Item"),
-        ("rni", "Rename-Item"),
-        ("rv", "Remove-Variable"),
-        ("rvpa", "Resolve-Path"),
-        ("saps", "Start-Process"),
-        ("sc", "Set-Content"),
-        ("scb", "Set-Clipboard"),
-        ("select", "Select-Object"),
-        ("sl", "Set-Location"),
-        ("sleep", "Start-Sleep"),
-        ("sls", "Select-String"),
-        ("sort", "Sort-Object"),
-        ("spps", "Stop-Process"),
-        ("start", "Start-Process"),
-        ("sv", "Set-Variable"),
-        ("tee", "Tee-Object"),
-        ("tnc", "Test-NetConnection"),
-        ("type", "Get-Content"),
-        ("where", "Where-Object"),
-        ("write", "Write-Output"),
-    ];
+    let builtin_aliases = super::metadata::all_aliases();
 
     let make_alias_obj = |alias: &str, def: &str| {
         Value::Object(vec![
@@ -861,7 +494,7 @@ fn run_get_alias(args: &[EvalArg]) -> Result<BuiltinResult, String> {
     };
 
     if names.is_empty() {
-        let all = BUILTIN_ALIASES
+        let all = builtin_aliases
             .iter()
             .map(|(a, d)| make_alias_obj(a, d))
             .collect();
@@ -873,7 +506,7 @@ fn run_get_alias(args: &[EvalArg]) -> Result<BuiltinResult, String> {
     let mut all_ok = true;
     for q in names {
         let mut matched = false;
-        for (a, d) in BUILTIN_ALIASES {
+        for (a, d) in &builtin_aliases {
             if super::wildcard_match(&q, a) {
                 out.push(make_alias_obj(a, d));
                 matched = true;

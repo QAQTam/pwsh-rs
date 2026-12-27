@@ -2,7 +2,8 @@ use std::env;
 use std::process::ExitCode;
 use std::time::Instant;
 
-use pwsh_rs::cli::{CliAction, parse_args};
+use pwsh_rs::builtins::metadata;
+use pwsh_rs::cli::{CliAction, InventoryFormat, parse_args};
 use pwsh_rs::exec::{ExecOutcome, Executor};
 use pwsh_rs::fallback::run_fallback;
 use pwsh_rs::i18n;
@@ -84,6 +85,14 @@ fn main() -> ExitCode {
                 return ExitCode::from(1);
             }
         },
+        CliAction::Inventory(fmt) => {
+            let output = match fmt {
+                InventoryFormat::Tsv => metadata::format_inventory_tsv(),
+                InventoryFormat::Json => format!("{}\n", metadata::format_inventory_json()),
+            };
+            print!("{}", output);
+            return ExitCode::SUCCESS;
+        }
         CliAction::Fallback(reason) => {
             return handle_unsupported(
                 &raw_args,

@@ -8,6 +8,7 @@ pub mod fallback;
 pub mod i18n;
 pub mod lexer;
 pub mod methods;
+pub mod native_args;
 pub mod output;
 pub mod parser;
 pub mod platform;

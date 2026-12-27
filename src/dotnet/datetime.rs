@@ -681,7 +681,10 @@ fn parse_timespan_str(raw: &str) -> Result<i64, DotNetError> {
     let (secs, frac_ticks) = if let Some(sec_part) = parts.get(2) {
         if let Some((s_s, f_s)) = sec_part.split_once('.') {
             let s = s_s.parse::<i64>().map_err(|_| DotNetError::format("Invalid TimeSpan seconds"))?;
-            let padded = format!("{:0<7}", &f_s[..f_s.len().min(7)]);
+            if !f_s.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(DotNetError::format("Invalid TimeSpan fractional seconds"));
+            }
+            let padded = format!("{:0<7}", f_s.get(..f_s.len().min(7)).unwrap_or(f_s));
             let f = padded.parse::<i64>().unwrap_or(0);
             (s, f)
         } else {
@@ -722,14 +725,23 @@ impl GuidObj {
             )));
         }
         let lower = stripped.to_ascii_lowercase();
-        let canonical = format!(
-            "{}-{}-{}-{}-{}",
-            &lower[0..8],
-            &lower[8..12],
-            &lower[12..16],
-            &lower[16..20],
-            &lower[20..32]
-        );
+        let canonical = match (
+            lower.get(0..8),
+            lower.get(8..12),
+            lower.get(12..16),
+            lower.get(16..20),
+            lower.get(20..32),
+        ) {
+            (Some(a), Some(b), Some(c), Some(d), Some(e)) => {
+                format!("{a}-{b}-{c}-{d}-{e}")
+            }
+            _ => {
+                return Err(DotNetError::format(format!(
+                    "Unrecognized Guid format: '{}'",
+                    raw
+                )));
+            }
+        };
         Ok(Self { canonical })
     }
 }
@@ -967,7 +979,7 @@ fn format_dotnet_pattern(dt: &ZonedDateTime, fmt: &str) -> String {
             }
             'f' => {
                 let s = format!("{:03}", ms);
-                out.push_str(&s[..count.min(3)]);
+                out.push_str(s.get(..count.min(3)).unwrap_or(&s));
             }
             _ => {
                 for _ in 0..count {

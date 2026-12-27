@@ -50,3 +50,6 @@ tempfile = "3.27.0"
 lto = "thin"
 codegen-units = 1
 strip = true
+
+[lints.clippy]
+string_slice = "deny"
