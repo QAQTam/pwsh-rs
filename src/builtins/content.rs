@@ -22,6 +22,7 @@ pub fn run(
         BuiltinKind::GetContent => {
             let mut path_arg: Option<String> = None;
             let mut raw = false;
+            let mut as_byte_stream = false;
             let mut head: Option<usize> = None;
             let mut tail: Option<usize> = None;
             let mut encoding: Option<TextEncoding> = None;
@@ -31,6 +32,9 @@ pub fn run(
                 let a = &args[i];
                 if is_param(a, &["-raw"]) {
                     raw = true;
+                    i += 1;
+                } else if is_param(a, &["-asbytestream"]) {
+                    as_byte_stream = true;
                     i += 1;
                 } else if is_param(a, &["-path", "-literalpath"]) && i + 1 < args.len() {
                     path_arg = Some(args[i + 1].clone());
@@ -70,6 +74,9 @@ pub fn run(
             if head.is_some() && tail.is_some() {
                 return Err("Get-Content -TotalCount combined with -Tail".into());
             }
+            if as_byte_stream && encoding.is_some() {
+                return Err("Get-Content -AsByteStream cannot be combined with -Encoding".into());
+            }
 
             let Some(p) = path_arg else {
                 return Err("Get-Content missing path".into());
@@ -80,6 +87,24 @@ pub fn run(
             let full = resolve_path(ctx.cwd, &p);
             match fs::read(&full) {
                 Ok(bytes) => {
+                    if as_byte_stream {
+                        if raw {
+                            if bytes.is_empty() {
+                                return Ok(BuiltinResult::empty(true));
+                            }
+                            return Ok(BuiltinResult::values(vec![Value::RawBytes(bytes)]));
+                        }
+                        let selected: &[u8] = if let Some(h) = head {
+                            &bytes[..h.min(bytes.len())]
+                        } else if let Some(t) = tail {
+                            let start = bytes.len().saturating_sub(t);
+                            &bytes[start..]
+                        } else {
+                            &bytes[..]
+                        };
+                        let vals = selected.iter().map(|&b| Value::Int(b as i64)).collect();
+                        return Ok(BuiltinResult::values(vals));
+                    }
                     let content = decode_text_bytes(&bytes, encoding);
                     if raw {
                         if content.is_empty() {

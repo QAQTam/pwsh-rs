@@ -340,7 +340,12 @@ pub fn run_get_command(
     let mut i = 0;
     while i < args.len() {
         if let Some(s) = args[i].as_str() {
-            if is_param(&s, &["-name"]) && i + 1 < args.len() {
+            if is_param(&s, &["-name"]) {
+                if i + 1 >= args.len() {
+                    return Ok(BuiltinResult::error(format!(
+                        "Get-Command: Missing an argument for parameter 'Name'. Specify a parameter of type 'System.String[]' and try again.{eol}"
+                    )));
+                }
                 if let Some(list) = args[i + 1].as_str_list() {
                     names.extend(list);
                 }
@@ -453,12 +458,18 @@ fn canonical_builtin_name(kind: BuiltinKind) -> &'static str {
 }
 
 fn run_get_alias(args: &[EvalArg]) -> Result<BuiltinResult, String> {
+    let eol = eol();
     let mut names: Vec<String> = Vec::new();
     let mut silent = false;
     let mut i = 0;
     while i < args.len() {
         if let Some(s) = args[i].as_str() {
-            if is_param(&s, &["-name"]) && i + 1 < args.len() {
+            if is_param(&s, &["-name"]) {
+                if i + 1 >= args.len() {
+                    return Ok(BuiltinResult::error(format!(
+                        "Get-Alias: Missing an argument for parameter 'Name'. Specify a parameter of type 'System.String[]' and try again.{eol}"
+                    )));
+                }
                 if let Some(list) = args[i + 1].as_str_list() {
                     names.extend(list);
                 }
@@ -516,9 +527,8 @@ fn run_get_alias(args: &[EvalArg]) -> Result<BuiltinResult, String> {
             all_ok = false;
             if !silent {
                 err.push_str(&format!(
-                    "Get-Alias: This command cannot find a matching alias because an alias with the name '{}' does not exist.{}",
+                    "Get-Alias: This command cannot find a matching alias because an alias with the name '{}' does not exist.{eol}",
                     q,
-                    eol()
                 ));
             }
         }

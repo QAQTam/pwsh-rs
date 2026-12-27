@@ -22,6 +22,7 @@ fn official_language_tests_root() -> PathBuf {
 
 /// Curated modern PowerShell 7.3-7.7 Language test files from Microsoft's official repository.
 const OFFICIAL_SUITES: &[&str] = &[
+    // --- Core 16 baseline suites ---
     "Operators/ComparisonOperator.Tests.ps1",
     "Operators/NullConditional.Tests.ps1",
     "Operators/PipelineChainOperator.Tests.ps1",
@@ -38,6 +39,18 @@ const OFFICIAL_SUITES: &[&str] = &[
     "Scripting/NativeExecution/NativeWindowsTildeExpansion.Tests.ps1",
     "Scripting/SwitchRegex.Tests.ps1",
     "Scripting/TryCatch.Tests.ps1",
+    // --- Curated high-signal PS7 Language suites (+7 files -> 23 total) ---
+    // Excluded as host/runspace/Get-Help/TestCases-only noise:
+    //   Parser/{LineContinuance,MethodInvocation,ParameterBinding,Parser,Parsing,TypeAccelerator}
+    //   Scripting/{ActionPreference,CleanBlockErrorHandling,CmdletDeclaration,CommandErrorHandling,
+    //              CommonParameters,LineEndings,ScriptHelp}
+    "Parser/AutomaticVariables.Tests.ps1",
+    "Parser/Conversions.Tests.ps1",
+    "Scripting/OrderedAttributeForHashTables.Tests.ps1",
+    "Scripting/OutErrorVariable.Tests.ps1",
+    "Scripting/ParameterBinding.Tests.ps1",
+    "Scripting/PipelineBehaviour.Tests.ps1",
+    "Scripting/Trap.Tests.ps1",
 ];
 
 /// Pure PowerShell lightweight Pester assertion shim executed natively inside `pwsh-rs`.
@@ -688,8 +701,8 @@ fn official_ps7_language_scoreboard() {
     );
     eprintln!("============================================================================================");
 
-    eprintln!("\nTop 15 Unsupported Reasons (highest ROI next targets):");
-    for (idx, (reason, count)) in buckets.into_iter().take(15).enumerate() {
+    eprintln!("\nTop 25 Unsupported Reasons (highest ROI next targets):");
+    for (idx, (reason, count)) in buckets.into_iter().take(25).enumerate() {
         eprintln!("  {:>2}. {:>3}x  {}", idx + 1, count, reason);
     }
 

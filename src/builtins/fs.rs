@@ -29,7 +29,7 @@ pub fn run(
         BuiltinKind::GetChildItem => run_get_child_item(eval_args, ctx.cwd),
         BuiltinKind::GetItem => run_get_item(&args, ctx.cwd),
         BuiltinKind::NewItem => run_new_item(invoker_name, &args, ctx.cwd),
-        BuiltinKind::RemoveItem => run_remove_item(&args, ctx.cwd),
+        BuiltinKind::RemoveItem => run_remove_item(eval_args, ctx.cwd),
         BuiltinKind::CopyItem => run_copy_item(&args, ctx.cwd),
         BuiltinKind::MoveItem => run_move_item(&args, ctx.cwd),
         BuiltinKind::RenameItem => run_rename_item(&args, ctx.cwd),
@@ -774,64 +774,92 @@ fn run_new_item(invoker_name: &str, args: &[String], cwd: &Path) -> Result<Built
     Ok(BuiltinResult::values(vals))
 }
 
-fn run_remove_item(args: &[String], cwd: &Path) -> Result<BuiltinResult, String> {
+fn run_remove_item(eval_args: &[EvalArg], cwd: &Path) -> Result<BuiltinResult, String> {
     let eol = eol();
-    let mut path_arg: Option<String> = None;
+    let mut paths: Vec<String> = Vec::new();
     let mut recurse = false;
     let mut silent = false;
     let mut i = 0;
-    while i < args.len() {
-        let a = &args[i];
-        if is_param(a, &["-recurse"]) {
-            recurse = true;
-            i += 1;
-        } else if is_param(a, &["-force"]) {
-            i += 1;
-        } else if is_param(a, &["-path", "-literalpath"]) && i + 1 < args.len() {
-            path_arg = Some(args[i + 1].clone());
-            i += 2;
-        } else if is_param(a, &["-erroraction", "-ea"]) && i + 1 < args.len() {
-            silent = matches!(
-                args[i + 1].to_ascii_lowercase().as_str(),
-                "silentlycontinue" | "ignore"
-            );
-            i += 2;
-        } else if !a.starts_with('-') && path_arg.is_none() {
-            path_arg = Some(a.clone());
+    while i < eval_args.len() {
+        if let Some(a) = eval_args[i].as_str() {
+            if is_param(&a, &["-recurse"]) {
+                recurse = true;
+                i += 1;
+                continue;
+            }
+            if is_param(&a, &["-force"]) {
+                i += 1;
+                continue;
+            }
+            if is_param(&a, &["-path", "-literalpath"]) && i + 1 < eval_args.len() {
+                if let Some(list) = eval_args[i + 1].as_str_list() {
+                    paths.extend(list);
+                }
+                i += 2;
+                continue;
+            }
+            if is_param(&a, &["-erroraction", "-ea"]) && i + 1 < eval_args.len() {
+                if let Some(mode) = eval_args[i + 1].as_str() {
+                    silent = matches!(
+                        mode.to_ascii_lowercase().as_str(),
+                        "silentlycontinue" | "ignore"
+                    );
+                }
+                i += 2;
+                continue;
+            }
+            if a.starts_with('-') {
+                return Err(format!("Remove-Item unsupported arg '{}'", a));
+            }
+        }
+        if let Some(list) = eval_args[i].as_str_list() {
+            paths.extend(list);
             i += 1;
         } else {
-            return Err(format!("Remove-Item unsupported arg '{}'", a));
+            return Err("Remove-Item unsupported arg".into());
         }
     }
-    let Some(raw) = path_arg else {
+    if paths.is_empty() {
         return Err("Remove-Item missing path".into());
-    };
-    if raw.contains('*') || raw.contains('?') {
-        return Err("Remove-Item wildcard".into());
     }
-    let full = resolve_path(cwd, &raw);
-    if !full.exists() {
-        if silent {
-            return Ok(BuiltinResult::empty(true));
+    let mut errors = String::new();
+    let mut all_ok = true;
+    for raw in paths {
+        if raw.contains('*') || raw.contains('?') {
+            return Err("Remove-Item wildcard".into());
         }
-        return Ok(BuiltinResult::error(format!(
-            "{}{eol}",
-            i18n::err_path_not_found("Remove-Item", &full)
-        )));
-    }
-    let res = if full.is_dir() {
-        if recurse {
-            fs::remove_dir_all(&full)
+        let full = resolve_path(cwd, &raw);
+        if !full.exists() {
+            if !silent {
+                all_ok = false;
+                errors.push_str(&format!(
+                    "{}{eol}",
+                    i18n::err_path_not_found("Remove-Item", &full)
+                ));
+            }
+            continue;
+        }
+        let res = if full.is_dir() {
+            if recurse {
+                fs::remove_dir_all(&full)
+            } else {
+                fs::remove_dir(&full)
+            }
         } else {
-            fs::remove_dir(&full)
+            fs::remove_file(&full)
+        };
+        if let Err(e) = res {
+            if !silent {
+                all_ok = false;
+                errors.push_str(&format!("Remove-Item: {e}{eol}"));
+            }
         }
-    } else {
-        fs::remove_file(&full)
-    };
-    match res {
-        Ok(()) => Ok(BuiltinResult::empty(true)),
-        Err(e) => Ok(BuiltinResult::error(format!("Remove-Item: {e}{eol}"))),
     }
+    Ok(BuiltinResult {
+        values: Vec::new(),
+        stderr: errors.into_bytes(),
+        success: all_ok || silent,
+    })
 }
 
 fn run_copy_item(args: &[String], cwd: &Path) -> Result<BuiltinResult, String> {

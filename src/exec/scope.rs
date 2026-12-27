@@ -18,6 +18,7 @@ use super::Executor;
 pub struct ScopeFrame {
     pub(crate) vars: HashMap<String, Value>,
     pub(crate) private_vars: HashMap<String, Value>,
+    pub(crate) constraints: HashMap<String, CastType>,
     pub(crate) is_script: bool,
 }
 
@@ -26,6 +27,7 @@ impl ScopeFrame {
         Self {
             vars: HashMap::new(),
             private_vars: HashMap::new(),
+            constraints: HashMap::new(),
             is_script: true,
         }
     }
@@ -34,6 +36,7 @@ impl ScopeFrame {
         Self {
             vars: HashMap::new(),
             private_vars: HashMap::new(),
+            constraints: HashMap::new(),
             is_script: false,
         }
     }
@@ -140,6 +143,45 @@ impl Executor {
                     }
                 }
                 found_idx.and_then(|i| self.scopes[i].vars.get_mut(&key))
+            }
+        }
+    }
+
+    pub(super) fn get_var_constraint(&self, scope: VarScope, name: &str) -> Option<CastType> {
+        let key = name.to_ascii_lowercase();
+        let len = self.scopes.len();
+        if len == 0 {
+            return None;
+        }
+        match scope {
+            VarScope::Global => self.scopes[0].constraints.get(&key).copied(),
+            VarScope::Script => {
+                let idx = self.script_scope_index();
+                self.scopes[idx].constraints.get(&key).copied()
+            }
+            VarScope::Local | VarScope::Private | VarScope::Unqualified => {
+                self.scopes[len - 1].constraints.get(&key).copied()
+            }
+        }
+    }
+
+    pub(super) fn set_var_constraint(&mut self, scope: VarScope, name: &str, cast: CastType) {
+        let key = name.to_ascii_lowercase();
+        let len = self.scopes.len();
+        if len == 0 {
+            self.scopes.push(ScopeFrame::new_script());
+        }
+        let len = self.scopes.len();
+        match scope {
+            VarScope::Global => {
+                self.scopes[0].constraints.insert(key, cast);
+            }
+            VarScope::Script => {
+                let idx = self.script_scope_index();
+                self.scopes[idx].constraints.insert(key, cast);
+            }
+            VarScope::Local | VarScope::Private | VarScope::Unqualified => {
+                self.scopes[len - 1].constraints.insert(key, cast);
             }
         }
     }
@@ -605,6 +647,13 @@ impl Executor {
                         eval_sub(&cur, &rhs_val)?
                     }
                 };
+                let new_val = if let Some(cast) =
+                    self.get_var_constraint(VarScope::Unqualified, name)
+                {
+                    self.cast_value(cast, new_val)?
+                } else {
+                    new_val
+                };
                 self.set_var_scoped(VarScope::Unqualified, name, new_val.clone());
                 Ok(new_val)
             }
@@ -626,6 +675,11 @@ impl Executor {
                             .unwrap_or(Value::Null);
                         eval_sub(&cur, &rhs_val)?
                     }
+                };
+                let new_val = if let Some(cast) = self.get_var_constraint(*scope, name) {
+                    self.cast_value(cast, new_val)?
+                } else {
+                    new_val
                 };
                 self.set_var_scoped(*scope, name, new_val.clone());
                 Ok(new_val)
@@ -655,6 +709,7 @@ impl Executor {
                     }
                 };
                 let new_val = self.cast_value(*cast, raw_val)?;
+                self.set_var_constraint(*scope, name, *cast);
                 self.set_var_scoped(*scope, name, new_val.clone());
                 Ok(new_val)
             }

@@ -455,6 +455,8 @@ impl Executor {
                         "System.Management.Automation.ItemNotFoundException"
                     } else if msg.contains("is not recognized as a name of a cmdlet") {
                         "System.Management.Automation.CommandNotFoundException"
+                    } else if msg.contains("Missing an argument for parameter") {
+                        "System.Management.Automation.ParameterBindingException"
                     } else {
                         "System.Management.Automation.RuntimeException"
                     };
