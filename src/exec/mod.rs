@@ -67,6 +67,8 @@ pub struct Executor {
     return_signal: bool,
     /// Set by `throw [expr]` until caught by `try { ... } catch { ... }`
     thrown: Option<Value>,
+    /// Active `catch` block error stack (for bare `throw;` rethrow).
+    catch_error_stack: Vec<Value>,
     /// Depth of active `try { ... }` blocks (suppresses stderr for caught terminating errors)
     try_depth: usize,
     /// Recent errors stack (`$Error`, newest at index 0)
@@ -108,6 +110,7 @@ impl Executor {
             last_error_msg: None,
             return_signal: false,
             thrown: None,
+            catch_error_stack: Vec::new(),
             try_depth: 0,
             error_stack: Vec::new(),
             loop_signal: LoopSignal::None,
@@ -306,6 +309,7 @@ impl Executor {
             last_error_msg: None,
             return_signal: false,
             thrown: None,
+            catch_error_stack: Vec::new(),
             try_depth: 0,
             error_stack: Vec::new(),
             loop_signal: LoopSignal::None,

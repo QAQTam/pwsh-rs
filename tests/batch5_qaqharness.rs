@@ -100,3 +100,26 @@ fn raw_bytes_string_method_trim() {
     assert_eq!(code, 0, "stderr: {stderr}");
     assert_eq!(stdout.trim(), "hello-trim");
 }
+
+#[cfg(windows)]
+#[test]
+fn harness_env_probe_cim_and_psdrive_format_and_select() {
+    let (code, stdout, stderr) = run_pwsh(
+        "$drive = $env:SystemDrive.TrimEnd(':'); \
+         $os = Get-CimInstance Win32_OperatingSystem; \
+         $cs = Get-CimInstance Win32_ComputerSystem; \
+         $d = Get-PSDrive $drive; \
+         Write-Output ('CPU={0} RAM_TotalGB={1:N1} RAM_FreeGB={2:N1} D_FreeGB={3:N1}' -f $cs.NumberOfLogicalProcessors, ($os.TotalVisibleMemorySize/1MB), ($os.FreePhysicalMemory/1MB), ($d.Free/1GB)); \
+         Get-PSDrive $drive | Select-Object Used, Free",
+    );
+    assert_eq!(code, 0, "stderr: {stderr}");
+    assert!(
+        stdout.contains("CPU=")
+            && stdout.contains("RAM_TotalGB=")
+            && stdout.contains("RAM_FreeGB=")
+            && stdout.contains("D_FreeGB=")
+            && stdout.contains("Used")
+            && stdout.contains("Free"),
+        "unexpected stdout: {stdout}"
+    );
+}

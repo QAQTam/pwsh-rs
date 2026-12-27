@@ -424,32 +424,44 @@ impl Executor {
                 Value::Hashtable(entries) | Value::Object(entries) => Ok(Value::Hashtable(entries)),
                 other => Ok(other),
             },
-            CastType::Array | CastType::ObjectArray => match val {
-                Value::Null => Ok(Value::Null),
-                Value::Array(a) => Ok(Value::Array(a)),
-                other => Ok(Value::Array(vec![other])),
-            },
-            CastType::IntArray => match val {
-                Value::Null => Ok(Value::Null),
-                Value::Array(items) => {
-                    let mut out = Vec::with_capacity(items.len());
-                    for item in items {
-                        out.push(self.cast_value(CastType::Int, item)?);
-                    }
-                    Ok(Value::Array(out))
+            CastType::Array | CastType::ObjectArray => {
+                if val.is_null() {
+                    return Ok(Value::Null);
                 }
-                other => Ok(Value::Array(vec![self.cast_value(CastType::Int, other)?])),
-            },
-            CastType::StringArray => match val {
-                Value::Null => Ok(Value::Null),
-                Value::Array(items) => Ok(Value::Array(
-                    items
-                        .into_iter()
-                        .map(|v| Value::String(v.to_ps_string()))
-                        .collect(),
-                )),
-                other => Ok(Value::Array(vec![Value::String(other.to_ps_string())])),
-            },
+                match val {
+                    Value::Array(a) => Ok(Value::Array(a)),
+                    other => Ok(Value::Array(vec![other])),
+                }
+            }
+            CastType::IntArray => {
+                if val.is_null() {
+                    return Ok(Value::Null);
+                }
+                match val {
+                    Value::Array(items) => {
+                        let mut out = Vec::with_capacity(items.len());
+                        for item in items {
+                            out.push(self.cast_value(CastType::Int, item)?);
+                        }
+                        Ok(Value::Array(out))
+                    }
+                    other => Ok(Value::Array(vec![self.cast_value(CastType::Int, other)?])),
+                }
+            }
+            CastType::StringArray => {
+                if val.is_null() {
+                    return Ok(Value::Null);
+                }
+                match val {
+                    Value::Array(items) => Ok(Value::Array(
+                        items
+                            .into_iter()
+                            .map(|v| Value::String(v.to_ps_string()))
+                            .collect(),
+                    )),
+                    other => Ok(Value::Array(vec![Value::String(other.to_ps_string())])),
+                }
+            }
             CastType::Object => Ok(val),
             CastType::Version => {
                 let ctx = crate::dotnet::DotNetCtx {

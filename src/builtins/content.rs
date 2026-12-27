@@ -113,36 +113,52 @@ pub fn run(
         BuiltinKind::SetContent | BuiltinKind::AddContent => {
             let append = matches!(kind, BuiltinKind::AddContent);
             let mut path_arg: Option<String> = None;
-            let mut value_arg: Option<String> = None;
+            let mut value_lines: Option<Vec<String>> = None;
             let mut no_newline = false;
             let mut encoding = TextEncoding::Utf8;
-            let mut i = 0;
-            while i < args.len() {
-                let a = &args[i];
-                if is_param(a, &["-nonewline"]) {
-                    no_newline = true;
-                    i += 1;
-                } else if is_param(a, &["-path", "-literalpath"]) && i + 1 < args.len() {
-                    path_arg = Some(args[i + 1].clone());
-                    i += 2;
-                } else if is_param(a, &["-value"]) && i + 1 < args.len() {
-                    value_arg = Some(args[i + 1].clone());
-                    i += 2;
-                } else if is_param(a, &["-encoding"]) && i + 1 < args.len() {
-                    encoding = TextEncoding::parse(&args[i + 1])?;
-                    i += 2;
-                } else if !a.starts_with('-') {
-                    if path_arg.is_none() {
-                        path_arg = Some(a.clone());
-                    } else if value_arg.is_none() {
-                        value_arg = Some(a.clone());
-                    } else {
-                        return Err("Content cmdlet too many positional args".into());
+            let extract_lines = |arg: &EvalArg| -> Vec<String> {
+                match arg {
+                    EvalArg::List(items) => items.iter().map(|v| v.to_ps_string()).collect(),
+                    EvalArg::Value(Value::Array(items)) => {
+                        items.iter().map(|v| v.to_ps_string()).collect()
                     }
-                    i += 1;
-                } else {
-                    return Err(format!("Content cmdlet unsupported arg '{}'", a));
+                    EvalArg::Value(Value::Null) => Vec::new(),
+                    other => other.as_str().into_iter().collect(),
                 }
+            };
+            let mut i = 0;
+            while i < eval_args.len() {
+                if let Some(a) = eval_args[i].as_str() {
+                    if is_param(&a, &["-nonewline"]) {
+                        no_newline = true;
+                        i += 1;
+                        continue;
+                    } else if is_param(&a, &["-path", "-literalpath"]) && i + 1 < eval_args.len() {
+                        path_arg = eval_args[i + 1].as_str();
+                        i += 2;
+                        continue;
+                    } else if is_param(&a, &["-value"]) && i + 1 < eval_args.len() {
+                        value_lines = Some(extract_lines(&eval_args[i + 1]));
+                        i += 2;
+                        continue;
+                    } else if is_param(&a, &["-encoding"]) && i + 1 < eval_args.len() {
+                        if let Some(enc) = eval_args[i + 1].as_str() {
+                            encoding = TextEncoding::parse(&enc)?;
+                        }
+                        i += 2;
+                        continue;
+                    } else if a.starts_with('-') {
+                        return Err(format!("Content cmdlet unsupported arg '{}'", a));
+                    }
+                }
+                if path_arg.is_none() {
+                    path_arg = eval_args[i].as_str();
+                } else if value_lines.is_none() {
+                    value_lines = Some(extract_lines(&eval_args[i]));
+                } else {
+                    return Err("Content cmdlet too many positional args".into());
+                }
+                i += 1;
             }
             let Some(p) = path_arg else {
                 return Err("Content cmdlet missing path".into());
@@ -159,10 +175,14 @@ pub fn run(
                 .map_err(|e| format!("failed opening '{}': {}", full.display(), e))?;
 
             let mut text = String::new();
-            if let Some(val) = value_arg {
-                text.push_str(&val);
-                if !no_newline {
-                    text.push_str(eol);
+            if let Some(lines) = value_lines {
+                if no_newline {
+                    text.push_str(&lines.join(""));
+                } else {
+                    for line in lines {
+                        text.push_str(&line);
+                        text.push_str(eol);
+                    }
                 }
             } else if !ctx.input.is_empty() {
                 let lines = input_to_lines(ctx.input);

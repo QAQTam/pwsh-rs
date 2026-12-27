@@ -114,12 +114,19 @@ impl Executor {
             }
             Expr::DynamicCast { type_name, expr } => {
                 let val = self.eval_expr(expr)?;
-                match type_name.to_ascii_lowercase().as_str() {
+                let lower = type_name.to_ascii_lowercase();
+                match lower.as_str() {
                     "intptr" | "uintptr" | "system.intptr" | "system.uintptr" => val
                         .to_i64()
                         .map(Value::Int)
                         .ok_or_else(|| format!("cannot cast {:?} to [{}]", val, type_name)),
                     "ref" | "psreference" | "system.management.automation.psreference" => Ok(val),
+                    _ if (lower.starts_with("system.collections.generic.list[")
+                        || lower.starts_with("list["))
+                        && val.is_null() =>
+                    {
+                        Ok(Value::Null)
+                    }
                     _ => Err(format!("unsupported type cast '[{}]'", type_name)),
                 }
             }

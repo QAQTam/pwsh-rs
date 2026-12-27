@@ -322,8 +322,10 @@ impl DotNetObject for TupleObj {
         let Some(i) = idx.to_i64() else {
             return Value::Null;
         };
-        if i >= 0 && (i as usize) < self.items.len() {
-            self.items[i as usize].clone()
+        let len = self.items.len() as i64;
+        let pos = if i < 0 { len + i } else { i };
+        if pos >= 0 && pos < len {
+            self.items[pos as usize].clone()
         } else {
             Value::Null
         }

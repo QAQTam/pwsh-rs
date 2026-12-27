@@ -52,6 +52,13 @@ impl Executor {
                     self.restore_top_raw("_", prev_under);
                     let trap_sig = std::mem::replace(&mut self.loop_signal, prev_loop);
                     trap_res?;
+                    if self.return_signal
+                        || self.explicit_exit.is_some()
+                        || self.terminated
+                        || self.thrown.is_some()
+                    {
+                        break;
+                    }
                     match trap_sig {
                         LoopSignal::Continue => {
                             // `continue` inside trap suppresses error and resumes next statement
@@ -449,12 +456,14 @@ impl Executor {
                         c.types.is_empty() || error_matches_catch_types(&err_val, &c.types)
                     });
                     if let Some(cb) = matched_catch {
-                        let prev_under = self.insert_top_raw("_", err_val);
+                        let prev_under = self.insert_top_raw("_", err_val.clone());
+                        self.catch_error_stack.push(err_val);
                         let res = self.exec_statements(
                             &cb.body.statements,
                             capture.as_deref_mut(),
                             top_level,
                         );
+                        self.catch_error_stack.pop();
                         self.restore_top_raw("_", prev_under);
                         res?;
                     } else {
@@ -504,7 +513,11 @@ impl Executor {
                             make_error_object(v.to_ps_string())
                         }
                     }
-                    None => make_error_object("ScriptHalted".into()),
+                    None => self
+                        .catch_error_stack
+                        .last()
+                        .cloned()
+                        .unwrap_or_else(|| make_error_object("ScriptHalted".into())),
                 };
                 self.thrown = Some(err_obj);
                 self.last_success = false;

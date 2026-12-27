@@ -251,12 +251,13 @@ impl Value {
                 _ => Vec::new(),
             };
             let (_, full) = self.ps_type_info();
+            let type_names = match self {
+                Value::Object(entries) => build_object_type_names(entries),
+                _ => vec![Value::String(full.into())],
+            };
             return Value::Object(vec![
                 ("Properties".into(), Value::Array(props)),
-                (
-                    "TypeNames".into(),
-                    Value::Array(vec![Value::String(full.into())]),
-                ),
+                ("TypeNames".into(), Value::Array(type_names)),
             ]);
         }
         match self {
@@ -298,6 +299,9 @@ impl Value {
                 }
             },
             Value::Object(entries) => {
+                if lower == "pstypenames" {
+                    return Value::Array(build_object_type_names(entries));
+                }
                 if let Some((_, v)) = entries
                     .iter()
                     .find(|(k, _)| k.eq_ignore_ascii_case(prop))
@@ -693,6 +697,24 @@ pub fn flatten_into_stream(val: Value, stream: &mut Vec<Value>) {
         }
         other => stream.push(other),
     }
+}
+
+fn build_object_type_names(entries: &[(String, Value)]) -> Vec<Value> {
+    let mut names = Vec::with_capacity(3);
+    if let Some((_, v)) = entries
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("pstypename"))
+    {
+        let s = v.to_ps_string();
+        if !s.is_empty() {
+            names.push(Value::String(s));
+        }
+    }
+    names.push(Value::String(
+        "System.Management.Automation.PSCustomObject".into(),
+    ));
+    names.push(Value::String("System.Object".into()));
+    names
 }
 
 pub fn make_fs_entry(path: &Path, root: &Path) -> Option<FsEntry> {

@@ -17,7 +17,7 @@ pub fn run(
         BuiltinKind::WhereObject => run_where(args, ctx, runner),
         BuiltinKind::ForEachObject => run_foreach(args, ctx, runner),
         BuiltinKind::SelectObject => run_select(args, ctx, runner),
-        BuiltinKind::SortObject => run_sort(args, ctx),
+        BuiltinKind::SortObject => run_sort(args, ctx, runner),
         BuiltinKind::MeasureObject => run_measure(args, ctx),
         _ => unreachable!(),
     }
@@ -537,14 +537,31 @@ fn run_select(
     Ok(BuiltinResult::values(projected))
 }
 
-fn run_sort(args: &[EvalArg], ctx: &mut BuiltinContext<'_>) -> Result<BuiltinResult, String> {
-    let mut prop: Option<String> = None;
+fn run_sort(
+    args: &[EvalArg],
+    ctx: &mut BuiltinContext<'_>,
+    runner: &mut dyn ScriptBlockRunner,
+) -> Result<BuiltinResult, String> {
+    enum SortKey {
+        Property(String),
+        ScriptBlock(crate::ast::Script),
+    }
+
+    let mut sort_key: Option<SortKey> = None;
     let mut descending = false;
     let mut unique = false;
     let mut case_sensitive = false;
 
     let mut i = 0;
     while i < args.len() {
+        if let EvalArg::ScriptBlock(sb) = &args[i] {
+            if sort_key.is_none() {
+                sort_key = Some(SortKey::ScriptBlock(sb.clone()));
+                i += 1;
+                continue;
+            }
+            return Err("Sort-Object complex property expression".into());
+        }
         if let Some(s) = args[i].as_str() {
             if is_param(&s, &["-descending"]) {
                 descending = true;
@@ -562,12 +579,19 @@ fn run_sort(args: &[EvalArg], ctx: &mut BuiltinContext<'_>) -> Result<BuiltinRes
                 continue;
             }
             if is_param(&s, &["-property"]) && i + 1 < args.len() {
-                prop = args[i + 1].as_str();
+                match &args[i + 1] {
+                    EvalArg::ScriptBlock(sb) => {
+                        sort_key = Some(SortKey::ScriptBlock(sb.clone()));
+                    }
+                    other => {
+                        sort_key = other.as_str().map(SortKey::Property);
+                    }
+                }
                 i += 2;
                 continue;
             }
-            if !s.starts_with('-') && prop.is_none() {
-                prop = Some(s);
+            if !s.starts_with('-') && sort_key.is_none() {
+                sort_key = Some(SortKey::Property(s));
                 i += 1;
                 continue;
             }
@@ -576,40 +600,43 @@ fn run_sort(args: &[EvalArg], ctx: &mut BuiltinContext<'_>) -> Result<BuiltinRes
         return Err("Sort-Object complex property expression".into());
     }
 
-    let mut items = normalize_pipeline_input(ctx.input);
-    items.sort_by(|a, b| {
-        let ka = match &prop {
-            Some(p) => a.get_property(p),
-            None => a.clone(),
+    let raw_items = normalize_pipeline_input(ctx.input);
+    let mut keyed: Vec<(Value, Value)> = Vec::with_capacity(raw_items.len());
+    for item in raw_items {
+        let key = match &sort_key {
+            Some(SortKey::Property(p)) => item.get_property(p),
+            Some(SortKey::ScriptBlock(sb)) => {
+                let vals = runner.eval_block_with_item(sb, &item)?;
+                match vals.len() {
+                    0 => Value::Null,
+                    1 => vals.into_iter().next().unwrap(),
+                    _ => Value::Array(vals),
+                }
+            }
+            None => item.clone(),
         };
-        let kb = match &prop {
-            Some(p) => b.get_property(p),
-            None => b.clone(),
-        };
-        let ord = ps_compare(&ka, &kb, case_sensitive).unwrap_or(Ordering::Equal);
+        keyed.push((item, key));
+    }
+
+    keyed.sort_by(|(_, ka), (_, kb)| {
+        let ord = ps_compare(ka, kb, case_sensitive).unwrap_or(Ordering::Equal);
         if descending { ord.reverse() } else { ord }
     });
 
-    if unique {
-        let mut deduped: Vec<Value> = Vec::new();
-        for item in items {
-            let key = match &prop {
-                Some(p) => item.get_property(p),
-                None => item.clone(),
-            };
-            let dup = deduped.iter().any(|e| {
-                let ek = match &prop {
-                    Some(p) => e.get_property(p),
-                    None => e.clone(),
-                };
-                ps_equals(&ek, &key, case_sensitive)
-            });
-            if !dup {
-                deduped.push(item);
+    let items: Vec<Value> = if unique {
+        let mut deduped: Vec<(Value, Value)> = Vec::new();
+        for (item, key) in keyed {
+            if !deduped
+                .iter()
+                .any(|(_, ek)| ps_equals(ek, &key, case_sensitive))
+            {
+                deduped.push((item, key));
             }
         }
-        items = deduped;
-    }
+        deduped.into_iter().map(|(item, _)| item).collect()
+    } else {
+        keyed.into_iter().map(|(item, _)| item).collect()
+    };
 
     Ok(BuiltinResult::values(items))
 }
