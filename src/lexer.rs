@@ -371,7 +371,9 @@ pub fn tokenize(input: &str) -> LexOutcome {
                     continue;
                 }
             }
-            if is_delim_or_end(&chars, i + 1) {
+            if is_delim_or_end(&chars, i + 1)
+                || (is_expr_prev(&tokens) && chars.get(i + 1) == Some(&'{'))
+            {
                 tokens.push(SpannedToken { kind: Token::Question, spaced });
                 i += 1;
                 continue;
@@ -379,7 +381,12 @@ pub fn tokenize(input: &str) -> LexOutcome {
         }
 
         // Standalone ':' (ternary operator) when preceded by whitespace (supports both ` : 2` and ` :2`)
-        if ch == ':' && spaced {
+        // or directly between script-block ternary branches `${cond}?{...}:{...}`.
+        if ch == ':'
+            && (spaced
+                || (matches!(tokens.last().map(|t| &t.kind), Some(Token::RBrace))
+                    && chars.get(i + 1) == Some(&'{')))
+        {
             tokens.push(SpannedToken { kind: Token::Colon, spaced });
             i += 1;
             continue;

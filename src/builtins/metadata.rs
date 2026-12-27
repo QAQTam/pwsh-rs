@@ -207,7 +207,7 @@ pub const CMDLET_SPECS: &[CmdletSpec] = &[
         name: "Get-Content",
         module: MANAGEMENT,
         aliases: &["cat", "gc", "type"],
-        switches: &["-raw"],
+        switches: &["-raw", "-asbytestream"],
         values: &[
             "-path",
             "-literalpath",

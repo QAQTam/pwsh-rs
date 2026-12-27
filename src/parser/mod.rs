@@ -643,6 +643,59 @@ impl Parser {
         Ok(params)
     }
 
+    fn is_named_block_start(&self) -> Option<&'static str> {
+        if let Some(Token::Word(w)) = self.peek() {
+            if !w.quoted {
+                if let Some(lit) = w.as_simple_literal() {
+                    let lower = lit.to_ascii_lowercase();
+                    let kind = match lower.as_str() {
+                        "begin" => "begin",
+                        "process" => "process",
+                        "end" => "end",
+                        "clean" => "clean",
+                        _ => return None,
+                    };
+                    let mut k = 1;
+                    while matches!(self.peek_n(k), Some(Token::Newline)) {
+                        k += 1;
+                    }
+                    if matches!(self.peek_n(k), Some(Token::LBrace)) {
+                        return Some(kind);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn parse_named_blocks(
+        &mut self,
+    ) -> Result<(Option<Script>, Option<Script>, Option<Script>, Option<Script>), String> {
+        let mut begin = None;
+        let mut process = None;
+        let mut end = None;
+        let mut clean = None;
+
+        while !matches!(self.peek(), Some(Token::RBrace) | None) {
+            let Some(kind) = self.is_named_block_start() else {
+                return Err("unexpected statement outside begin/process/end/clean block".into());
+            };
+            self.pos += 1;
+            self.skip_newlines();
+            let blk = self.parse_braced_script()?;
+            match kind {
+                "begin" => begin = Some(blk),
+                "process" => process = Some(blk),
+                "end" => end = Some(blk),
+                "clean" => clean = Some(blk),
+                _ => unreachable!(),
+            }
+            self.skip_separators();
+        }
+        self.expect(Token::RBrace)?;
+        Ok((begin, process, end, clean))
+    }
+
     fn parse_function(&mut self) -> Result<Statement, String> {
         self.pos += 1; // consume 'function'
         self.skip_newlines();
@@ -681,55 +734,8 @@ impl Parser {
         }
 
         // Check for PS 7.3 named blocks: `begin {}`, `process {}`, `end {}`, `clean {}`
-        let is_named_block_start = |p: &Parser| -> Option<&'static str> {
-            if let Some(Token::Word(w)) = p.peek() {
-                if !w.quoted {
-                    if let Some(lit) = w.as_simple_literal() {
-                        let lower = lit.to_ascii_lowercase();
-                        let kind = match lower.as_str() {
-                            "begin" => "begin",
-                            "process" => "process",
-                            "end" => "end",
-                            "clean" => "clean",
-                            _ => return None,
-                        };
-                        let mut k = 1;
-                        while matches!(p.peek_n(k), Some(Token::Newline)) {
-                            k += 1;
-                        }
-                        if matches!(p.peek_n(k), Some(Token::LBrace)) {
-                            return Some(kind);
-                        }
-                    }
-                }
-            }
-            None
-        };
-
-        if is_named_block_start(self).is_some() {
-            let mut begin = None;
-            let mut process = None;
-            let mut end = None;
-            let mut clean = None;
-
-            while !matches!(self.peek(), Some(Token::RBrace) | None) {
-                let Some(kind) = is_named_block_start(self) else {
-                    return Err("unexpected statement outside begin/process/end/clean block".into());
-                };
-                self.pos += 1;
-                self.skip_newlines();
-                let blk = self.parse_braced_script()?;
-                match kind {
-                    "begin" => begin = Some(blk),
-                    "process" => process = Some(blk),
-                    "end" => end = Some(blk),
-                    "clean" => clean = Some(blk),
-                    _ => unreachable!(),
-                }
-                self.skip_separators();
-            }
-            self.expect(Token::RBrace)?;
-
+        if self.is_named_block_start().is_some() {
+            let (begin, process, end, clean) = self.parse_named_blocks()?;
             return Ok(Statement::Function(FunctionDef {
                 name,
                 params,
@@ -770,6 +776,52 @@ impl Parser {
         self.expect(Token::LBrace)?;
         let prev = self.allow_comma;
         self.allow_comma = true;
+        self.skip_separators();
+
+        // Optional leading `[CmdletBinding()] param(...)` / `param(...)` followed by named blocks
+        let mut statements = Vec::new();
+        let checkpoint = self.pos;
+        if self.try_skip_param_attributes() {
+            match self.parse_param_block() {
+                Ok(params) => {
+                    statements.push(Statement::Param(params));
+                    self.skip_separators();
+                }
+                Err(e) => {
+                    self.allow_comma = prev;
+                    return Err(e);
+                }
+            }
+        } else if let Some(Token::Word(w)) = self.peek() {
+            if !w.quoted && w.as_simple_literal().is_some_and(|s| s.eq_ignore_ascii_case("param")) {
+                match self.parse_param_block() {
+                    Ok(params) => {
+                        statements.push(Statement::Param(params));
+                        self.skip_separators();
+                    }
+                    Err(e) => {
+                        self.allow_comma = prev;
+                        return Err(e);
+                    }
+                }
+            }
+        }
+
+        if self.is_named_block_start().is_some() {
+            let res = self.parse_named_blocks();
+            self.allow_comma = prev;
+            let (begin, process, end, clean) = res?;
+            statements.push(Statement::NamedBlocks {
+                begin,
+                process,
+                end,
+                clean,
+            });
+            return Ok(Script { statements });
+        }
+
+        // No named blocks: rewind to original start and parse normal script body
+        self.pos = checkpoint;
         let res = self.parse_script_until(Some(Token::RBrace));
         self.allow_comma = prev;
         res

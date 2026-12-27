@@ -38,6 +38,12 @@ pub struct CatchClause {
 pub enum Statement {
     Chain(Chain),
     Param(Vec<ParamDef>),
+    NamedBlocks {
+        begin: Option<Script>,
+        process: Option<Script>,
+        end: Option<Script>,
+        clean: Option<Script>,
+    },
     Function(FunctionDef),
     If {
         branches: Vec<(Expr, Script)>,

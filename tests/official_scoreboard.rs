@@ -584,6 +584,14 @@ fn official_ps7_language_scoreboard() {
                     } else {
                         let stderr = String::from_utf8_lossy(&output.stderr);
                         let (status, reason) = classify_stderr(&stderr);
+                        if let Ok(filter) = std::env::var("SCOREBOARD_DUMP") {
+                            if filter.is_empty()
+                                || reason.contains(&filter)
+                                || filter.split('|').any(|f| !f.is_empty() && reason.contains(f))
+                            {
+                                eprintln!("DUMP [{:?}] [{}] {} => {}", status, rel, it.name, reason);
+                            }
+                        }
                         match status {
                             CaseStatus::Fail => {
                                 *fail.lock().unwrap() += 1;

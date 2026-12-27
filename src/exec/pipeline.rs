@@ -261,6 +261,62 @@ impl Executor {
                             .error_action
                             .is_some_and(ErrorActionMode::is_silent);
                         let stop = common.error_action == Some(ErrorActionMode::Stop);
+
+                        // Initialize `-OutVariable` / `-ErrorVariable` targets (unless `+var` append mode).
+                        let parse_var_spec = |spec: &str| -> (bool, VarScope, String) {
+                            let (append, rest) = if let Some(s) = spec.strip_prefix('+') {
+                                (true, s)
+                            } else {
+                                (false, spec)
+                            };
+                            let (scope, name) = if let Some((sc, nm)) = rest.split_once(':') {
+                                let vs = match sc.to_ascii_lowercase().as_str() {
+                                    "global" => VarScope::Global,
+                                    "script" => VarScope::Script,
+                                    "local" => VarScope::Local,
+                                    "private" => VarScope::Private,
+                                    _ => VarScope::Unqualified,
+                                };
+                                (vs, nm.to_string())
+                            } else {
+                                (VarScope::Unqualified, rest.to_string())
+                            };
+                            (append, scope, name)
+                        };
+                        let assign_stream_var =
+                            |exec: &mut Self, spec: &str, items: Vec<Value>| {
+                                let (append, scope, name) = parse_var_spec(spec);
+                                if name.is_empty() {
+                                    return;
+                                }
+                                let next_val = if append {
+                                    let existing = exec.resolve_var_scoped(scope, &name);
+                                    let mut arr = match existing {
+                                        Value::Null => Vec::new(),
+                                        Value::Array(a) => a,
+                                        other => vec![other],
+                                    };
+                                    arr.extend(items);
+                                    Value::Array(arr)
+                                } else {
+                                    Value::Array(items)
+                                };
+                                exec.set_var_scoped(scope, &name, next_val);
+                            };
+
+                        if let Some(ref ov) = common.out_variable {
+                            assign_stream_var(exec, ov, res.values.clone());
+                        }
+                        if let Some(ref ev) = common.error_variable {
+                            let mut err_items = Vec::new();
+                            if !res.success && !res.stderr.is_empty() {
+                                let err_msg =
+                                    String::from_utf8_lossy(&res.stderr).trim().to_string();
+                                err_items.push(make_typed_error_object("CmdletError", err_msg));
+                            }
+                            assign_stream_var(exec, ev, err_items);
+                        }
+
                         if !res.success && !res.stderr.is_empty() && common.error_action != Some(ErrorActionMode::Ignore) {
                             let err_msg = String::from_utf8_lossy(&res.stderr).trim().to_string();
                             exec.record_error(make_typed_error_object("CmdletError", err_msg));

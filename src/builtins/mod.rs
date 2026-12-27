@@ -226,9 +226,11 @@ impl ErrorActionMode {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct CommonParams {
     pub error_action: Option<ErrorActionMode>,
+    pub error_variable: Option<String>,
+    pub out_variable: Option<String>,
 }
 
 fn is_common_value_flag(lower: &str) -> bool {
@@ -241,6 +243,10 @@ fn is_common_value_flag(lower: &str) -> bool {
             | "-informationaction"
             | "-ia"
             | "-progressaction"
+            | "-errorvariable"
+            | "-ev"
+            | "-outvariable"
+            | "-ov"
     )
 }
 
@@ -298,6 +304,10 @@ pub fn extract_common_eval_args(args: &[EvalArg]) -> Result<(Vec<EvalArg>, Commo
                             ErrorActionMode::parse(val)
                                 .ok_or_else(|| format!("invalid -ErrorAction '{}'", val))?,
                         );
+                    } else if matches!(fl.as_str(), "-errorvariable" | "-ev") {
+                        common.error_variable = Some(val.to_string());
+                    } else if matches!(fl.as_str(), "-outvariable" | "-ov") {
+                        common.out_variable = Some(val.to_string());
                     }
                     i += 1;
                     continue;
@@ -314,6 +324,12 @@ pub fn extract_common_eval_args(args: &[EvalArg]) -> Result<(Vec<EvalArg>, Commo
                             ErrorActionMode::parse(&val)
                                 .ok_or_else(|| format!("invalid -ErrorAction '{}'", val))?,
                         );
+                    } else if matches!(lower.as_str(), "-errorvariable" | "-ev") {
+                        let val = args[i + 1].as_str().unwrap_or_default();
+                        common.error_variable = Some(val);
+                    } else if matches!(lower.as_str(), "-outvariable" | "-ov") {
+                        let val = args[i + 1].as_str().unwrap_or_default();
+                        common.out_variable = Some(val);
                     }
                     i += 2;
                     continue;

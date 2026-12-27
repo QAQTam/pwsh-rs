@@ -897,6 +897,29 @@ impl Executor {
             0
         };
 
+        if let [Statement::NamedBlocks {
+            begin,
+            process,
+            end,
+            clean,
+        }] = &script.statements[start_idx..]
+        {
+            let exec_res = self.exec_named_or_body(
+                None,
+                begin.as_ref(),
+                process.as_ref(),
+                end.as_ref(),
+                input,
+                &mut out,
+            );
+            if let Some(clean_blk) = clean {
+                self.run_clean_block(clean_blk);
+            }
+            self.return_signal = saved_return;
+            exec_res?;
+            return Ok(out);
+        }
+
         if !input.is_empty() {
             self.insert_top_raw("input", Value::Array(input.to_vec()));
         }
@@ -1011,77 +1034,98 @@ impl Executor {
             return Err(e);
         }
 
-        let exec_res = (|| -> Result<(), String> {
-            if let Some(ref body) = func.body {
-                if !input.is_empty() {
-                    self.insert_top_raw("input", Value::Array(input.to_vec()));
-                }
-                self.exec_statements(&body.statements, Some(&mut out), false)?;
-            } else {
-                if let Some(ref b) = func.begin {
-                    self.exec_statements(&b.statements, Some(&mut out), false)?;
-                }
-                if !self.return_signal
-                    && self.thrown.is_none()
-                    && !self.terminated
-                    && self.explicit_exit.is_none()
-                {
-                    if let Some(ref p) = func.process {
-                        if input.is_empty() {
-                            self.insert_top_raw("_", Value::Null);
-                            self.exec_statements(&p.statements, Some(&mut out), false)?;
-                            self.return_signal = false;
-                        } else {
-                            let items = crate::builtins::normalize_pipeline_input(input);
-                            for item in items {
-                                self.insert_top_raw("_", item);
-                                self.exec_statements(&p.statements, Some(&mut out), false)?;
-                                // In PowerShell, `return` inside `process {}` only ends the current item's invocation.
-                                self.return_signal = false;
-                                if self.thrown.is_some()
-                                    || self.terminated
-                                    || self.explicit_exit.is_some()
-                                {
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                }
-                if !self.return_signal
-                    && self.thrown.is_none()
-                    && !self.terminated
-                    && self.explicit_exit.is_none()
-                {
-                    if let Some(ref e) = func.end {
-                        self.exec_statements(&e.statements, Some(&mut out), false)?;
-                    }
-                }
-            }
-            Ok(())
-        })();
+        let exec_res = self.exec_named_or_body(
+            func.body.as_ref(),
+            func.begin.as_ref(),
+            func.process.as_ref(),
+            func.end.as_ref(),
+            input,
+            &mut out,
+        );
 
         // PowerShell 7.3 `clean {}` block ALWAYS runs (even after `return` or `throw`),
         // and its pipeline output is discarded while side effects are preserved.
         if let Some(ref clean_blk) = func.clean {
-            let saved_thrown = self.thrown.take();
-            let saved_terminated = std::mem::replace(&mut self.terminated, false);
-            let saved_ret = std::mem::replace(&mut self.return_signal, false);
-            let mut discarded = Vec::new();
-            let _ = self.exec_statements(&clean_blk.statements, Some(&mut discarded), false);
-            if self.thrown.is_none() {
-                self.thrown = saved_thrown;
-            }
-            if !self.terminated {
-                self.terminated = saved_terminated;
-            }
-            self.return_signal = saved_ret;
+            self.run_clean_block(clean_blk);
         }
 
         self.scopes.pop();
         self.return_signal = saved_return;
         exec_res?;
         Ok(out)
+    }
+
+    fn exec_named_or_body(
+        &mut self,
+        body: Option<&Script>,
+        begin: Option<&Script>,
+        process: Option<&Script>,
+        end: Option<&Script>,
+        input: &[Value],
+        out: &mut Vec<Value>,
+    ) -> Result<(), String> {
+        if let Some(body) = body {
+            if !input.is_empty() {
+                self.insert_top_raw("input", Value::Array(input.to_vec()));
+            }
+            self.exec_statements(&body.statements, Some(out), false)?;
+            return Ok(());
+        }
+        if let Some(b) = begin {
+            self.exec_statements(&b.statements, Some(out), false)?;
+        }
+        if !self.return_signal
+            && self.thrown.is_none()
+            && !self.terminated
+            && self.explicit_exit.is_none()
+        {
+            if let Some(p) = process {
+                if input.is_empty() {
+                    self.insert_top_raw("_", Value::Null);
+                    self.exec_statements(&p.statements, Some(out), false)?;
+                    self.return_signal = false;
+                } else {
+                    let items = crate::builtins::normalize_pipeline_input(input);
+                    for item in items {
+                        self.insert_top_raw("_", item);
+                        self.exec_statements(&p.statements, Some(out), false)?;
+                        // In PowerShell, `return` inside `process {}` only ends the current item's invocation.
+                        self.return_signal = false;
+                        if self.thrown.is_some()
+                            || self.terminated
+                            || self.explicit_exit.is_some()
+                        {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if !self.return_signal
+            && self.thrown.is_none()
+            && !self.terminated
+            && self.explicit_exit.is_none()
+        {
+            if let Some(e) = end {
+                self.exec_statements(&e.statements, Some(out), false)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn run_clean_block(&mut self, clean_blk: &Script) {
+        let saved_thrown = self.thrown.take();
+        let saved_terminated = std::mem::replace(&mut self.terminated, false);
+        let saved_ret = std::mem::replace(&mut self.return_signal, false);
+        let mut discarded = Vec::new();
+        let _ = self.exec_statements(&clean_blk.statements, Some(&mut discarded), false);
+        if self.thrown.is_none() {
+            self.thrown = saved_thrown;
+        }
+        if !self.terminated {
+            self.terminated = saved_terminated;
+        }
+        self.return_signal = saved_ret;
     }
 
     /// Execute `& { ... }` or `& $sb` in a new non-script local child scope.
@@ -1127,6 +1171,30 @@ impl Executor {
             self.insert_top_raw("args", Value::Array(pos_vals));
             0
         };
+
+        if let [Statement::NamedBlocks {
+            begin,
+            process,
+            end,
+            clean,
+        }] = &script.statements[start_idx..]
+        {
+            let exec_res = self.exec_named_or_body(
+                None,
+                begin.as_ref(),
+                process.as_ref(),
+                end.as_ref(),
+                input,
+                &mut out,
+            );
+            if let Some(clean_blk) = clean {
+                self.run_clean_block(clean_blk);
+            }
+            self.scopes.pop();
+            self.return_signal = saved_return;
+            exec_res?;
+            return Ok(out);
+        }
 
         if !input.is_empty() {
             self.insert_top_raw("input", Value::Array(input.to_vec()));

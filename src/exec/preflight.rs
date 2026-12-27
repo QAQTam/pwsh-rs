@@ -28,6 +28,26 @@ impl Executor {
                 }
                 Ok(())
             }
+            Statement::NamedBlocks {
+                begin,
+                process,
+                end,
+                clean,
+            } => {
+                if let Some(b) = begin {
+                    self.preflight_script(b)?;
+                }
+                if let Some(p) = process {
+                    self.preflight_script(p)?;
+                }
+                if let Some(e) = end {
+                    self.preflight_script(e)?;
+                }
+                if let Some(c) = clean {
+                    self.preflight_script(c)?;
+                }
+                Ok(())
+            }
             Statement::Function(def) => {
                 // Register function name so callers in the same script recognize it,
                 // but defer preflighting the body until invocation (matching real PowerShell).

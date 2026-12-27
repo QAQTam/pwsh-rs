@@ -560,6 +560,7 @@ impl Executor {
                 self.loop_signal = LoopSignal::Continue;
                 Ok(())
             }
+            Statement::NamedBlocks { .. } => Ok(()),
         }
     }
 }
