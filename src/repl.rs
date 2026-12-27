@@ -1,9 +1,10 @@
-use std::io::{self, BufRead, Write};
+use std::io::{self, Write};
 use std::time::Instant;
 
 use crate::exec::{ExecOutcome, Executor};
 use crate::fallback::run_fallback_with_env;
 use crate::i18n;
+use crate::line_editor::{LineEditor, ReadLineResult};
 use crate::parser::{ParseOutcome, parse_script};
 use crate::proc_guard;
 use crate::style;
@@ -24,14 +25,12 @@ pub fn run_repl(
         println!("{}", style::paint(&banner, style::DIM, color_out));
     }
 
-    let stdin = io::stdin();
-    let mut reader = stdin.lock();
-    let mut line_buf = String::new();
+    let mut editor = LineEditor::new();
     let mut pending = String::new();
 
     loop {
         proc_guard::clear_interrupted();
-        if pending.is_empty() {
+        let prompt = if pending.is_empty() {
             let ps = style::paint("PS ", style::BRIGHT_CYAN, color_out);
             let arrow_color = if executor.last_success() {
                 style::TABLE_HEADER
@@ -39,27 +38,24 @@ pub fn run_repl(
                 style::ERROR
             };
             let arrow = style::paint("> ", arrow_color, color_out);
-            print!("{}{}{}", ps, executor.cwd().display(), arrow);
+            format!("{}{}{}", ps, executor.cwd().display(), arrow)
         } else {
-            print!("{}", style::paint(">> ", style::WARNING, color_out));
-        }
-        let _ = io::stdout().flush();
+            style::paint(">> ", style::WARNING, color_out)
+        };
 
-        line_buf.clear();
-        match reader.read_line(&mut line_buf) {
-            Ok(0) => {
-                // On Windows, Ctrl+C while blocked in ReadConsoleW can return Ok(0) (ERROR_OPERATION_ABORTED).
-                // Distinguish Ctrl+C cancellation from true EOF so REPL stays alive!
-                if proc_guard::take_interrupted() {
-                    pending.clear();
-                    println!();
-                    continue;
-                }
-                // EOF (Ctrl+Z / closed stdin)
+        let line = match editor.read_line(&prompt) {
+            Ok(ReadLineResult::Line(s)) => s,
+            Ok(ReadLineResult::Interrupted) => {
+                pending.clear();
+                continue;
+            }
+            Ok(ReadLineResult::Eof) => {
                 if !pending.trim().is_empty() {
+                    let trimmed = pending.trim().to_string();
+                    editor.add_history(&trimmed);
                     if let Some(code) = eval_repl_input(
                         &mut executor,
-                        pending.trim(),
+                        &trimmed,
                         trace,
                         fallback_enabled,
                     ) {
@@ -68,30 +64,17 @@ pub fn run_repl(
                 }
                 return 0;
             }
-            Ok(_) => {
-                if proc_guard::take_interrupted() {
-                    pending.clear();
-                    println!();
-                    continue;
-                }
-            }
             Err(e) => {
-                // ERROR_OPERATION_ABORTED (995) or Interrupted means Ctrl+C cancelled input
-                if proc_guard::take_interrupted()
-                    || e.kind() == io::ErrorKind::Interrupted
-                    || e.raw_os_error() == Some(995)
-                {
-                    pending.clear();
-                    println!();
-                    continue;
-                }
                 let msg = i18n::err_stdin_read(&e);
                 eprintln!("{}", style::paint(&msg, style::ERROR, color_err));
                 return 1;
             }
-        }
+        };
 
-        pending.push_str(&line_buf);
+        if !pending.is_empty() {
+            pending.push('\n');
+        }
+        pending.push_str(&line);
         if needs_continuation(&pending) {
             continue;
         }
@@ -103,8 +86,13 @@ pub fn run_repl(
             continue;
         }
 
+        editor.add_history(&input);
+
         // Built-in REPL convenience commands
-        if input.eq_ignore_ascii_case("cls") || input.eq_ignore_ascii_case("clear-host") {
+        if input.eq_ignore_ascii_case("cls")
+            || input.eq_ignore_ascii_case("clear")
+            || input.eq_ignore_ascii_case("clear-host")
+        {
             print!("\x1b[2J\x1b[H");
             let _ = io::stdout().flush();
             continue;
