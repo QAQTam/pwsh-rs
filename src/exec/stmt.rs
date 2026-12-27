@@ -99,7 +99,7 @@ impl Executor {
         top_level: bool,
     ) -> Result<(), String> {
         match stmt {
-            Statement::Param(params) => self.bind_params(params, &[]),
+            Statement::Param(params) => self.bind_params(params, &[], &[], false, false, None),
             Statement::Function(def) => {
                 self.functions
                     .insert(def.name.to_ascii_lowercase(), def.clone());
@@ -533,6 +533,7 @@ impl Executor {
                         .cloned()
                         .unwrap_or_else(|| make_error_object("ScriptHalted".into())),
                 };
+                self.record_error(err_obj.clone());
                 self.thrown = Some(err_obj);
                 self.last_success = false;
                 Ok(())

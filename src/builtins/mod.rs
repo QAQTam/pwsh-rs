@@ -113,6 +113,7 @@ pub enum BuiltinKind {
     WriteInformation,
     OutNull,
     OutString,
+    ClearHost,
     JoinString,
     RefreshEnv,
     GetCommand,
@@ -370,6 +371,7 @@ pub fn run_builtin(
         | BuiltinKind::WriteInformation
         | BuiltinKind::OutNull
         | BuiltinKind::OutString
+        | BuiltinKind::ClearHost
         | BuiltinKind::JoinString
         | BuiltinKind::GetAlias
         | BuiltinKind::NewGuid
@@ -491,6 +493,88 @@ pub fn resolve_path(cwd: &Path, raw: &str) -> PathBuf {
     } else {
         cwd.join(p)
     }
+}
+
+pub fn has_wildcard(raw: &str) -> bool {
+    raw.contains('*') || raw.contains('?')
+}
+
+/// Expand PowerShell `*` / `?` wildcards in any path segment (both leaf like `*.toml`
+/// and parent directories like `crates/*/Cargo.toml`). Returns deterministically sorted
+/// matches without trailing verbatim prefixes.
+pub fn expand_wildcard_paths(cwd: &Path, raw: &str, force: bool) -> Vec<PathBuf> {
+    use std::path::Component;
+
+    let home_owned = user_home_dir().map(|p| p.to_string_lossy().into_owned());
+    let expanded = expand_tilde_with_home(raw, home_owned.as_deref());
+    let dirs_only = expanded.ends_with('/') || expanded.ends_with('\\');
+    let raw_path = Path::new(&expanded);
+
+    let mut current: Vec<PathBuf> = Vec::new();
+    let mut rest_start = Vec::new();
+    let mut comps = raw_path.components().peekable();
+
+    if raw_path.is_absolute() {
+        let mut root = PathBuf::new();
+        while let Some(c) = comps.peek().copied() {
+            match c {
+                Component::Prefix(_) | Component::RootDir => {
+                    root.push(c.as_os_str());
+                    comps.next();
+                }
+                _ => break,
+            }
+        }
+        current.push(root);
+    } else {
+        current.push(cwd.to_path_buf());
+    }
+    rest_start.extend(comps);
+
+    for comp in rest_start {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                for p in &mut current {
+                    p.push("..");
+                }
+            }
+            Component::Normal(os_seg) => {
+                let seg = os_seg.to_string_lossy();
+                if has_wildcard(&seg) {
+                    let mut next = Vec::new();
+                    for base in &current {
+                        let Ok(rd) = std::fs::read_dir(base) else {
+                            continue;
+                        };
+                        for entry in rd.flatten() {
+                            let path = entry.path();
+                            if !force && crate::platform::is_hidden_or_system(&path) {
+                                continue;
+                            }
+                            let name = entry.file_name().to_string_lossy().into_owned();
+                            if wildcard_match(&seg, &name) {
+                                next.push(strip_verbatim_prefix(&path));
+                            }
+                        }
+                    }
+                    current = next;
+                    if current.is_empty() {
+                        break;
+                    }
+                } else {
+                    for p in &mut current {
+                        p.push(os_seg);
+                    }
+                }
+            }
+            Component::Prefix(_) | Component::RootDir => {}
+        }
+    }
+
+    current.retain(|p| p.exists() && (!dirs_only || p.is_dir()));
+    current.sort_by_key(|p| p.to_string_lossy().to_lowercase());
+    current
 }
 
 pub fn strip_verbatim_prefix(path: &Path) -> PathBuf {

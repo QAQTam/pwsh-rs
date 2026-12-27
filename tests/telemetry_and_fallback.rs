@@ -30,9 +30,9 @@ fn fallback_is_disabled_by_default_and_logs_failures() {
     // 2. Unsupported commands fail fast (no fallback by default) and get recorded with precise buckets.
     let gap_commands = [
         "[System.Net.IPAddress]::Loopback",
-        "Get-Process",
-        "Get-Process",
-        "Get-ChildItem -Include *.rs",
+        "Get-Service",
+        "Get-Service",
+        "Get-ChildItem -Attributes ReadOnly",
         "'hello'.Normalize()",
     ];
 
@@ -58,8 +58,21 @@ fn fallback_is_disabled_by_default_and_logs_failures() {
             stderr
         );
         assert!(
-            stderr.contains("pwsh-rs:"),
-            "unexpected stderr for '{}': {}",
+            !stderr.contains("pwsh-rs:"),
+            "stderr must not leak pwsh-rs identity for '{}': {}",
+            cmd,
+            stderr
+        );
+        assert!(
+            stderr.contains("is not recognized")
+                || stderr.contains("A parameter cannot be found")
+                || stderr.contains("Unable to find type")
+                || stderr.contains("Unable to resolve")
+                || stderr.contains("Method invocation failed")
+                || stderr.contains("无法将")
+                || stderr.contains("找不到")
+                || stderr.contains("方法调用失败"),
+            "unexpected official-style stderr for '{}': {}",
             cmd,
             stderr
         );
@@ -73,10 +86,10 @@ fn fallback_is_disabled_by_default_and_logs_failures() {
         .unwrap();
     assert_eq!(stats.status.code(), Some(0));
     let report = String::from_utf8_lossy(&stats.stdout);
-    assert!(report.contains("unknown_cmd:Get-Process"), "report:\n{}", report);
+    assert!(report.contains("unknown_cmd:Get-Service"), "report:\n{}", report);
     assert!(report.contains("2x"), "report:\n{}", report);
     assert!(
-        report.contains("param:Get-ChildItem:-Include"),
+        report.contains("param:Get-ChildItem:-Attributes"),
         "report:\n{}",
         report
     );
@@ -180,7 +193,9 @@ fn interactive_repl_persists_state_and_survives_errors() {
     assert!(stdout.contains("15"), "stdout:\n{}", stdout);
     assert!(stdout.contains("6"), "stdout:\n{}", stdout);
     assert!(
-        stderr.contains("pwsh-rs:") && !stderr.contains("PS_FALLBACK=1"),
+        !stderr.contains("pwsh-rs:")
+            && !stderr.contains("PS_FALLBACK=1")
+            && (stderr.contains("is not recognized") || stderr.contains("无法将")),
         "stderr:\n{}",
         stderr
     );
@@ -201,8 +216,9 @@ fn i18n_supports_simplified_chinese_and_english_diagnostics() {
         .unwrap();
     assert_eq!(zh_typo.status.code(), Some(1));
     let zh_typo_err = String::from_utf8_lossy(&zh_typo.stderr);
-    assert!(zh_typo_err.contains("找不到命令 'lss'"), "stderr:\n{}", zh_typo_err);
+    assert!(zh_typo_err.contains("无法将“lss”项识别为 cmdlet"), "stderr:\n{}", zh_typo_err);
     assert!(zh_typo_err.contains("你是不是想输入 'ls'"), "stderr:\n{}", zh_typo_err);
+    assert!(!zh_typo_err.contains("pwsh-rs:"));
     assert!(!zh_typo_err.contains("PS_FALLBACK=1"));
 
     // 2. Simplified Chinese: runtime builtin error (`cd` missing dir)
@@ -232,8 +248,9 @@ fn i18n_supports_simplified_chinese_and_english_diagnostics() {
         .unwrap();
     assert_eq!(en_typo.status.code(), Some(1));
     let en_typo_err = String::from_utf8_lossy(&en_typo.stderr);
-    assert!(en_typo_err.contains("command not found: 'lss'"), "stderr:\n{}", en_typo_err);
-    assert!(en_typo_err.contains("did you mean 'ls'"), "stderr:\n{}", en_typo_err);
+    assert!(en_typo_err.contains("The term 'lss' is not recognized"), "stderr:\n{}", en_typo_err);
+    assert!(en_typo_err.contains("Did you mean 'ls'"), "stderr:\n{}", en_typo_err);
+    assert!(!en_typo_err.contains("pwsh-rs:"));
     assert!(!en_typo_err.contains("PS_FALLBACK=1"));
 }
 
@@ -309,7 +326,7 @@ fn fallback_rejects_self_recursion_instead_of_fork_bombing() {
     // Pointing PWSH_RS_FALLBACK_BIN back to pwsh-rs itself (or hitting depth >= 1)
     // must fail fast with a recursive fallback error instead of spawning infinitely.
     let out = Command::new(&bin)
-        .args(["-NoProfile", "-Command", "Get-Process"])
+        .args(["-NoProfile", "-Command", "Get-Service"])
         .env("PS_FALLBACK", "1")
         .env("PS_LOG", "0")
         .env("PWSH_RS_FALLBACK_BIN", &bin)

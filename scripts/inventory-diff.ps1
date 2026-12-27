@@ -42,36 +42,92 @@ foreach ($line in $invLines | Select-Object -Skip 1) {
     }
 }
 
-# 2. Scan upstream PowerShell C# `[Cmdlet(...)]` declarations (handles multi-line attributes)
+# 2. Scan upstream PowerShell C# classes (with base-class parameter inheritance) & `[Cmdlet(...)]`
 $srcDir = Join-Path $UpstreamPath 'src'
 if (-not (Test-Path $srcDir)) {
     throw "Upstream PowerShell src directory not found: $srcDir"
 }
 
-$verbMap = @{}
+$classDeclRegex = [regex]'(?m)\b(?:public|internal|abstract|sealed|partial)\s+(?:(?:abstract|sealed|partial)\s+)*class\s+(\w+)(?:<[^>]+>)?\s*(?::\s*([^{\r\n]+))?'
 $cmdAttrRegex = [regex]'\[Cmdlet\s*\(\s*(?:Verbs\w+\.(\w+)|"([^"]+)")\s*,\s*(?:[^,"]+?\.)?"?([^",\)\s]+)"?'
-$paramAttrRegex = [regex]'\[Parameter\b[^\]]*\][\s\S]{0,200}?\bpublic\s+[\w<>\[\]\?\.]+\s+(\w+)\s*\{'
+$paramAttrRegex = [regex]'\[Parameter\b[^\]]*\][\s\S]{0,200}?\bpublic\s+(?:override\s+|virtual\s+|new\s+)?[\w<>\[\]\?\.,\s]+?\s+(\w+)\s*\{'
 
-$upstream = @{}
+# Map className -> @{ Bases = [string[]]; Params = [HashSet<string>] } (merges partial classes across files)
+$classes = @{}
+$cmdletFiles = @()
 Get-ChildItem $srcDir -Recurse -Filter '*.cs' | Where-Object { $_.FullName -notmatch '\\obj\\|\\bin\\|\\test\\' } | ForEach-Object {
     $text = Get-Content $_.FullName -Raw
-    if (-not $text.Contains('[Cmdlet(')) { return }
     $mod = ($_.FullName -replace '.*\\src\\([^\\]+)\\.*', '$1')
-    $m = $cmdAttrRegex.Match($text)
+    $fileParams = @()
+    foreach ($pm in $paramAttrRegex.Matches($text)) {
+        $fileParams += $pm.Groups[1].Value.ToLowerInvariant()
+    }
+    $cmList = $classDeclRegex.Matches($text)
+    if ($cmList.Count -gt 0) {
+        $primaryName = $cmList[0].Groups[1].Value
+        if (-not $classes.ContainsKey($primaryName)) {
+            $classes[$primaryName] = @{
+                Bases  = New-Object System.Collections.Generic.List[string]
+                Params = New-Object System.Collections.Generic.HashSet[string]
+            }
+        }
+        $entry = $classes[$primaryName]
+        if ($cmList[0].Groups[2].Success) {
+            foreach ($b in ($cmList[0].Groups[2].Value -split ',')) {
+                $cleanBase = ($b.Trim() -replace '<.*$', '').Trim()
+                if ($cleanBase -and $cleanBase -notmatch '^I[A-Z]' -and -not $entry.Bases.Contains($cleanBase)) {
+                    $entry.Bases.Add($cleanBase)
+                }
+            }
+        }
+        foreach ($p in $fileParams) {
+            [void]$entry.Params.Add($p)
+        }
+    }
+    if ($text.Contains('[Cmdlet(')) {
+        $cmdletFiles += [PSCustomObject]@{
+            Text      = $text
+            Mod       = $mod
+            ClassName = if ($cmList.Count -gt 0) { $cmList[0].Groups[1].Value } else { '' }
+            Params    = $fileParams
+        }
+    }
+}
+
+function Get-InheritedParams([string]$className) {
+    $result = New-Object System.Collections.Generic.HashSet[string]
+    $visited = New-Object System.Collections.Generic.HashSet[string]
+    $queue = New-Object System.Collections.Generic.Queue[string]
+    if ($className) { $queue.Enqueue($className) }
+    while ($queue.Count -gt 0) {
+        $cur = $queue.Dequeue()
+        if (-not $visited.Add($cur)) { continue }
+        if ($classes.ContainsKey($cur)) {
+            $info = $classes[$cur]
+            foreach ($p in $info.Params) { [void]$result.Add($p) }
+            foreach ($b in $info.Bases) { $queue.Enqueue($b) }
+        }
+    }
+    return @($result | Sort-Object)
+}
+
+$upstream = @{}
+foreach ($cf in $cmdletFiles) {
+    $m = $cmdAttrRegex.Match($cf.Text)
     while ($m.Success) {
         $verb = if ($m.Groups[1].Success) { $m.Groups[1].Value } else { $m.Groups[2].Value }
         $noun = $m.Groups[3].Value
         $name = "$verb-$noun"
         $key = $name.ToLowerInvariant()
         if ($key -notmatch '^remove-myobjecttype' -and -not $upstream.ContainsKey($key)) {
-            $pNames = @()
-            foreach ($pm in $paramAttrRegex.Matches($text)) {
-                $pNames += $pm.Groups[1].Value.ToLowerInvariant()
+            $allParams = Get-InheritedParams $cf.ClassName
+            if ($allParams.Count -eq 0) {
+                $allParams = @($cf.Params | Sort-Object -Unique)
             }
             $upstream[$key] = [PSCustomObject]@{
                 Name   = $name
-                Module = $mod
-                Params = ($pNames | Sort-Object -Unique)
+                Module = $cf.Mod
+                Params = $allParams
             }
         }
         $m = $m.NextMatch()

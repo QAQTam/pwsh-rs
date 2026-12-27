@@ -63,6 +63,7 @@ pub(super) fn resolve_cast_type(name: &str) -> Option<CastType> {
         "object[]" | "system.object[]" => Some(CastType::ObjectArray),
         "int[]" | "int32[]" | "int64[]" | "system.int32[]" => Some(CastType::IntArray),
         "string[]" | "system.string[]" => Some(CastType::StringArray),
+        "bool[]" | "boolean[]" | "system.boolean[]" => Some(CastType::BoolArray),
         "object" | "system.object" => Some(CastType::Object),
         "version" | "system.version" | "semver"
         | "system.management.automation.semanticversion" => Some(CastType::Version),

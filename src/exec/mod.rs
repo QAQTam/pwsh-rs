@@ -65,6 +65,10 @@ pub struct Executor {
     last_error_msg: Option<String>,
     /// Active stderr capture sink when executing inside `2>` / `*>` redirection.
     captured_err: Option<Vec<u8>>,
+    /// Active `-ErrorVariable` collection sinks across nested command/function calls.
+    active_error_sinks: Vec<Vec<Value>>,
+    /// Tracks whether the current element is downstream of a pipe (`idx > 0`).
+    in_pipeline_consumer: bool,
     /// Set by `return [expr]` inside a function or script
     return_signal: bool,
     /// Set by `throw [expr]` until caught by `try { ... } catch { ... }`
@@ -111,6 +115,8 @@ impl Executor {
             terminated: false,
             last_error_msg: None,
             captured_err: None,
+            active_error_sinks: Vec::new(),
+            in_pipeline_consumer: false,
             return_signal: false,
             thrown: None,
             catch_error_stack: Vec::new(),
@@ -206,6 +212,9 @@ impl Executor {
     }
 
     pub(super) fn record_error(&mut self, err: Value) {
+        for sink in &mut self.active_error_sinks {
+            sink.push(err.clone());
+        }
         self.error_stack.insert(0, err);
         if self.error_stack.len() > 256 {
             self.error_stack.truncate(256);
@@ -232,8 +241,16 @@ impl Executor {
             .map(|s| EvalArg::Value(Value::String(s.clone())))
             .collect();
         let start_idx = if let Some(Statement::Param(params)) = script.statements.first() {
-            if let Err(reason) = self.bind_params(params, &eval_args) {
+            if let Err(reason) = self.bind_params(params, &eval_args, &[], false, false, None) {
                 return ExecOutcome::Fallback(reason);
+            }
+            if self.thrown.is_some() {
+                let err_val = self.thrown.take().unwrap();
+                let msg = err_val.get_property("Message").to_ps_string();
+                let line = format!("Exception: {}\n", msg);
+                let _ = io::stderr().write_all(line.as_bytes());
+                self.last_success = false;
+                return ExecOutcome::Completed(1);
             }
             1
         } else {
@@ -311,6 +328,8 @@ impl Executor {
             terminated: false,
             last_error_msg: None,
             captured_err: None,
+            active_error_sinks: Vec::new(),
+            in_pipeline_consumer: false,
             return_signal: false,
             thrown: None,
             catch_error_stack: Vec::new(),

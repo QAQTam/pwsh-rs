@@ -178,6 +178,15 @@ impl Value {
                 .collect::<Vec<_>>()
                 .join(" "),
             Value::Object(entries) | Value::Hashtable(entries) => {
+                if let Value::Object(obj_entries) = self {
+                    let is_err_record = obj_entries.iter().any(|(k, _)| k == "ErrorType")
+                        && obj_entries.iter().any(|(k, _)| k == "FullyQualifiedErrorId");
+                    if is_err_record {
+                        if let Some((_, msg)) = obj_entries.iter().find(|(k, _)| k == "Message") {
+                            return msg.to_ps_string();
+                        }
+                    }
+                }
                 let inner = entries
                     .iter()
                     .map(|(k, v)| format!("{}={}", k, v.to_ps_string()))

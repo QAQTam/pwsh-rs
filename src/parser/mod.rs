@@ -214,7 +214,27 @@ impl Parser {
             _ => return Err("expected 'in' in foreach".into()),
         }
 
-        let iterable = self.parse_expr()?;
+        let checkpoint = self.pos;
+        let iterable = if self.starts_expression() {
+            let expr = self.parse_expr()?;
+            self.skip_newlines();
+            if matches!(self.peek(), Some(Token::Pipe)) {
+                self.pos = checkpoint;
+                let pipe = self.parse_pipeline()?;
+                Expr::Paren(Box::new(Chain {
+                    first: pipe,
+                    rest: Vec::new(),
+                }))
+            } else {
+                expr
+            }
+        } else {
+            let pipe = self.parse_pipeline()?;
+            Expr::Paren(Box::new(Chain {
+                first: pipe,
+                rest: Vec::new(),
+            }))
+        };
         self.skip_newlines();
         self.expect(Token::RParen)?;
         self.skip_newlines();
@@ -494,36 +514,83 @@ impl Parser {
         }
     }
 
-    /// If the upcoming tokens are one or more PowerShell attribute blocks (`[CmdletBinding()]`,
-    /// `[OutputType([string])]`, etc.) followed immediately by `param(...)`, skip the attribute
-    /// blocks so the parser is positioned right on `param` and return `true`. Otherwise restore
-    /// `self.pos` and return `false`.
-    fn try_skip_param_attributes(&mut self) -> bool {
+    /// If the upcoming tokens are one or more PowerShell attribute blocks (`[CmdletBinding(...)]`,
+    /// `[OutputType([string])]`, etc.) followed immediately by `param(...)`, consume the attribute
+    /// blocks, returning `(true, has_cmdlet_binding, default_parameter_set_name)` positioned on
+    /// `param`. Otherwise restore `self.pos` and return `(false, false, None)`.
+    fn try_parse_param_attributes(&mut self) -> (bool, bool, Option<String>) {
         if !matches!(self.peek(), Some(Token::LBracket)) {
-            return false;
+            return (false, false, None);
         }
         let saved = self.pos;
         let mut skipped_any = false;
+        let mut has_cmdlet_binding = false;
+        let mut default_param_set: Option<String> = None;
         while matches!(self.peek(), Some(Token::LBracket)) {
+            let attr_start = self.pos;
             self.pos += 1; // consume `[`
+            let attr_name = match self.peek() {
+                Some(Token::Word(w)) if !w.quoted => {
+                    w.as_simple_literal().unwrap_or("").to_string()
+                }
+                _ => String::new(),
+            };
+            self.pos = attr_start + 1;
             let mut bracket_depth = 1usize;
             let mut saw_paren = false;
+            let mut paren_tokens: Vec<Token> = Vec::new();
+            let mut in_top_paren = false;
+            let mut paren_depth = 0usize;
             while let Some(tok) = self.next() {
                 match tok.kind {
-                    Token::LBracket => bracket_depth += 1,
+                    Token::LBracket => {
+                        bracket_depth += 1;
+                        if in_top_paren {
+                            paren_tokens.push(Token::LBracket);
+                        }
+                    }
                     Token::RBracket => {
                         bracket_depth -= 1;
                         if bracket_depth == 0 {
                             break;
                         }
+                        if in_top_paren {
+                            paren_tokens.push(Token::RBracket);
+                        }
                     }
-                    Token::LParen => saw_paren = true,
-                    _ => {}
+                    Token::LParen => {
+                        saw_paren = true;
+                        paren_depth += 1;
+                        if paren_depth == 1 && bracket_depth == 1 {
+                            in_top_paren = true;
+                        } else if in_top_paren {
+                            paren_tokens.push(Token::LParen);
+                        }
+                    }
+                    Token::RParen => {
+                        if in_top_paren && paren_depth == 1 && bracket_depth == 1 {
+                            in_top_paren = false;
+                        } else if in_top_paren {
+                            paren_tokens.push(Token::RParen);
+                        }
+                        paren_depth = paren_depth.saturating_sub(1);
+                    }
+                    other => {
+                        if in_top_paren {
+                            paren_tokens.push(other);
+                        }
+                    }
                 }
             }
             if bracket_depth != 0 || !saw_paren {
                 self.pos = saved;
-                return false;
+                return (false, false, None);
+            }
+            let attr_lower = attr_name.to_ascii_lowercase();
+            let attr_short = attr_lower.rsplit('.').next().unwrap_or(&attr_lower);
+            if attr_short == "cmdletbinding" {
+                has_cmdlet_binding = true;
+                parse_cmdlet_binding_attr_tokens(&paren_tokens, &mut default_param_set);
             }
             skipped_any = true;
             self.skip_newlines();
@@ -535,12 +602,16 @@ impl Parser {
                     && w.as_simple_literal()
                         .is_some_and(|s| s.eq_ignore_ascii_case("param"))
                 {
-                    return true;
+                    return (true, has_cmdlet_binding, default_param_set);
                 }
             }
         }
         self.pos = saved;
-        false
+        (false, false, None)
+    }
+
+    fn try_skip_param_attributes(&mut self) -> bool {
+        self.try_parse_param_attributes().0
     }
 
     fn parse_param_block(&mut self) -> Result<Vec<ParamDef>, String> {
@@ -557,43 +628,204 @@ impl Parser {
         while !matches!(self.peek(), Some(Token::RParen) | None) {
             let mut cast: Option<CastType> = None;
             let mut is_switch = false;
+            let mut mandatory = false;
+            let mut position: Option<usize> = None;
+            let mut value_from_pipeline = false;
+            let mut value_from_pipeline_by_property_name = false;
+            let mut value_from_remaining_args = false;
+            let mut allow_null = false;
+            let mut allow_empty_string = false;
+            let mut allow_empty_collection = false;
+            let mut parameter_set_name: Option<String> = None;
+            let mut aliases: Vec<String> = Vec::new();
+            let mut validate_set: Option<Vec<String>> = None;
+            let mut validate_set_ignore_case = true;
+            let mut validate_set_error_message: Option<String> = None;
+            let mut validate_not_null_or_empty = false;
+            let mut validate_range: Option<(f64, f64)> = None;
+            let mut validate_pattern: Option<(String, Option<String>)> = None;
+            let mut validate_script: Option<(Script, String, Option<String>)> = None;
 
-            // Optional attributes like `[Parameter(...)]` and type casts like `[int]`, `[switch]`, `[object[]]`
+            // Optional attributes like `[Parameter(...)]`, `[Alias(...)]`, `[ValidateSet(...)]`,
+            // `[ValidateNotNullOrEmpty()]`, `[ValidateRange(...)]`, `[AllowNull()]`,
+            // `[AllowEmptyString()]`, `[AllowEmptyCollection()]`, and type casts like `[int]`, `[switch]`.
             while matches!(self.peek(), Some(Token::LBracket)) {
                 let save = self.pos;
                 self.pos += 1;
-                let _type_word = match self.next() {
+                let attr_name = match self.next() {
                     Some(SpannedToken {
                         kind: Token::Word(w),
                         ..
                     }) if !w.quoted => w.as_simple_literal().unwrap_or("").to_string(),
                     _ => return Err("complex parameter attribute '[...]'".into()),
                 };
-                // Skip optional attribute arguments e.g. `[Parameter(Mandatory)]`
                 if matches!(self.peek(), Some(Token::LParen)) {
-                    let mut depth = 0usize;
-                    while let Some(tok) = self.next() {
-                        match tok.kind {
-                            Token::LParen => depth += 1,
-                            Token::RParen => {
-                                depth -= 1;
-                                if depth == 0 {
-                                    break;
+                    let attr_lower = attr_name.to_ascii_lowercase();
+                    let attr_short = attr_lower.rsplit('.').next().unwrap_or(&attr_lower);
+                    if attr_short == "validatescript" {
+                        self.pos += 1; // consume '('
+                        self.skip_newlines();
+                        if matches!(self.peek(), Some(Token::LBrace)) {
+                            let body_start = self.pos + 1;
+                            let script = self.parse_braced_script()?;
+                            let body_end = self.pos.saturating_sub(1);
+                            let script_text = format_spanned_tokens(
+                                self.tokens.get(body_start..body_end).unwrap_or(&[]),
+                            );
+                            self.skip_newlines();
+                            let mut err_msg = None;
+                            while matches!(self.peek(), Some(Token::Comma)) {
+                                self.pos += 1;
+                                self.skip_newlines();
+                                let mut rest_tokens = Vec::new();
+                                while !matches!(self.peek(), Some(Token::Comma | Token::RParen) | None)
+                                {
+                                    if let Some(t) = self.next() {
+                                        rest_tokens.push(t.kind);
+                                    }
+                                }
+                                let trimmed = trim_attr_newlines(&rest_tokens);
+                                if trimmed.len() >= 3
+                                    && matches!(trimmed.get(1), Some(Token::Assign))
+                                {
+                                    if let Token::Word(w) = &trimmed[0] {
+                                        if w.as_simple_literal()
+                                            .is_some_and(|k| k.eq_ignore_ascii_case("errormessage"))
+                                        {
+                                            err_msg = extract_attr_literal(&trimmed[2..]);
+                                        }
+                                    }
                                 }
                             }
-                            _ => {}
+                            self.expect(Token::RParen)?;
+                            self.expect(Token::RBracket)?;
+                            self.skip_newlines();
+                            validate_script = Some((script, script_text, err_msg));
+                            continue;
                         }
                     }
+                    let attr_tokens = self.collect_paren_tokens()?;
                     self.expect(Token::RBracket)?;
                     self.skip_newlines();
+
+                    match attr_short {
+                        "parameter" => {
+                            parse_parameter_attr_tokens(
+                                &attr_tokens,
+                                &mut mandatory,
+                                &mut position,
+                                &mut value_from_pipeline,
+                                &mut value_from_pipeline_by_property_name,
+                                &mut value_from_remaining_args,
+                                &mut parameter_set_name,
+                            );
+                        }
+                        "allownull" => {
+                            allow_null = true;
+                        }
+                        "allowemptystring" => {
+                            allow_empty_string = true;
+                        }
+                        "allowemptycollection" => {
+                            allow_empty_collection = true;
+                        }
+                        "alias" => {
+                            for item in split_attr_args(&attr_tokens) {
+                                if let Some(s) = extract_attr_literal(&item) {
+                                    aliases.push(s);
+                                }
+                            }
+                        }
+                        "validateset" => {
+                            let mut allowed = Vec::new();
+                            for item in split_attr_args(&attr_tokens) {
+                                let trimmed = trim_attr_newlines(item);
+                                if trimmed.len() >= 3
+                                    && matches!(trimmed.get(1), Some(Token::Assign))
+                                {
+                                    if let Token::Word(w) = &trimmed[0] {
+                                        if let Some(k) = w.as_simple_literal() {
+                                            if k.eq_ignore_ascii_case("ignorecase") {
+                                                validate_set_ignore_case =
+                                                    extract_attr_bool(&trimmed[2..])
+                                                        .unwrap_or(true);
+                                            } else if k.eq_ignore_ascii_case("errormessage") {
+                                                validate_set_error_message =
+                                                    extract_attr_literal(&trimmed[2..]);
+                                            }
+                                        }
+                                    }
+                                    continue;
+                                }
+                                if let Some(s) = extract_attr_literal(trimmed) {
+                                    allowed.push(s);
+                                }
+                            }
+                            if !allowed.is_empty() {
+                                validate_set = Some(allowed);
+                            }
+                        }
+                        "validatenotnullorempty" => {
+                            validate_not_null_or_empty = true;
+                        }
+                        "validaterange" => {
+                            let items = split_attr_args(&attr_tokens);
+                            if items.len() == 2 {
+                                if let (Some(lo), Some(hi)) = (
+                                    extract_attr_number(&items[0]),
+                                    extract_attr_number(&items[1]),
+                                ) {
+                                    validate_range = Some((lo, hi));
+                                }
+                            }
+                        }
+                        "validatepattern" => {
+                            let mut pattern: Option<String> = None;
+                            let mut err_msg: Option<String> = None;
+                            for item in split_attr_args(&attr_tokens) {
+                                let trimmed = trim_attr_newlines(item);
+                                if trimmed.len() >= 3
+                                    && matches!(trimmed.get(1), Some(Token::Assign))
+                                {
+                                    if let Token::Word(w) = &trimmed[0] {
+                                        if w.as_simple_literal()
+                                            .is_some_and(|k| k.eq_ignore_ascii_case("errormessage"))
+                                        {
+                                            err_msg = extract_attr_literal(&trimmed[2..]);
+                                        }
+                                    }
+                                    continue;
+                                }
+                                if pattern.is_none() {
+                                    pattern = extract_attr_literal(trimmed);
+                                }
+                            }
+                            if let Some(pat) = pattern {
+                                validate_pattern = Some((pat, err_msg));
+                            }
+                        }
+                        _ => {}
+                    }
                     continue;
                 }
                 self.pos = save;
                 let full_type = self.parse_type_name()?;
                 self.skip_newlines();
 
-                if full_type.eq_ignore_ascii_case("switch") {
+                let ft_lower = full_type.to_ascii_lowercase();
+                let ft_short = ft_lower.rsplit('.').next().unwrap_or(&ft_lower);
+                if ft_short == "switch" || ft_short == "switchparameter" {
                     is_switch = true;
+                } else if ft_short == "allownull" || ft_short == "allownullattribute" {
+                    allow_null = true;
+                } else if ft_short == "allowemptystring"
+                    || ft_short == "allowemptystringattribute"
+                {
+                    allow_empty_string = true;
+                } else if ft_short == "allowemptycollection"
+                    || ft_short == "allowemptycollectionattribute"
+                {
+                    allow_empty_collection = true;
                 } else if let Some(ct) = resolve_cast_type(&full_type) {
                     cast = Some(ct);
                 }
@@ -628,6 +860,23 @@ impl Parser {
                 cast,
                 is_switch,
                 default,
+                mandatory,
+                position,
+                value_from_pipeline,
+                value_from_pipeline_by_property_name,
+                value_from_remaining_args,
+                allow_null,
+                allow_empty_string,
+                allow_empty_collection,
+                parameter_set_name,
+                aliases,
+                validate_set,
+                validate_set_ignore_case,
+                validate_set_error_message,
+                validate_not_null_or_empty,
+                validate_range,
+                validate_pattern,
+                validate_script,
             });
 
             self.skip_newlines();
@@ -641,6 +890,29 @@ impl Parser {
 
         self.expect(Token::RParen)?;
         Ok(params)
+    }
+
+    fn collect_paren_tokens(&mut self) -> Result<Vec<Token>, String> {
+        self.expect(Token::LParen)?;
+        let mut depth = 1usize;
+        let mut inner = Vec::new();
+        while let Some(tok) = self.next() {
+            match tok.kind {
+                Token::LParen => {
+                    depth += 1;
+                    inner.push(Token::LParen);
+                }
+                Token::RParen => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Ok(inner);
+                    }
+                    inner.push(Token::RParen);
+                }
+                other => inner.push(other),
+            }
+        }
+        Err("unterminated attribute argument list '(...)'".into())
     }
 
     fn is_named_block_start(&self) -> Option<&'static str> {
@@ -722,8 +994,10 @@ impl Parser {
         self.expect(Token::LBrace)?;
         self.skip_separators();
 
-        // Optional inner `[CmdletBinding()] param(...)` block
-        if self.try_skip_param_attributes() {
+        // Optional inner `[CmdletBinding(...)] param(...)` block
+        let (has_attr_param, cmdlet_binding, default_parameter_set_name) =
+            self.try_parse_param_attributes();
+        if has_attr_param {
             params = self.parse_param_block()?;
             self.skip_separators();
         } else if let Some(Token::Word(w)) = self.peek() {
@@ -738,6 +1012,8 @@ impl Parser {
             let (begin, process, end, clean) = self.parse_named_blocks()?;
             return Ok(Statement::Function(FunctionDef {
                 name,
+                cmdlet_binding,
+                default_parameter_set_name,
                 params,
                 begin,
                 process,
@@ -750,6 +1026,8 @@ impl Parser {
         let body = self.parse_script_until(Some(Token::RBrace))?;
         Ok(Statement::Function(FunctionDef {
             name,
+            cmdlet_binding,
+            default_parameter_set_name,
             params,
             begin: None,
             process: None,
@@ -1272,5 +1550,197 @@ impl Parser {
                     | Token::RBrace
             )
         )
+    }
+}
+
+fn split_attr_args(tokens: &[Token]) -> Vec<&[Token]> {
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut depth = 0usize;
+    for (i, tok) in tokens.iter().enumerate() {
+        match tok {
+            Token::LParen | Token::LBracket | Token::LBrace => depth += 1,
+            Token::RParen | Token::RBracket | Token::RBrace => depth = depth.saturating_sub(1),
+            Token::Comma if depth == 0 => {
+                if start < i {
+                    parts.push(&tokens[start..i]);
+                }
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    if start < tokens.len() {
+        parts.push(&tokens[start..]);
+    }
+    parts
+}
+
+fn trim_attr_newlines(tokens: &[Token]) -> &[Token] {
+    let mut start = 0usize;
+    let mut end = tokens.len();
+    while start < end && matches!(tokens[start], Token::Newline) {
+        start += 1;
+    }
+    while end > start && matches!(tokens[end - 1], Token::Newline) {
+        end -= 1;
+    }
+    &tokens[start..end]
+}
+
+fn extract_attr_literal(tokens: &[Token]) -> Option<String> {
+    let trimmed = trim_attr_newlines(tokens);
+    match trimmed {
+        [Token::Word(w)] => w.as_simple_literal().map(String::from),
+        _ => None,
+    }
+}
+
+fn extract_attr_bool(tokens: &[Token]) -> Option<bool> {
+    let trimmed = trim_attr_newlines(tokens);
+    match trimmed {
+        [Token::Word(w)] => match w.parts.as_slice() {
+            [WordPart::Var(v)] => match v.to_ascii_lowercase().as_str() {
+                "true" => Some(true),
+                "false" => Some(false),
+                _ => None,
+            },
+            [WordPart::Literal(s)] => match s.to_ascii_lowercase().as_str() {
+                "true" | "1" => Some(true),
+                "false" | "0" => Some(false),
+                _ => None,
+            },
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn extract_attr_number(tokens: &[Token]) -> Option<f64> {
+    let trimmed = trim_attr_newlines(tokens);
+    match trimmed {
+        [Token::Word(w)] => w.as_simple_literal()?.trim().parse::<f64>().ok(),
+        [Token::Plus, Token::Word(w)] => w.as_simple_literal()?.trim().parse::<f64>().ok(),
+        _ => None,
+    }
+}
+
+fn format_spanned_tokens(tokens: &[SpannedToken]) -> String {
+    let mut out = String::new();
+    for (idx, st) in tokens.iter().enumerate() {
+        if idx > 0 && st.spaced && !out.is_empty() {
+            out.push(' ');
+        }
+        match &st.kind {
+            Token::Word(w) => {
+                for part in &w.parts {
+                    match part {
+                        WordPart::Literal(s) => out.push_str(s),
+                        WordPart::Var(v) => {
+                            out.push('$');
+                            out.push_str(v);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Token::Plus => out.push('+'),
+            Token::Star => out.push('*'),
+            Token::Slash => out.push('/'),
+            Token::Percent => out.push('%'),
+            Token::Assign => out.push('='),
+            Token::Comma => out.push(','),
+            Token::LParen => out.push('('),
+            Token::RParen => out.push(')'),
+            Token::LBracket => out.push('['),
+            Token::RBracket => out.push(']'),
+            Token::Pipe => out.push('|'),
+            _ => {}
+        }
+    }
+    out.trim().to_string()
+}
+
+fn parse_cmdlet_binding_attr_tokens(
+    tokens: &[Token],
+    default_parameter_set: &mut Option<String>,
+) {
+    for raw_item in split_attr_args(tokens) {
+        let item = trim_attr_newlines(raw_item);
+        if item.len() < 3 || !matches!(item.get(1), Some(Token::Assign)) {
+            continue;
+        }
+        let Token::Word(name_word) = &item[0] else {
+            continue;
+        };
+        let Some(key) = name_word.as_simple_literal() else {
+            continue;
+        };
+        if key.eq_ignore_ascii_case("defaultparametersetname") {
+            if let Some(s) = extract_attr_literal(&item[2..]) {
+                if !s.is_empty() {
+                    *default_parameter_set = Some(s);
+                }
+            }
+        }
+    }
+}
+
+fn parse_parameter_attr_tokens(
+    tokens: &[Token],
+    mandatory: &mut bool,
+    position: &mut Option<usize>,
+    value_from_pipeline: &mut bool,
+    value_from_pipeline_by_property_name: &mut bool,
+    value_from_remaining_args: &mut bool,
+    parameter_set_name: &mut Option<String>,
+) {
+    for raw_item in split_attr_args(tokens) {
+        let item = trim_attr_newlines(raw_item);
+        if item.is_empty() {
+            continue;
+        }
+        let Token::Word(name_word) = &item[0] else {
+            continue;
+        };
+        let Some(key) = name_word.as_simple_literal() else {
+            continue;
+        };
+        let key_lower = key.to_ascii_lowercase();
+        let val_tokens = if matches!(item.get(1), Some(Token::Assign)) {
+            Some(&item[2..])
+        } else {
+            None
+        };
+        match key_lower.as_str() {
+            "mandatory" => {
+                *mandatory = val_tokens.and_then(extract_attr_bool).unwrap_or(true);
+            }
+            "position" => {
+                if let Some(n) = val_tokens.and_then(extract_attr_number) {
+                    if n >= 0.0 && n.is_finite() {
+                        *position = Some(n as usize);
+                    }
+                }
+            }
+            "valuefrompipeline" => {
+                *value_from_pipeline = val_tokens.and_then(extract_attr_bool).unwrap_or(true);
+            }
+            "valuefrompipelinebypropertyname" => {
+                *value_from_pipeline_by_property_name =
+                    val_tokens.and_then(extract_attr_bool).unwrap_or(true);
+            }
+            "valuefromremainingarguments" => {
+                *value_from_remaining_args = val_tokens.and_then(extract_attr_bool).unwrap_or(true);
+            }
+            "parametersetname" => {
+                if let Some(s) = val_tokens.and_then(extract_attr_literal) {
+                    if !s.is_empty() {
+                        *parameter_set_name = Some(s);
+                    }
+                }
+            }
+            _ => {}
+        }
     }
 }

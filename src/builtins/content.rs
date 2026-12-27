@@ -6,8 +6,8 @@ use crate::output::render_values_standalone;
 use crate::value::Value;
 
 use super::{
-    BuiltinContext, BuiltinKind, BuiltinResult, EvalArg, eol, flatten_eval_strings, input_to_lines,
-    is_param, resolve_flag, resolve_path,
+    BuiltinContext, BuiltinKind, BuiltinResult, EvalArg, eol, expand_wildcard_paths,
+    flatten_eval_strings, has_wildcard, input_to_lines, is_param, resolve_flag, resolve_path,
 };
 
 pub fn run(
@@ -20,7 +20,7 @@ pub fn run(
 
     match kind {
         BuiltinKind::GetContent => {
-            let mut path_arg: Option<String> = None;
+            let mut paths: Vec<(String, bool)> = Vec::new();
             let mut raw = false;
             let mut as_byte_stream = false;
             let mut head: Option<usize> = None;
@@ -28,43 +28,71 @@ pub fn run(
             let mut encoding: Option<TextEncoding> = None;
 
             let mut i = 0;
-            while i < args.len() {
-                let a = &args[i];
-                if is_param(a, &["-raw"]) {
-                    raw = true;
-                    i += 1;
-                } else if is_param(a, &["-asbytestream"]) {
-                    as_byte_stream = true;
-                    i += 1;
-                } else if is_param(a, &["-path", "-literalpath"]) && i + 1 < args.len() {
-                    path_arg = Some(args[i + 1].clone());
-                    i += 2;
-                } else if is_param(a, &["-encoding"]) && i + 1 < args.len() {
-                    encoding = Some(TextEncoding::parse(&args[i + 1])?);
-                    i += 2;
-                } else if is_param(a, &["-totalcount", "-head", "-first"]) && i + 1 < args.len() {
-                    let n = args[i + 1]
-                        .parse::<isize>()
-                        .map_err(|_| format!("invalid TotalCount '{}'", args[i + 1]))?;
-                    if n < 0 {
-                        return Err("negative TotalCount".into());
+            while i < eval_args.len() {
+                if let Some(a) = eval_args[i].as_str() {
+                    if is_param(&a, &["-raw"]) {
+                        raw = true;
+                        i += 1;
+                        continue;
                     }
-                    head = Some(n as usize);
-                    i += 2;
-                } else if is_param(a, &["-tail", "-last"]) && i + 1 < args.len() {
-                    let n = args[i + 1]
-                        .parse::<isize>()
-                        .map_err(|_| format!("invalid Tail '{}'", args[i + 1]))?;
-                    if n < 0 {
-                        return Err("negative Tail".into());
+                    if is_param(&a, &["-asbytestream"]) {
+                        as_byte_stream = true;
+                        i += 1;
+                        continue;
                     }
-                    tail = Some(n as usize);
-                    i += 2;
-                } else if !a.starts_with('-') && path_arg.is_none() {
-                    path_arg = Some(a.clone());
+                    if is_param(&a, &["-path"]) && i + 1 < eval_args.len() {
+                        if let Some(list) = eval_args[i + 1].as_str_list() {
+                            paths.extend(list.into_iter().map(|p| (p, false)));
+                        }
+                        i += 2;
+                        continue;
+                    }
+                    if is_param(&a, &["-literalpath"]) && i + 1 < eval_args.len() {
+                        if let Some(list) = eval_args[i + 1].as_str_list() {
+                            paths.extend(list.into_iter().map(|p| (p, true)));
+                        }
+                        i += 2;
+                        continue;
+                    }
+                    if is_param(&a, &["-encoding"]) && i + 1 < eval_args.len() {
+                        let enc = eval_args[i + 1].as_str().unwrap_or_default();
+                        encoding = Some(TextEncoding::parse(&enc)?);
+                        i += 2;
+                        continue;
+                    }
+                    if is_param(&a, &["-totalcount", "-head", "-first"]) && i + 1 < eval_args.len() {
+                        let raw_n = eval_args[i + 1].as_str().unwrap_or_default();
+                        let n = raw_n
+                            .parse::<isize>()
+                            .map_err(|_| format!("invalid TotalCount '{}'", raw_n))?;
+                        if n < 0 {
+                            return Err("negative TotalCount".into());
+                        }
+                        head = Some(n as usize);
+                        i += 2;
+                        continue;
+                    }
+                    if is_param(&a, &["-tail", "-last"]) && i + 1 < eval_args.len() {
+                        let raw_n = eval_args[i + 1].as_str().unwrap_or_default();
+                        let n = raw_n
+                            .parse::<isize>()
+                            .map_err(|_| format!("invalid Tail '{}'", raw_n))?;
+                        if n < 0 {
+                            return Err("negative Tail".into());
+                        }
+                        tail = Some(n as usize);
+                        i += 2;
+                        continue;
+                    }
+                    if a.starts_with('-') {
+                        return Err(format!("Get-Content unsupported arg '{}'", a));
+                    }
+                }
+                if let Some(list) = eval_args[i].as_str_list() {
+                    paths.extend(list.into_iter().map(|p| (p, false)));
                     i += 1;
                 } else {
-                    return Err(format!("Get-Content unsupported arg '{}'", a));
+                    return Err("Get-Content unsupported arg".into());
                 }
             }
 
@@ -78,62 +106,83 @@ pub fn run(
                 return Err("Get-Content -AsByteStream cannot be combined with -Encoding".into());
             }
 
-            let Some(p) = path_arg else {
+            if paths.is_empty() {
                 return Err("Get-Content missing path".into());
-            };
-            if p.contains('*') || p.contains('?') {
-                return Err("Get-Content wildcard".into());
             }
-            let full = resolve_path(ctx.cwd, &p);
-            match fs::read(&full) {
-                Ok(bytes) => {
-                    if as_byte_stream {
-                        if raw {
-                            if bytes.is_empty() {
-                                return Ok(BuiltinResult::empty(true));
-                            }
-                            return Ok(BuiltinResult::values(vec![Value::RawBytes(bytes)]));
-                        }
-                        let selected: &[u8] = if let Some(h) = head {
-                            &bytes[..h.min(bytes.len())]
-                        } else if let Some(t) = tail {
-                            let start = bytes.len().saturating_sub(t);
-                            &bytes[start..]
-                        } else {
-                            &bytes[..]
-                        };
-                        let vals = selected.iter().map(|&b| Value::Int(b as i64)).collect();
-                        return Ok(BuiltinResult::values(vals));
+            let mut out = Vec::new();
+            let mut stderr = String::new();
+            let mut all_ok = true;
+            for (p, is_literal) in paths {
+                let targets = if !is_literal && has_wildcard(&p) {
+                    let hits = expand_wildcard_paths(ctx.cwd, &p, true);
+                    if hits.is_empty() {
+                        all_ok = false;
+                        stderr.push_str(&format!(
+                            "{}{eol}",
+                            i18n::err_path_not_found("Get-Content", &resolve_path(ctx.cwd, &p))
+                        ));
+                        continue;
                     }
-                    let content = decode_text_bytes(&bytes, encoding);
-                    if raw {
-                        if content.is_empty() {
-                            Ok(BuiltinResult::empty(true))
-                        } else {
-                            Ok(BuiltinResult::values(vec![Value::String(content)]))
+                    hits
+                } else {
+                    vec![resolve_path(ctx.cwd, &p)]
+                };
+                for full in targets {
+                    match fs::read(&full) {
+                        Ok(bytes) => {
+                            if as_byte_stream {
+                                if raw {
+                                    if !bytes.is_empty() {
+                                        out.push(Value::RawBytes(bytes));
+                                    }
+                                    continue;
+                                }
+                                let selected: &[u8] = if let Some(h) = head {
+                                    &bytes[..h.min(bytes.len())]
+                                } else if let Some(t) = tail {
+                                    let start = bytes.len().saturating_sub(t);
+                                    &bytes[start..]
+                                } else {
+                                    &bytes[..]
+                                };
+                                out.extend(selected.iter().map(|&b| Value::Int(b as i64)));
+                                continue;
+                            }
+                            let content = decode_text_bytes(&bytes, encoding);
+                            if raw {
+                                if !content.is_empty() {
+                                    out.push(Value::String(content));
+                                }
+                            } else {
+                                let lines: Vec<&str> = content.lines().collect();
+                                let selected: &[&str] = if let Some(h) = head {
+                                    &lines[..h.min(lines.len())]
+                                } else if let Some(t) = tail {
+                                    let start = lines.len().saturating_sub(t);
+                                    &lines[start..]
+                                } else {
+                                    &lines[..]
+                                };
+                                out.extend(
+                                    selected.iter().map(|l| Value::String((*l).to_string())),
+                                );
+                            }
                         }
-                    } else {
-                        let lines: Vec<&str> = content.lines().collect();
-                        let selected: &[&str] = if let Some(h) = head {
-                            &lines[..h.min(lines.len())]
-                        } else if let Some(t) = tail {
-                            let start = lines.len().saturating_sub(t);
-                            &lines[start..]
-                        } else {
-                            &lines[..]
-                        };
-                        let vals = selected
-                            .iter()
-                            .map(|l| Value::String((*l).to_string()))
-                            .collect();
-                        Ok(BuiltinResult::values(vals))
+                        Err(e) => {
+                            all_ok = false;
+                            stderr.push_str(&format!(
+                                "{}{eol}",
+                                i18n::err_cannot_read_file("Get-Content", &full, &e)
+                            ));
+                        }
                     }
                 }
-                Err(e) => Ok(BuiltinResult::error(format!(
-                    "{}{eol}",
-                    i18n::err_cannot_read_file("Get-Content", &full, &e)
-                ))),
             }
+            Ok(BuiltinResult {
+                values: out,
+                stderr: stderr.into_bytes(),
+                success: all_ok,
+            })
         }
         BuiltinKind::SetContent | BuiltinKind::AddContent => {
             let append = matches!(kind, BuiltinKind::AddContent);

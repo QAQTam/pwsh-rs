@@ -877,7 +877,39 @@ impl Parser {
             };
             self.expect(Token::Assign)?;
             self.skip_newlines();
-            let val = self.parse_expr()?;
+            let starts_control_stmt = matches!(
+                self.peek(),
+                Some(Token::Word(w)) if !w.quoted && w.as_simple_literal().is_some_and(|s| {
+                    let l = s.to_ascii_lowercase();
+                    matches!(l.as_str(), "if" | "for" | "while" | "do" | "switch" | "try")
+                        || (l == "foreach" && matches!(self.peek_n(1), Some(Token::LParen)))
+                })
+            );
+            let val = if starts_control_stmt {
+                let stmt = self.parse_statement()?;
+                Expr::SubExpr(Script {
+                    statements: vec![stmt],
+                })
+            } else if self.starts_expression() {
+                let checkpoint = self.pos;
+                let expr = self.parse_expr()?;
+                if matches!(self.peek(), Some(Token::Pipe)) {
+                    self.pos = checkpoint;
+                    let pipe = self.parse_pipeline()?;
+                    Expr::Paren(Box::new(Chain {
+                        first: pipe,
+                        rest: Vec::new(),
+                    }))
+                } else {
+                    expr
+                }
+            } else {
+                let pipe = self.parse_pipeline()?;
+                Expr::Paren(Box::new(Chain {
+                    first: pipe,
+                    rest: Vec::new(),
+                }))
+            };
             entries.push((key, val));
             self.skip_separators();
         }

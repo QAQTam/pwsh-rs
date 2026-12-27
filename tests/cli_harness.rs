@@ -9,6 +9,7 @@ fn bin() -> PathBuf {
 fn run_raw(args: &[&str]) -> (i32, String, String) {
     let out = Command::new(bin())
         .env("PWSH_RS_NO_FALLBACK", "1")
+        .env("PS_LOG", "0")
         .args(args)
         .output()
         .expect("failed running pwsh-rs");
@@ -108,6 +109,7 @@ fn command_with_args_passes_literal_and_named_args() {
 fn command_with_args_dash_reads_stdin() {
     let mut child = Command::new(bin())
         .env("PWSH_RS_NO_FALLBACK", "1")
+        .env("PS_LOG", "0")
         .args(["-NoProfile", "-InputFormat", "Text", "-OutputFormat", "Text", "-cwa", "-"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

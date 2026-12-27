@@ -391,15 +391,177 @@ fn read_line_fallback(prompt: &str) -> io::Result<ReadLineResult> {
     }
 }
 
-fn redraw_line(prompt: &str, state: &EditorState) {
-    let text = state.text();
-    let move_back = state.cols_after_cursor();
-    let mut stdout = io::stdout().lock();
-    if move_back > 0 {
-        let _ = write!(stdout, "\r\x1b[2K{}{}\x1b[{}D", prompt, text, move_back);
-    } else {
-        let _ = write!(stdout, "\r\x1b[2K{}{}", prompt, text);
+/// Tracks how many rows the previous redraw occupied and which row the cursor rests on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct RenderState {
+    pub cursor_row: usize,
+    pub total_rows: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CursorLayout {
+    row: usize,
+    col: usize,
+    pending_wrap: bool,
+}
+
+/// Advance a virtual cursor across `text`, ignoring ANSI CSI sequences and honoring
+/// VT deferred-wrap semantics and double-width CJK/emoji cells.
+fn advance_layout(mut cur: CursorLayout, text: &str, term_cols: usize) -> CursorLayout {
+    if term_cols == 0 {
+        return cur;
     }
+    let chars: Vec<char> = text.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch == '\x1b' && i + 1 < chars.len() && chars[i + 1] == '[' {
+            i += 2;
+            while i < chars.len() {
+                let c = chars[i];
+                i += 1;
+                if ('@'..='~').contains(&c) {
+                    break;
+                }
+            }
+            continue;
+        }
+        match ch {
+            '\r' => {
+                cur.col = 0;
+                cur.pending_wrap = false;
+            }
+            '\n' => {
+                cur.row += 1;
+                cur.col = 0;
+                cur.pending_wrap = false;
+            }
+            _ => {
+                let w = char_display_width(ch);
+                if w == 0 {
+                    i += 1;
+                    continue;
+                }
+                if cur.pending_wrap {
+                    cur.pending_wrap = false;
+                    cur.row += 1;
+                    cur.col = 0;
+                }
+                if w == 2 && term_cols >= 2 && cur.col == term_cols - 1 {
+                    cur.row += 1;
+                    cur.col = 0;
+                }
+                if cur.col + w >= term_cols {
+                    cur.col = term_cols - 1;
+                    cur.pending_wrap = true;
+                } else {
+                    cur.col += w;
+                }
+            }
+        }
+        i += 1;
+    }
+    cur
+}
+
+fn format_redraw(
+    prompt: &str,
+    state: &EditorState,
+    term_cols: usize,
+    prev: RenderState,
+) -> (String, RenderState) {
+    let text = state.text();
+    if term_cols == 0 {
+        let move_back = state.cols_after_cursor();
+        let seq = if move_back > 0 {
+            format!("\r\x1b[2K{}{}\x1b[{}D", prompt, text, move_back)
+        } else {
+            format!("\r\x1b[2K{}{}", prompt, text)
+        };
+        return (seq, RenderState::default());
+    }
+
+    let origin = CursorLayout {
+        row: 0,
+        col: 0,
+        pending_wrap: false,
+    };
+    let after_prompt = advance_layout(origin, prompt, term_cols);
+
+    let before_cursor: String = state.buf[..state.cursor].iter().collect();
+    let after_cursor: String = state.buf[state.cursor..].iter().collect();
+    let cursor_pos = advance_layout(after_prompt, &before_cursor, term_cols);
+    let end_pos = advance_layout(cursor_pos, &after_cursor, term_cols);
+
+    let mut out = String::new();
+    out.push('\r');
+    if prev.cursor_row > 0 {
+        out.push_str(&format!("\x1b[{}A", prev.cursor_row));
+    }
+    // Clear from prompt start down through any previously wrapped rows.
+    out.push_str("\x1b[J");
+    out.push_str(prompt);
+    out.push_str(&text);
+
+    let new_cursor_row = if state.cursor == state.buf.len() {
+        end_pos.row
+    } else {
+        let (target_row, target_col) = if cursor_pos.pending_wrap {
+            (cursor_pos.row + 1, 0)
+        } else {
+            (cursor_pos.row, cursor_pos.col)
+        };
+        out.push('\r');
+        if end_pos.row > target_row {
+            out.push_str(&format!("\x1b[{}A", end_pos.row - target_row));
+        } else if target_row > end_pos.row {
+            out.push_str(&format!("\x1b[{}B", target_row - end_pos.row));
+        }
+        if target_col > 0 {
+            out.push_str(&format!("\x1b[{}C", target_col));
+        }
+        target_row
+    };
+
+    (
+        out,
+        RenderState {
+            cursor_row: new_cursor_row,
+            total_rows: end_pos.row + 1,
+        },
+    )
+}
+
+#[cfg(windows)]
+fn query_console_width() -> usize {
+    use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Console::{
+        CONSOLE_SCREEN_BUFFER_INFO, GetConsoleScreenBufferInfo, GetStdHandle, STD_OUTPUT_HANDLE,
+    };
+
+    let stdout_handle: HANDLE = unsafe { GetStdHandle(STD_OUTPUT_HANDLE) };
+    if stdout_handle.is_null() || stdout_handle == INVALID_HANDLE_VALUE {
+        return 0;
+    }
+    let mut info: CONSOLE_SCREEN_BUFFER_INFO = unsafe { std::mem::zeroed() };
+    let ok = unsafe { GetConsoleScreenBufferInfo(stdout_handle, &mut info) != 0 };
+    if ok && info.dwSize.X > 0 {
+        info.dwSize.X as usize
+    } else {
+        0
+    }
+}
+
+fn redraw_line(prompt: &str, state: &EditorState, render_state: &mut RenderState) {
+    #[cfg(windows)]
+    let term_cols = query_console_width();
+    #[cfg(not(windows))]
+    let term_cols = 0;
+
+    let (seq, next_state) = format_redraw(prompt, state, term_cols, *render_state);
+    *render_state = next_state;
+    let mut stdout = io::stdout().lock();
+    let _ = stdout.write_all(seq.as_bytes());
     let _ = stdout.flush();
 }
 
@@ -410,8 +572,9 @@ fn read_line_win32_console(
 ) -> io::Result<Option<ReadLineResult>> {
     use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Console::{
-        ENABLE_ECHO_INPUT, ENABLE_LINE_INPUT, ENABLE_PROCESSED_INPUT, GetConsoleMode, GetStdHandle,
-        INPUT_RECORD, KEY_EVENT, ReadConsoleInputW, STD_INPUT_HANDLE, SetConsoleMode,
+        ENABLE_ECHO_INPUT, ENABLE_LINE_INPUT, ENABLE_PROCESSED_INPUT, GetConsoleMode,
+        GetNumberOfConsoleInputEvents, GetStdHandle, INPUT_RECORD, KEY_EVENT, ReadConsoleInputW,
+        STD_INPUT_HANDLE, SetConsoleMode,
     };
 
     // Standard Win32 virtual-key and control-key-state constants (stable ABI).
@@ -463,11 +626,25 @@ fn read_line_win32_console(
     };
 
     state.reset_line();
-    redraw_line(prompt, state);
+    let mut render_state = RenderState::default();
+    redraw_line(prompt, state, &mut render_state);
 
     let mut high_surrogate: Option<u16> = None;
+    let mut dirty = false;
+    let mut batched_events: usize = 0;
 
     loop {
+        if dirty {
+            let mut queued: u32 = 0;
+            let has_more = unsafe { GetNumberOfConsoleInputEvents(stdin_handle, &mut queued) != 0 }
+                && queued > 0;
+            if !has_more || batched_events >= 256 {
+                redraw_line(prompt, state, &mut render_state);
+                dirty = false;
+                batched_events = 0;
+            }
+        }
+
         let mut record: INPUT_RECORD = unsafe { std::mem::zeroed() };
         let mut read_count: u32 = 0;
         let ok = unsafe { ReadConsoleInputW(stdin_handle, &mut record, 1, &mut read_count) != 0 };
@@ -497,6 +674,9 @@ fn read_line_win32_console(
         if ctrl && !alt {
             match vk as u8 {
                 b'C' => {
+                    if dirty {
+                        redraw_line(prompt, state, &mut render_state);
+                    }
                     state.reset_line();
                     println!("^C");
                     return Ok(Some(ReadLineResult::Interrupted));
@@ -510,114 +690,130 @@ fn read_line_win32_console(
                 }
                 b'A' => {
                     state.move_home();
-                    redraw_line(prompt, state);
-                    continue;
+                    dirty = true;
+                    batched_events += 1;
                 }
                 b'E' => {
                     state.move_end();
-                    redraw_line(prompt, state);
-                    continue;
+                    dirty = true;
+                    batched_events += 1;
                 }
                 b'K' => {
                     state.kill_to_end();
-                    redraw_line(prompt, state);
-                    continue;
+                    dirty = true;
+                    batched_events += 1;
                 }
                 b'U' => {
                     state.kill_to_start();
-                    redraw_line(prompt, state);
-                    continue;
+                    dirty = true;
+                    batched_events += 1;
                 }
                 b'W' => {
                     state.kill_prev_word();
-                    redraw_line(prompt, state);
-                    continue;
+                    dirty = true;
+                    batched_events += 1;
                 }
                 b'L' => {
                     let mut stdout = io::stdout().lock();
                     let _ = write!(stdout, "\x1b[2J\x1b[H");
                     let _ = stdout.flush();
-                    redraw_line(prompt, state);
+                    render_state = RenderState::default();
+                    dirty = false;
+                    redraw_line(prompt, state, &mut render_state);
+                    batched_events = 0;
                     continue;
                 }
                 _ => {}
             }
-        }
-
-        match vk {
-            VK_RETURN => {
-                let line = state.text();
-                state.reset_line();
-                println!();
-                return Ok(Some(ReadLineResult::Line(line)));
-            }
-            VK_UP => {
-                if state.history_up() {
-                    redraw_line(prompt, state);
-                }
-            }
-            VK_DOWN => {
-                if state.history_down() {
-                    redraw_line(prompt, state);
-                }
-            }
-            VK_LEFT => {
-                state.move_left();
-                redraw_line(prompt, state);
-            }
-            VK_RIGHT => {
-                state.move_right();
-                redraw_line(prompt, state);
-            }
-            VK_HOME => {
-                state.move_home();
-                redraw_line(prompt, state);
-            }
-            VK_END => {
-                state.move_end();
-                redraw_line(prompt, state);
-            }
-            VK_BACK => {
-                state.backspace();
-                redraw_line(prompt, state);
-            }
-            VK_DELETE => {
-                state.delete();
-                redraw_line(prompt, state);
-            }
-            VK_ESCAPE => {
-                if !state.is_empty() {
-                    state.clear_line();
-                    redraw_line(prompt, state);
-                }
-            }
-            _ => {
-                if utf16_unit == 0 {
-                    continue;
-                }
-                // Handle UTF-16 surrogate pairs (emoji, CJK Extension B, etc.)
-                if (0xD800..=0xDBFF).contains(&utf16_unit) {
-                    high_surrogate = Some(utf16_unit);
-                    continue;
-                }
-                let decoded = if (0xDC00..=0xDFFF).contains(&utf16_unit) {
-                    let Some(hi) = high_surrogate.take() else {
-                        continue;
-                    };
-                    let cp = 0x10000
-                        + (((hi as u32 - 0xD800) << 10) | (utf16_unit as u32 - 0xDC00));
-                    char::from_u32(cp)
-                } else {
-                    high_surrogate = None;
-                    if utf16_unit < 0x20 {
-                        None
-                    } else {
-                        char::from_u32(utf16_unit as u32)
+        } else {
+            match vk {
+                VK_RETURN => {
+                    if dirty {
+                        redraw_line(prompt, state, &mut render_state);
                     }
-                };
-                if let Some(ch) = decoded {
-                    state.insert_char(ch);
-                    redraw_line(prompt, state);
+                    let line = state.text();
+                    state.reset_line();
+                    println!();
+                    return Ok(Some(ReadLineResult::Line(line)));
+                }
+                VK_UP => {
+                    if state.history_up() {
+                        dirty = true;
+                        batched_events += 1;
+                    }
+                }
+                VK_DOWN => {
+                    if state.history_down() {
+                        dirty = true;
+                        batched_events += 1;
+                    }
+                }
+                VK_LEFT => {
+                    state.move_left();
+                    dirty = true;
+                    batched_events += 1;
+                }
+                VK_RIGHT => {
+                    state.move_right();
+                    dirty = true;
+                    batched_events += 1;
+                }
+                VK_HOME => {
+                    state.move_home();
+                    dirty = true;
+                    batched_events += 1;
+                }
+                VK_END => {
+                    state.move_end();
+                    dirty = true;
+                    batched_events += 1;
+                }
+                VK_BACK => {
+                    state.backspace();
+                    dirty = true;
+                    batched_events += 1;
+                }
+                VK_DELETE => {
+                    state.delete();
+                    dirty = true;
+                    batched_events += 1;
+                }
+                VK_ESCAPE => {
+                    if !state.is_empty() {
+                        state.clear_line();
+                        dirty = true;
+                        batched_events += 1;
+                    }
+                }
+                _ => {
+                    if utf16_unit == 0 {
+                        continue;
+                    }
+                    // Handle UTF-16 surrogate pairs (emoji, CJK Extension B, etc.)
+                    if (0xD800..=0xDBFF).contains(&utf16_unit) {
+                        high_surrogate = Some(utf16_unit);
+                        continue;
+                    }
+                    let decoded = if (0xDC00..=0xDFFF).contains(&utf16_unit) {
+                        let Some(hi) = high_surrogate.take() else {
+                            continue;
+                        };
+                        let cp = 0x10000
+                            + (((hi as u32 - 0xD800) << 10) | (utf16_unit as u32 - 0xDC00));
+                        char::from_u32(cp)
+                    } else {
+                        high_surrogate = None;
+                        if utf16_unit < 0x20 {
+                            None
+                        } else {
+                            char::from_u32(utf16_unit as u32)
+                        }
+                    };
+                    if let Some(ch) = decoded {
+                        state.insert_char(ch);
+                        dirty = true;
+                        batched_events += 1;
+                    }
                 }
             }
         }
@@ -703,5 +899,416 @@ mod tests {
         append_history_file(&path, "echo 你好");
         let loaded = load_history_file(&path, 100);
         assert_eq!(loaded, vec!["Get-Date", "echo 你好"]);
+    }
+
+    #[derive(Clone, Copy)]
+    struct TestCell {
+        ch: char,
+        wide_cont: bool,
+    }
+
+    impl Default for TestCell {
+        fn default() -> Self {
+            Self {
+                ch: ' ',
+                wide_cont: false,
+            }
+        }
+    }
+
+    struct TestVtGrid {
+        width: usize,
+        height: usize,
+        cells: Vec<Vec<TestCell>>,
+        row: usize,
+        col: usize,
+        pending_wrap: bool,
+    }
+
+    impl TestVtGrid {
+        fn new(width: usize, height: usize) -> Self {
+            Self {
+                width,
+                height,
+                cells: vec![vec![TestCell::default(); width]; height],
+                row: 0,
+                col: 0,
+                pending_wrap: false,
+            }
+        }
+
+        fn line_feed(&mut self) {
+            if self.row + 1 < self.height {
+                self.row += 1;
+            } else {
+                self.cells.remove(0);
+                self.cells.push(vec![TestCell::default(); self.width]);
+            }
+        }
+
+        fn clear_row(&mut self, r: usize) {
+            for c in &mut self.cells[r] {
+                *c = TestCell::default();
+            }
+        }
+
+        fn feed(&mut self, input: &str) {
+            let chars: Vec<char> = input.chars().collect();
+            let mut i = 0;
+            while i < chars.len() {
+                let ch = chars[i];
+                if ch == '\x1b' && i + 1 < chars.len() && chars[i + 1] == '[' {
+                    i += 2;
+                    let mut params = String::new();
+                    while i < chars.len() {
+                        let c = chars[i];
+                        if ('@'..='~').contains(&c) {
+                            self.handle_csi(&params, c);
+                            i += 1;
+                            break;
+                        }
+                        params.push(c);
+                        i += 1;
+                    }
+                    continue;
+                }
+                match ch {
+                    '\r' => {
+                        self.col = 0;
+                        self.pending_wrap = false;
+                    }
+                    '\n' => {
+                        self.pending_wrap = false;
+                        self.line_feed();
+                    }
+                    _ => {
+                        let w = char_display_width(ch);
+                        if w == 0 {
+                            i += 1;
+                            continue;
+                        }
+                        if self.pending_wrap {
+                            self.pending_wrap = false;
+                            self.col = 0;
+                            self.line_feed();
+                        }
+                        if w == 2 && self.width >= 2 && self.col == self.width - 1 {
+                            self.cells[self.row][self.col] = TestCell::default();
+                            self.col = 0;
+                            self.line_feed();
+                        }
+                        self.cells[self.row][self.col] = TestCell {
+                            ch,
+                            wide_cont: false,
+                        };
+                        if w == 2 && self.col + 1 < self.width {
+                            self.cells[self.row][self.col + 1] = TestCell {
+                                ch: '\0',
+                                wide_cont: true,
+                            };
+                        }
+                        if self.col + w >= self.width {
+                            self.col = self.width - 1;
+                            self.pending_wrap = true;
+                        } else {
+                            self.col += w;
+                        }
+                    }
+                }
+                i += 1;
+            }
+        }
+
+        fn handle_csi(&mut self, params: &str, final_ch: char) {
+            let nums: Vec<usize> = if params.is_empty() {
+                Vec::new()
+            } else {
+                params
+                    .split(';')
+                    .map(|p| p.parse::<usize>().unwrap_or(0))
+                    .collect()
+            };
+            let n_or_1 = |idx: usize| -> usize {
+                nums.get(idx).copied().filter(|&v| v > 0).unwrap_or(1)
+            };
+            let n_or_0 = |idx: usize| -> usize { nums.get(idx).copied().unwrap_or(0) };
+
+            match final_ch {
+                'm' => {}
+                'A' => {
+                    self.pending_wrap = false;
+                    self.row = self.row.saturating_sub(n_or_1(0));
+                }
+                'B' => {
+                    self.pending_wrap = false;
+                    self.row = (self.row + n_or_1(0)).min(self.height - 1);
+                }
+                'C' => {
+                    self.pending_wrap = false;
+                    self.col = (self.col + n_or_1(0)).min(self.width - 1);
+                }
+                'D' => {
+                    self.pending_wrap = false;
+                    self.col = self.col.saturating_sub(n_or_1(0));
+                }
+                'G' => {
+                    self.pending_wrap = false;
+                    self.col = n_or_1(0).saturating_sub(1).min(self.width - 1);
+                }
+                'J' => {
+                    self.pending_wrap = false;
+                    match n_or_0(0) {
+                        0 => {
+                            for c in self.col..self.width {
+                                self.cells[self.row][c] = TestCell::default();
+                            }
+                            for r in (self.row + 1)..self.height {
+                                self.clear_row(r);
+                            }
+                        }
+                        2 => {
+                            for r in 0..self.height {
+                                self.clear_row(r);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                'K' => {
+                    self.pending_wrap = false;
+                    match n_or_0(0) {
+                        0 => {
+                            for c in self.col..self.width {
+                                self.cells[self.row][c] = TestCell::default();
+                            }
+                        }
+                        2 => self.clear_row(self.row),
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        fn non_empty_lines(&self) -> Vec<String> {
+            self.cells
+                .iter()
+                .map(|row| {
+                    let s: String = row
+                        .iter()
+                        .filter(|c| !c.wide_cont)
+                        .map(|c| c.ch)
+                        .collect();
+                    s.trim_end().to_string()
+                })
+                .filter(|s| !s.is_empty())
+                .collect()
+        }
+
+        fn text(&self) -> String {
+            self.non_empty_lines().join("\n")
+        }
+    }
+
+    #[test]
+    fn repro_wrapped_paste_does_not_repeat_prompt_at_120_cols() {
+        let prompt = "\x1b[36;1mPS \x1b[0mD:\\QAQHarness\x1b[32;1m> \x1b[0m";
+        let cmd = r#"rg -n "终端|\+ pwsh|\+ bash|\+ cmd|PowerShell-rs|niubash" --glob '!target' --glob '!node_modules' -g '*.{rs,ts,tsx,js,jsx,md}'"#;
+
+        let mut grid = TestVtGrid::new(120, 40);
+        let mut ed = EditorState::new(vec![]);
+        let mut rs = RenderState::default();
+        let (seq, next) = format_redraw(prompt, &ed, 120, rs);
+        rs = next;
+        grid.feed(&seq);
+        for ch in cmd.chars() {
+            ed.insert_char(ch);
+            let (seq, next) = format_redraw(prompt, &ed, 120, rs);
+            rs = next;
+            grid.feed(&seq);
+        }
+
+        let screen = grid.text();
+        let prompt_count = screen.matches("PS D:\\QAQHarness>").count();
+        assert_eq!(
+            prompt_count, 1,
+            "Prompt duplicated {prompt_count} times on 120-col screen:\n{screen}"
+        );
+        let joined: String = grid.non_empty_lines().concat();
+        assert_eq!(joined, format!("PS D:\\QAQHarness> {cmd}"));
+        assert_eq!((grid.row, grid.col), (1, 24));
+    }
+
+    #[test]
+    fn exact_width_boundary_and_backspace_across_wrap() {
+        let prompt = "PS> "; // 4 cols
+        let width = 10;
+        let mut grid = TestVtGrid::new(width, 10);
+        let mut ed = EditorState::new(vec![]);
+        let mut rs = RenderState::default();
+
+        let step = |ed: &EditorState, rs: &mut RenderState, grid: &mut TestVtGrid| {
+            let (seq, next) = format_redraw(prompt, ed, width, *rs);
+            *rs = next;
+            grid.feed(&seq);
+        };
+        step(&ed, &mut rs, &mut grid);
+
+        for ch in "123456".chars() {
+            ed.insert_char(ch);
+            step(&ed, &mut rs, &mut grid);
+        }
+        // Exactly fills row 0 (10 cols), deferred wrap active.
+        assert_eq!(grid.non_empty_lines(), vec!["PS> 123456"]);
+        assert_eq!(grid.row, 0);
+        assert!(grid.pending_wrap);
+
+        // Next char wraps to row 1 col 0.
+        ed.insert_char('7');
+        step(&ed, &mut rs, &mut grid);
+        assert_eq!(grid.non_empty_lines(), vec!["PS> 123456", "7"]);
+        assert_eq!((grid.row, grid.col), (1, 1));
+
+        // Backspace returns to row 0 (10 cols exact) and clears row 1.
+        ed.backspace();
+        step(&ed, &mut rs, &mut grid);
+        assert_eq!(grid.non_empty_lines(), vec!["PS> 123456"]);
+        assert_eq!(grid.row, 0);
+
+        // One more backspace brings cursor to row 0 col 9.
+        ed.backspace();
+        step(&ed, &mut rs, &mut grid);
+        assert_eq!(grid.non_empty_lines(), vec!["PS> 12345"]);
+        assert_eq!((grid.row, grid.col), (0, 9));
+    }
+
+    #[test]
+    fn wide_cjk_char_at_last_column_wraps_cleanly() {
+        let prompt = "PS> "; // 4 cols
+        let width = 10;
+        let mut grid = TestVtGrid::new(width, 10);
+        let mut ed = EditorState::new(vec![]);
+        let mut rs = RenderState::default();
+
+        // Fill 5 ASCII chars -> col = 9 (last column).
+        for ch in "12345终端x".chars() {
+            ed.insert_char(ch);
+            let (seq, next) = format_redraw(prompt, &ed, width, rs);
+            rs = next;
+            grid.feed(&seq);
+        }
+        // '终' (width 2) cannot fit at col 9, so it wraps to row 1 cols 0..2.
+        assert_eq!(grid.non_empty_lines(), vec!["PS> 12345", "终端x"]);
+        assert_eq!((grid.row, grid.col), (1, 5));
+
+        // Move left across 'x' and '端', confirm cursor sits on '端' at (1, 2).
+        ed.move_left();
+        ed.move_left();
+        let (seq, next) = format_redraw(prompt, &ed, width, rs);
+        rs = next;
+        grid.feed(&seq);
+        assert_eq!((grid.row, grid.col), (1, 2));
+
+        // Move left past '终' (now right after '5' at the end of row 0, col 9).
+        ed.move_left();
+        let (seq, next) = format_redraw(prompt, &ed, width, rs);
+        rs = next;
+        grid.feed(&seq);
+        assert_eq!((grid.row, grid.col), (0, 9));
+
+        // Backspace removes '5', bringing '终' back to row 0 cols 8..10.
+        ed.backspace();
+        let (seq, _next) = format_redraw(prompt, &ed, width, rs);
+        grid.feed(&seq);
+        assert_eq!(grid.non_empty_lines(), vec!["PS> 1234终", "端x"]);
+    }
+
+    #[test]
+    fn cursor_movement_and_mid_line_edit_across_wrap() {
+        let prompt = "PS> "; // 4 cols
+        let width = 10;
+        let mut grid = TestVtGrid::new(width, 10);
+        let mut ed = EditorState::new(vec![]);
+        let mut rs = RenderState::default();
+
+        for ch in "abcdefghijklmnop".chars() {
+            ed.insert_char(ch);
+        }
+        let step = |ed: &EditorState, rs: &mut RenderState, grid: &mut TestVtGrid| {
+            let (seq, next) = format_redraw(prompt, ed, width, *rs);
+            *rs = next;
+            grid.feed(&seq);
+        };
+        step(&ed, &mut rs, &mut grid);
+        assert_eq!(grid.non_empty_lines(), vec!["PS> abcdef", "ghijklmnop"]);
+
+        // Home puts cursor right after "PS> " on row 0 col 4.
+        ed.move_home();
+        step(&ed, &mut rs, &mut grid);
+        assert_eq!((grid.row, grid.col), (0, 4));
+
+        // Insert '!' at start shifts everything smoothly across wrap.
+        ed.insert_char('!');
+        step(&ed, &mut rs, &mut grid);
+        assert_eq!(grid.non_empty_lines(), vec!["PS> !abcde", "fghijklmno", "p"]);
+        assert_eq!((grid.row, grid.col), (0, 5));
+
+        // End jumps to row 2 col 1.
+        ed.move_end();
+        step(&ed, &mut rs, &mut grid);
+        assert_eq!((grid.row, grid.col), (2, 1));
+    }
+
+    #[test]
+    fn history_switch_from_multiline_to_short_clears_stale_rows() {
+        let prompt = "PS> ";
+        let width = 12;
+        let long_cmd = "echo this-is-a-very-long-command-spanning-rows";
+        let mut grid = TestVtGrid::new(width, 10);
+        let mut ed = EditorState::new(vec!["ls".into(), long_cmd.into()]);
+        let mut rs = RenderState::default();
+
+        let step = |ed: &EditorState, rs: &mut RenderState, grid: &mut TestVtGrid| {
+            let (seq, next) = format_redraw(prompt, ed, width, *rs);
+            *rs = next;
+            grid.feed(&seq);
+        };
+
+        assert!(ed.history_up());
+        step(&ed, &mut rs, &mut grid);
+        assert!(grid.non_empty_lines().len() >= 4);
+
+        assert!(ed.history_up());
+        step(&ed, &mut rs, &mut grid);
+        assert_eq!(grid.non_empty_lines(), vec!["PS> ls"]);
+        assert_eq!((grid.row, grid.col), (0, 6));
+    }
+
+    #[test]
+    fn scrolling_at_bottom_of_viewport_preserves_prompt() {
+        let prompt = "PS> ";
+        let width = 10;
+        let height = 5;
+        let mut grid = TestVtGrid::new(width, height);
+        // Move cursor to the very last row of the viewport.
+        grid.row = height - 1;
+        let mut ed = EditorState::new(vec![]);
+        let mut rs = RenderState::default();
+
+        let cmd = "1234567890abcdef";
+        for ch in cmd.chars() {
+            ed.insert_char(ch);
+            let (seq, next) = format_redraw(prompt, &ed, width, rs);
+            rs = next;
+            grid.feed(&seq);
+        }
+
+        let screen = grid.text();
+        assert_eq!(
+            screen.matches("PS> ").count(),
+            1,
+            "Prompt duplicated after bottom scroll:\n{screen}"
+        );
+        assert_eq!(grid.non_empty_lines().concat(), format!("PS> {cmd}"));
     }
 }

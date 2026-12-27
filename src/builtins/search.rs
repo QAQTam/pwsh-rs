@@ -7,8 +7,8 @@ use crate::i18n;
 use crate::value::{MatchInfo, Value};
 
 use super::{
-    BuiltinContext, BuiltinResult, EvalArg, eol, input_to_lines, is_param, resolve_path,
-    wildcard_match,
+    BuiltinContext, BuiltinResult, EvalArg, eol, expand_wildcard_paths, has_wildcard,
+    input_to_lines, is_param, resolve_path,
 };
 
 pub fn run(eval_args: &[EvalArg], ctx: &mut BuiltinContext<'_>) -> Result<BuiltinResult, String> {
@@ -219,38 +219,15 @@ fn expand_target_files(
     raw_path: &str,
     literal: bool,
 ) -> Result<Vec<(String, PathBuf)>, String> {
-    if !literal && (raw_path.contains('*') || raw_path.contains('?')) {
-        let p = Path::new(raw_path);
-        let parent_raw = p.parent().unwrap_or_else(|| Path::new(""));
-        if parent_raw.to_string_lossy().contains('*') || parent_raw.to_string_lossy().contains('?')
-        {
-            return Err("Select-String wildcard in parent directory".into());
-        }
-        let file_pat = p
-            .file_name()
-            .and_then(|n| n.to_str())
-            .ok_or_else(|| "Select-String invalid wildcard path".to_string())?;
-
-        let dir = if parent_raw.as_os_str().is_empty() {
-            cwd.to_path_buf()
-        } else {
-            resolve_path(cwd, &parent_raw.to_string_lossy())
-        };
-
+    if !literal && has_wildcard(raw_path) {
         let mut matches = Vec::new();
-        if let Ok(rd) = fs::read_dir(&dir) {
-            for entry in rd.flatten() {
-                let path = entry.path();
-                if path.is_file() {
-                    let name = entry.file_name().to_string_lossy().into_owned();
-                    if wildcard_match(file_pat, &name) {
-                        let rel = path
-                            .strip_prefix(cwd)
-                            .map(|r| r.to_string_lossy().into_owned())
-                            .unwrap_or_else(|_| path.to_string_lossy().into_owned());
-                        matches.push((rel, path));
-                    }
-                }
+        for path in expand_wildcard_paths(cwd, raw_path, true) {
+            if path.is_file() {
+                let rel = path
+                    .strip_prefix(cwd)
+                    .map(|r| r.to_string_lossy().into_owned())
+                    .unwrap_or_else(|_| path.to_string_lossy().into_owned());
+                matches.push((rel, path));
             }
         }
         matches.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));

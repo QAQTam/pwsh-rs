@@ -27,6 +27,14 @@ pub fn run(
             Ok(BuiltinResult::empty(true))
         }
         BuiltinKind::OutNull => Ok(BuiltinResult::empty(true)),
+        BuiltinKind::ClearHost => {
+            use std::io::IsTerminal;
+            if std::io::stdout().is_terminal() {
+                print!("\x1b[2J\x1b[H");
+                let _ = std::io::stdout().flush();
+            }
+            Ok(BuiltinResult::empty(true))
+        }
         BuiltinKind::WriteOutput => {
             let mut no_enumerate = false;
             let mut pending: Vec<&EvalArg> = Vec::new();

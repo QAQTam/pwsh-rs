@@ -67,6 +67,8 @@ pub fn tokenize(input: &str) -> LexOutcome {
     let mut saw_space = true;
     // Tracks whether the innermost `{` is a hashtable literal `@{` (`true`) vs script block (`false`).
     let mut brace_is_hashtable: Vec<bool> = Vec::new();
+    // Tracks `[...]` attribute/type bracket nesting so `position=2` / `ErrorMessage="..."` split on `=`.
+    let mut bracket_depth: usize = 0;
 
     while i < chars.len() {
         let ch = chars[i];
@@ -209,11 +211,13 @@ pub fn tokenize(input: &str) -> LexOutcome {
         if ch == '[' {
             // Static member call `[Type]::Method` -> detect `::` later or parse cast in parser
             tokens.push(SpannedToken { kind: Token::LBracket, spaced });
+            bracket_depth += 1;
             i += 1;
             continue;
         }
         if ch == ']' {
             tokens.push(SpannedToken { kind: Token::RBracket, spaced });
+            bracket_depth = bracket_depth.saturating_sub(1);
             i += 1;
             continue;
         }
@@ -462,8 +466,8 @@ pub fn tokenize(input: &str) -> LexOutcome {
         }
 
         // Quoted or unquoted word
-        let in_hashtable = brace_is_hashtable.last().copied().unwrap_or(false);
-        match lex_word(&chars, i, in_hashtable) {
+        let split_eq = brace_is_hashtable.last().copied().unwrap_or(false) || bracket_depth > 0;
+        match lex_word(&chars, i, split_eq) {
             Ok((word, next_i)) => {
                 tokens.push(SpannedToken {
                     kind: Token::Word(word),

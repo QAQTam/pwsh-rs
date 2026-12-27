@@ -6,8 +6,9 @@ use crate::platform;
 use crate::value::{FsEntry, Value, make_fs_entry};
 
 use super::{
-    BuiltinContext, BuiltinKind, BuiltinResult, EvalArg, eol, flatten_eval_strings, is_param,
-    resolve_flag, resolve_path, strip_verbatim_prefix, wildcard_match,
+    BuiltinContext, BuiltinKind, BuiltinResult, EvalArg, eol, expand_wildcard_paths,
+    flatten_eval_strings, has_wildcard, is_param, normalize_pipeline_input, resolve_flag,
+    resolve_path, strip_verbatim_prefix, wildcard_match,
 };
 
 pub fn run(
@@ -22,16 +23,16 @@ pub fn run(
         BuiltinKind::SetLocation => run_set_location(&args, ctx.cwd),
         BuiltinKind::PushLocation => run_push_location(&args, ctx),
         BuiltinKind::PopLocation => run_pop_location(ctx),
-        BuiltinKind::TestPath => run_test_path(&args, ctx.cwd),
+        BuiltinKind::TestPath => run_test_path(eval_args, ctx.cwd),
         BuiltinKind::JoinPath => run_join_path(eval_args),
         BuiltinKind::SplitPath => run_split_path(&args),
-        BuiltinKind::ResolvePath => run_resolve_path(&args, ctx.cwd),
+        BuiltinKind::ResolvePath => run_resolve_path(eval_args, ctx.cwd),
         BuiltinKind::GetChildItem => run_get_child_item(eval_args, ctx.cwd),
-        BuiltinKind::GetItem => run_get_item(&args, ctx.cwd),
+        BuiltinKind::GetItem => run_get_item(eval_args, ctx.cwd, ctx.input),
         BuiltinKind::NewItem => run_new_item(invoker_name, &args, ctx.cwd),
         BuiltinKind::RemoveItem => run_remove_item(eval_args, ctx.cwd),
-        BuiltinKind::CopyItem => run_copy_item(&args, ctx.cwd),
-        BuiltinKind::MoveItem => run_move_item(&args, ctx.cwd),
+        BuiltinKind::CopyItem => run_copy_item(eval_args, ctx.cwd),
+        BuiltinKind::MoveItem => run_move_item(eval_args, ctx.cwd),
         BuiltinKind::RenameItem => run_rename_item(&args, ctx.cwd),
         _ => unreachable!(),
     }
@@ -88,53 +89,88 @@ fn run_pop_location(ctx: &mut BuiltinContext<'_>) -> Result<BuiltinResult, Strin
     Ok(BuiltinResult::empty(true))
 }
 
-fn run_test_path(args: &[String], cwd: &Path) -> Result<BuiltinResult, String> {
-    let mut path_arg: Option<String> = None;
+fn matches_path_type(p: &Path, path_type: Option<&str>) -> Result<bool, String> {
+    match path_type {
+        None | Some("any") => Ok(p.exists()),
+        Some("leaf") => Ok(p.is_file()),
+        Some("container") => Ok(p.is_dir()),
+        Some(other) => Err(format!("Test-Path unknown PathType '{}'", other)),
+    }
+}
+
+fn run_test_path(eval_args: &[EvalArg], cwd: &Path) -> Result<BuiltinResult, String> {
+    let mut paths: Vec<(String, bool)> = Vec::new();
     let mut path_type: Option<String> = None;
     let mut i = 0;
-    while i < args.len() {
-        let a = &args[i];
-        if is_param(a, &["-path", "-literalpath"]) && i + 1 < args.len() {
-            path_arg = Some(args[i + 1].clone());
-            i += 2;
-        } else if is_param(a, &["-pathtype"]) && i + 1 < args.len() {
-            path_type = Some(args[i + 1].to_ascii_lowercase());
-            i += 2;
-        } else if !a.starts_with('-') && path_arg.is_none() {
-            path_arg = Some(a.clone());
+    while i < eval_args.len() {
+        if let Some(a) = eval_args[i].as_str() {
+            if is_param(&a, &["-path"]) && i + 1 < eval_args.len() {
+                if let Some(list) = eval_args[i + 1].as_str_list() {
+                    paths.extend(list.into_iter().map(|p| (p, false)));
+                }
+                i += 2;
+                continue;
+            }
+            if is_param(&a, &["-literalpath"]) && i + 1 < eval_args.len() {
+                if let Some(list) = eval_args[i + 1].as_str_list() {
+                    paths.extend(list.into_iter().map(|p| (p, true)));
+                }
+                i += 2;
+                continue;
+            }
+            if is_param(&a, &["-pathtype"]) && i + 1 < eval_args.len() {
+                path_type = eval_args[i + 1].as_str().map(|s| s.to_ascii_lowercase());
+                i += 2;
+                continue;
+            }
+            if a.starts_with('-') {
+                return Err(format!("Test-Path unsupported arg '{}'", a));
+            }
+        }
+        if let Some(list) = eval_args[i].as_str_list() {
+            paths.extend(list.into_iter().map(|p| (p, false)));
             i += 1;
         } else {
-            return Err(format!("Test-Path unsupported arg '{}'", a));
+            return Err("Test-Path unsupported arg".into());
         }
     }
-    let Some(p) = path_arg else {
+    if paths.is_empty() {
         return Err("Test-Path missing path".into());
-    };
-    if p.contains('*') || p.contains('?') {
-        return Err("Test-Path wildcard".into());
     }
-    // Support PowerShell `Env:\VAR` provider syntax (char-boundary safe for multibyte paths)
-    if let Some(rest) = p
-        .get(..4)
-        .filter(|pfx| pfx.eq_ignore_ascii_case("env:"))
-        .and_then(|_| p.get(4..))
-    {
-        let var_name = rest.trim_start_matches(['\\', '/']);
-        let exists = if var_name.is_empty() {
-            true
+
+    let mut out = Vec::with_capacity(paths.len());
+    for (p, is_literal) in paths {
+        // Support PowerShell `Env:\VAR` provider syntax (char-boundary safe for multibyte paths)
+        if let Some(rest) = p
+            .get(..4)
+            .filter(|pfx| pfx.eq_ignore_ascii_case("env:"))
+            .and_then(|_| p.get(4..))
+        {
+            let var_name = rest.trim_start_matches(['\\', '/']);
+            let exists = if var_name.is_empty() {
+                true
+            } else {
+                std::env::var_os(var_name).is_some()
+            };
+            out.push(Value::Bool(exists));
+            continue;
+        }
+        let exists = if !is_literal && has_wildcard(&p) {
+            let mut any_hit = false;
+            for cand in expand_wildcard_paths(cwd, &p, true) {
+                if matches_path_type(&cand, path_type.as_deref())? {
+                    any_hit = true;
+                    break;
+                }
+            }
+            any_hit
         } else {
-            std::env::var_os(var_name).is_some()
+            let full = resolve_path(cwd, &p);
+            matches_path_type(&full, path_type.as_deref())?
         };
-        return Ok(BuiltinResult::values(vec![Value::Bool(exists)]));
+        out.push(Value::Bool(exists));
     }
-    let full = resolve_path(cwd, &p);
-    let exists = match path_type.as_deref() {
-        None | Some("any") => full.exists(),
-        Some("leaf") => full.is_file(),
-        Some("container") => full.is_dir(),
-        Some(other) => return Err(format!("Test-Path unknown PathType '{}'", other)),
-    };
-    Ok(BuiltinResult::values(vec![Value::Bool(exists)]))
+    Ok(BuiltinResult::values(out))
 }
 
 fn run_join_path(eval_args: &[EvalArg]) -> Result<BuiltinResult, String> {
@@ -257,40 +293,58 @@ fn run_split_path(args: &[String]) -> Result<BuiltinResult, String> {
     Ok(BuiltinResult::values(vec![Value::String(result)]))
 }
 
-fn run_resolve_path(args: &[String], cwd: &Path) -> Result<BuiltinResult, String> {
+fn run_resolve_path(eval_args: &[EvalArg], cwd: &Path) -> Result<BuiltinResult, String> {
     let eol = eol();
-    let mut path_arg: Option<String> = None;
+    let mut paths: Vec<(String, bool)> = Vec::new();
     let mut relative = false;
     let mut relative_base: Option<String> = None;
     let mut _force = false;
 
     let mut i = 0;
-    while i < args.len() {
-        let a = &args[i];
-        if is_param(a, &["-relative"]) {
-            relative = true;
-            i += 1;
-        } else if is_param(a, &["-force"]) {
-            _force = true;
-            i += 1;
-        } else if is_param(a, &["-relativebasepath"]) && i + 1 < args.len() {
-            relative_base = Some(args[i + 1].clone());
-            i += 2;
-        } else if is_param(a, &["-path", "-literalpath"]) && i + 1 < args.len() {
-            path_arg = Some(args[i + 1].clone());
-            i += 2;
-        } else if !a.starts_with('-') && path_arg.is_none() {
-            path_arg = Some(a.clone());
+    while i < eval_args.len() {
+        if let Some(a) = eval_args[i].as_str() {
+            if is_param(&a, &["-relative"]) {
+                relative = true;
+                i += 1;
+                continue;
+            }
+            if is_param(&a, &["-force"]) {
+                _force = true;
+                i += 1;
+                continue;
+            }
+            if is_param(&a, &["-relativebasepath"]) && i + 1 < eval_args.len() {
+                relative_base = eval_args[i + 1].as_str();
+                i += 2;
+                continue;
+            }
+            if is_param(&a, &["-path"]) && i + 1 < eval_args.len() {
+                if let Some(list) = eval_args[i + 1].as_str_list() {
+                    paths.extend(list.into_iter().map(|p| (p, false)));
+                }
+                i += 2;
+                continue;
+            }
+            if is_param(&a, &["-literalpath"]) && i + 1 < eval_args.len() {
+                if let Some(list) = eval_args[i + 1].as_str_list() {
+                    paths.extend(list.into_iter().map(|p| (p, true)));
+                }
+                i += 2;
+                continue;
+            }
+            if a.starts_with('-') {
+                return Err(format!("Resolve-Path unsupported arg '{}'", a));
+            }
+        }
+        if let Some(list) = eval_args[i].as_str_list() {
+            paths.extend(list.into_iter().map(|p| (p, false)));
             i += 1;
         } else {
-            return Err(format!("Resolve-Path unsupported arg '{}'", a));
+            return Err("Resolve-Path unsupported arg".into());
         }
     }
-    let Some(raw) = path_arg else {
+    if paths.is_empty() {
         return Err("Resolve-Path missing path".into());
-    };
-    if raw.contains('*') || raw.contains('?') {
-        return Err("Resolve-Path wildcard".into());
     }
 
     // PowerShell 7.4+ (#19755): relative input paths resolve against `-RelativeBasePath` when provided.
@@ -298,26 +352,55 @@ fn run_resolve_path(args: &[String], cwd: &Path) -> Result<BuiltinResult, String
         Some(ref rb) => resolve_path(cwd, rb),
         None => cwd.to_path_buf(),
     };
-    let full = resolve_path(&base_dir, &raw);
-    match fs::canonicalize(&full) {
-        Ok(canon) => {
-            let clean_target = strip_verbatim_prefix(&canon);
-            if relative {
-                let canon_base = fs::canonicalize(&base_dir)
-                    .map(|p| strip_verbatim_prefix(&p))
-                    .unwrap_or_else(|_| strip_verbatim_prefix(&base_dir));
-                let rel = make_pwsh_relative_path(&canon_base, &clean_target);
-                Ok(BuiltinResult::values(vec![Value::String(rel)]))
-            } else {
-                let display = clean_target.to_string_lossy().into_owned();
-                Ok(BuiltinResult::values(vec![Value::PathInfo(display)]))
+    let canon_base = fs::canonicalize(&base_dir)
+        .map(|p| strip_verbatim_prefix(&p))
+        .unwrap_or_else(|_| strip_verbatim_prefix(&base_dir));
+
+    let mut out = Vec::new();
+    let mut stderr = String::new();
+    let mut all_ok = true;
+    for (raw, is_literal) in paths {
+        let targets = if !is_literal && has_wildcard(&raw) {
+            let hits = expand_wildcard_paths(&base_dir, &raw, true);
+            if hits.is_empty() {
+                all_ok = false;
+                stderr.push_str(&format!(
+                    "{}{eol}",
+                    i18n::err_path_not_found("Resolve-Path", &resolve_path(&base_dir, &raw))
+                ));
+                continue;
+            }
+            hits
+        } else {
+            vec![resolve_path(&base_dir, &raw)]
+        };
+
+        for full in targets {
+            match fs::canonicalize(&full) {
+                Ok(canon) => {
+                    let clean_target = strip_verbatim_prefix(&canon);
+                    if relative {
+                        let rel = make_pwsh_relative_path(&canon_base, &clean_target);
+                        out.push(Value::String(rel));
+                    } else {
+                        out.push(Value::PathInfo(clean_target.to_string_lossy().into_owned()));
+                    }
+                }
+                Err(_) => {
+                    all_ok = false;
+                    stderr.push_str(&format!(
+                        "{}{eol}",
+                        i18n::err_path_not_found("Resolve-Path", &full)
+                    ));
+                }
             }
         }
-        Err(_) => Ok(BuiltinResult::error(format!(
-            "{}{eol}",
-            i18n::err_path_not_found("Resolve-Path", &full)
-        ))),
     }
+    Ok(BuiltinResult {
+        values: out,
+        stderr: stderr.into_bytes(),
+        success: all_ok,
+    })
 }
 
 fn make_pwsh_relative_path(base: &Path, target: &Path) -> String {
@@ -375,50 +458,117 @@ fn make_pwsh_relative_path(base: &Path, target: &Path) -> String {
     }
 }
 
-fn run_get_item(args: &[String], cwd: &Path) -> Result<BuiltinResult, String> {
+fn run_get_item(
+    eval_args: &[EvalArg],
+    cwd: &Path,
+    input: &[Value],
+) -> Result<BuiltinResult, String> {
     let eol = eol();
-    let mut paths: Vec<String> = Vec::new();
+    let mut paths: Vec<(String, bool)> = Vec::new();
     let mut i = 0;
-    while i < args.len() {
-        let a = &args[i];
-        if is_param(a, &["-force"]) {
-            i += 1;
-        } else if is_param(a, &["-path", "-literalpath"]) && i + 1 < args.len() {
-            paths.push(args[i + 1].clone());
-            i += 2;
-        } else if !a.starts_with('-') {
-            paths.push(a.clone());
+    while i < eval_args.len() {
+        if let Some(a) = eval_args[i].as_str() {
+            if is_param(&a, &["-force"]) {
+                i += 1;
+                continue;
+            }
+            if is_param(&a, &["-path"]) && i + 1 < eval_args.len() {
+                if let Some(list) = eval_args[i + 1].as_str_list() {
+                    paths.extend(list.into_iter().map(|p| (p, false)));
+                }
+                i += 2;
+                continue;
+            }
+            if is_param(&a, &["-literalpath"]) && i + 1 < eval_args.len() {
+                if let Some(list) = eval_args[i + 1].as_str_list() {
+                    paths.extend(list.into_iter().map(|p| (p, true)));
+                }
+                i += 2;
+                continue;
+            }
+            if a.starts_with('-') {
+                return Err(format!("Get-Item unsupported arg '{}'", a));
+            }
+        }
+        if let Some(list) = eval_args[i].as_str_list() {
+            paths.extend(list.into_iter().map(|p| (p, false)));
             i += 1;
         } else {
-            return Err(format!("Get-Item unsupported arg '{}'", a));
+            return Err("Get-Item unsupported arg".into());
+        }
+    }
+    if paths.is_empty() && !input.is_empty() {
+        for item in normalize_pipeline_input(input) {
+            match item {
+                Value::Null => {}
+                Value::FsEntry(f) => paths.push((f.path.to_string_lossy().into_owned(), true)),
+                Value::PathInfo(p) => paths.push((p, true)),
+                Value::Object(_) | Value::Hashtable(_) => {
+                    let full = item.get_property("FullName");
+                    let candidate = if !matches!(full, Value::Null) {
+                        full.to_ps_string()
+                    } else {
+                        let psp = item.get_property("PSPath");
+                        if !matches!(psp, Value::Null) {
+                            psp.to_ps_string()
+                        } else {
+                            item.to_ps_string()
+                        }
+                    };
+                    if !candidate.is_empty() {
+                        paths.push((candidate, false));
+                    }
+                }
+                other => {
+                    let s = other.to_ps_string();
+                    if !s.is_empty() {
+                        paths.push((s, false));
+                    }
+                }
+            }
         }
     }
     if paths.is_empty() {
         return Err("Get-Item missing path".into());
     }
     let mut out = Vec::new();
-    for raw in paths {
-        let full = resolve_path(cwd, &raw);
-        if !full.exists() {
-            return Ok(BuiltinResult::error(format!(
-                "{}{eol}",
-                i18n::err_path_not_found("Get-Item", &full)
-            )));
-        }
-        let canon = fs::canonicalize(&full).unwrap_or(full);
-        let clean = strip_verbatim_prefix(&canon);
-        let root = clean.parent().unwrap_or(cwd);
-        if let Some(entry) = make_fs_entry(&clean, root) {
-            out.push(Value::FsEntry(entry));
+    let mut stderr = String::new();
+    let mut all_ok = true;
+    for (raw, is_literal) in paths {
+        let targets = if !is_literal && has_wildcard(&raw) {
+            expand_wildcard_paths(cwd, &raw, true)
+        } else {
+            let full = resolve_path(cwd, &raw);
+            if !full.exists() {
+                all_ok = false;
+                stderr.push_str(&format!(
+                    "{}{eol}",
+                    i18n::err_path_not_found("Get-Item", &full)
+                ));
+                continue;
+            }
+            vec![full]
+        };
+        for full in targets {
+            let canon = fs::canonicalize(&full).unwrap_or(full);
+            let clean = strip_verbatim_prefix(&canon);
+            let root = clean.parent().unwrap_or(cwd);
+            if let Some(entry) = make_fs_entry(&clean, root) {
+                out.push(Value::FsEntry(entry));
+            }
         }
     }
-    Ok(BuiltinResult::values(out))
+    Ok(BuiltinResult {
+        values: out,
+        stderr: stderr.into_bytes(),
+        success: all_ok,
+    })
 }
 
 fn run_get_child_item(eval_args: &[EvalArg], cwd: &Path) -> Result<BuiltinResult, String> {
     let eol = eol();
 
-    let mut path_arg: Option<String> = None;
+    let mut paths: Vec<(String, bool)> = Vec::new();
     let mut filter: Option<String> = None;
     let mut includes: Vec<String> = Vec::new();
     let mut excludes: Vec<String> = Vec::new();
@@ -476,8 +626,17 @@ fn run_get_child_item(eval_args: &[EvalArg], cwd: &Path) -> Result<BuiltinResult
                             i += 1;
                             continue;
                         }
-                        "-path" | "-literalpath" if i + 1 < eval_args.len() => {
-                            path_arg = eval_args[i + 1].as_str();
+                        "-path" if i + 1 < eval_args.len() => {
+                            if let Some(list) = eval_args[i + 1].as_str_list() {
+                                paths.extend(list.into_iter().map(|p| (p, false)));
+                            }
+                            i += 2;
+                            continue;
+                        }
+                        "-literalpath" if i + 1 < eval_args.len() => {
+                            if let Some(list) = eval_args[i + 1].as_str_list() {
+                                paths.extend(list.into_iter().map(|p| (p, true)));
+                            }
                             i += 2;
                             continue;
                         }
@@ -521,73 +680,153 @@ fn run_get_child_item(eval_args: &[EvalArg], cwd: &Path) -> Result<BuiltinResult
                         _ => {}
                     }
                 }
+                return Err(format!("Get-ChildItem unsupported arg '{}'", a));
             }
-            if !a.starts_with('-') && path_arg.is_none() {
-                path_arg = Some(a);
-                i += 1;
-                continue;
-            }
-            return Err(format!("Get-ChildItem unsupported arg '{}'", a));
+        }
+        if let Some(list) = eval_args[i].as_str_list() {
+            paths.extend(list.into_iter().map(|p| (p, false)));
+            i += 1;
+            continue;
         }
         return Err("Get-ChildItem unsupported argument".into());
     }
 
-    if let Some(ref p) = path_arg {
-        if p.contains('*') || p.contains('?') {
-            return Err("Get-ChildItem wildcard path".into());
-        }
+    if paths.is_empty() {
+        paths.push((cwd.to_string_lossy().into_owned(), true));
     }
 
-    let root_raw = match path_arg {
-        Some(p) => resolve_path(cwd, &p),
-        None => cwd.to_path_buf(),
-    };
-    if !root_raw.exists() {
-        if matches!(ea_mode.as_str(), "silentlycontinue" | "ignore") {
-            return Ok(BuiltinResult::empty(true));
-        }
-        return Ok(BuiltinResult::error(format!(
-            "{}{eol}",
-            i18n::err_path_not_found("Get-ChildItem", &root_raw)
-        )));
-    }
-
-    let root = strip_verbatim_prefix(&fs::canonicalize(&root_raw).unwrap_or(root_raw));
+    let silent = matches!(ea_mode.as_str(), "silentlycontinue" | "ignore");
     let mut collected = Vec::new();
+    let mut stderr = String::new();
+    let mut all_ok = true;
 
-    if root.is_file() {
-        if let Some(entry) = make_fs_entry(&root, root.parent().unwrap_or(&root)) {
-            if !dirs_only && matches_gci_filters(&entry.file_name, filter.as_deref(), &includes, &excludes) {
-                collected.push(entry);
+    for (p, is_literal) in paths {
+        if !is_literal && has_wildcard(&p) {
+            // PS7 semantics: `Get-ChildItem -Recurse *.rs` or `src/*.rs` searches recursively
+            // under the non-wildcard parent directory with the leaf wildcard as filter.
+            let p_obj = Path::new(&p);
+            let parent_raw = p_obj.parent().unwrap_or_else(|| Path::new(""));
+            let leaf = p_obj
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            if recurse
+                && !leaf.is_empty()
+                && has_wildcard(&leaf)
+                && !has_wildcard(&parent_raw.to_string_lossy())
+            {
+                let base_raw = if parent_raw.as_os_str().is_empty() {
+                    cwd.to_path_buf()
+                } else {
+                    resolve_path(cwd, &parent_raw.to_string_lossy())
+                };
+                if !base_raw.exists() {
+                    if !silent {
+                        all_ok = false;
+                        stderr.push_str(&format!(
+                            "{}{eol}",
+                            i18n::err_path_not_found("Get-ChildItem", &base_raw)
+                        ));
+                    }
+                    continue;
+                }
+                let base = strip_verbatim_prefix(&fs::canonicalize(&base_raw).unwrap_or(base_raw));
+                let eff_filter = filter.as_deref().unwrap_or(&leaf);
+                collect_dir_entries(
+                    &base,
+                    &base,
+                    0,
+                    true,
+                    max_depth,
+                    force,
+                    files_only,
+                    dirs_only,
+                    Some(eff_filter),
+                    &includes,
+                    &excludes,
+                    &mut collected,
+                );
+                continue;
             }
+
+            let matches = expand_wildcard_paths(cwd, &p, force);
+            for m in matches {
+                let canon = strip_verbatim_prefix(&fs::canonicalize(&m).unwrap_or(m));
+                if let Some(entry) = make_fs_entry(&canon, canon.parent().unwrap_or(&canon)) {
+                    let type_ok = (!files_only || !entry.is_dir) && (!dirs_only || entry.is_dir);
+                    if type_ok
+                        && matches_gci_filters(
+                            &entry.file_name,
+                            filter.as_deref(),
+                            &includes,
+                            &excludes,
+                        )
+                    {
+                        collected.push(entry);
+                    }
+                }
+            }
+            continue;
         }
-    } else {
-        collect_dir_entries(
-            &root,
-            &root,
-            0,
-            recurse,
-            max_depth,
-            force,
-            files_only,
-            dirs_only,
-            filter.as_deref(),
-            &includes,
-            &excludes,
-            &mut collected,
-        );
+
+        let root_raw = resolve_path(cwd, &p);
+        if !root_raw.exists() {
+            if !silent {
+                all_ok = false;
+                stderr.push_str(&format!(
+                    "{}{eol}",
+                    i18n::err_path_not_found("Get-ChildItem", &root_raw)
+                ));
+            }
+            continue;
+        }
+
+        let root = strip_verbatim_prefix(&fs::canonicalize(&root_raw).unwrap_or(root_raw));
+        if root.is_file() {
+            if let Some(entry) = make_fs_entry(&root, root.parent().unwrap_or(&root)) {
+                if !dirs_only
+                    && matches_gci_filters(
+                        &entry.file_name,
+                        filter.as_deref(),
+                        &includes,
+                        &excludes,
+                    )
+                {
+                    collected.push(entry);
+                }
+            }
+        } else {
+            collect_dir_entries(
+                &root,
+                &root,
+                0,
+                recurse,
+                max_depth,
+                force,
+                files_only,
+                dirs_only,
+                filter.as_deref(),
+                &includes,
+                &excludes,
+                &mut collected,
+            );
+        }
     }
 
-    if name_only {
-        let vals = collected
+    let vals = if name_only {
+        collected
             .into_iter()
             .map(|e| Value::String(e.rel_name))
-            .collect();
-        return Ok(BuiltinResult::values(vals));
-    }
+            .collect()
+    } else {
+        collected.into_iter().map(Value::FsEntry).collect()
+    };
 
-    let vals = collected.into_iter().map(Value::FsEntry).collect();
-    Ok(BuiltinResult::values(vals))
+    Ok(BuiltinResult {
+        values: vals,
+        stderr: stderr.into_bytes(),
+        success: all_ok || silent,
+    })
 }
 
 fn matches_gci_filters(
@@ -776,7 +1015,7 @@ fn run_new_item(invoker_name: &str, args: &[String], cwd: &Path) -> Result<Built
 
 fn run_remove_item(eval_args: &[EvalArg], cwd: &Path) -> Result<BuiltinResult, String> {
     let eol = eol();
-    let mut paths: Vec<String> = Vec::new();
+    let mut paths: Vec<(String, bool)> = Vec::new();
     let mut recurse = false;
     let mut silent = false;
     let mut i = 0;
@@ -791,9 +1030,16 @@ fn run_remove_item(eval_args: &[EvalArg], cwd: &Path) -> Result<BuiltinResult, S
                 i += 1;
                 continue;
             }
-            if is_param(&a, &["-path", "-literalpath"]) && i + 1 < eval_args.len() {
+            if is_param(&a, &["-path"]) && i + 1 < eval_args.len() {
                 if let Some(list) = eval_args[i + 1].as_str_list() {
-                    paths.extend(list);
+                    paths.extend(list.into_iter().map(|p| (p, false)));
+                }
+                i += 2;
+                continue;
+            }
+            if is_param(&a, &["-literalpath"]) && i + 1 < eval_args.len() {
+                if let Some(list) = eval_args[i + 1].as_str_list() {
+                    paths.extend(list.into_iter().map(|p| (p, true)));
                 }
                 i += 2;
                 continue;
@@ -813,7 +1059,7 @@ fn run_remove_item(eval_args: &[EvalArg], cwd: &Path) -> Result<BuiltinResult, S
             }
         }
         if let Some(list) = eval_args[i].as_str_list() {
-            paths.extend(list);
+            paths.extend(list.into_iter().map(|p| (p, false)));
             i += 1;
         } else {
             return Err("Remove-Item unsupported arg".into());
@@ -824,34 +1070,38 @@ fn run_remove_item(eval_args: &[EvalArg], cwd: &Path) -> Result<BuiltinResult, S
     }
     let mut errors = String::new();
     let mut all_ok = true;
-    for raw in paths {
-        if raw.contains('*') || raw.contains('?') {
-            return Err("Remove-Item wildcard".into());
-        }
-        let full = resolve_path(cwd, &raw);
-        if !full.exists() {
-            if !silent {
-                all_ok = false;
-                errors.push_str(&format!(
-                    "{}{eol}",
-                    i18n::err_path_not_found("Remove-Item", &full)
-                ));
-            }
-            continue;
-        }
-        let res = if full.is_dir() {
-            if recurse {
-                fs::remove_dir_all(&full)
-            } else {
-                fs::remove_dir(&full)
-            }
+    for (raw, is_literal) in paths {
+        let targets = if !is_literal && has_wildcard(&raw) {
+            expand_wildcard_paths(cwd, &raw, true)
         } else {
-            fs::remove_file(&full)
+            let full = resolve_path(cwd, &raw);
+            if !full.exists() {
+                if !silent {
+                    all_ok = false;
+                    errors.push_str(&format!(
+                        "{}{eol}",
+                        i18n::err_path_not_found("Remove-Item", &full)
+                    ));
+                }
+                continue;
+            }
+            vec![full]
         };
-        if let Err(e) = res {
-            if !silent {
-                all_ok = false;
-                errors.push_str(&format!("Remove-Item: {e}{eol}"));
+        for full in targets {
+            let res = if full.is_dir() {
+                if recurse {
+                    fs::remove_dir_all(&full)
+                } else {
+                    fs::remove_dir(&full)
+                }
+            } else {
+                fs::remove_file(&full)
+            };
+            if let Err(e) = res {
+                if !silent {
+                    all_ok = false;
+                    errors.push_str(&format!("Remove-Item: {e}{eol}"));
+                }
             }
         }
     }
@@ -862,69 +1112,100 @@ fn run_remove_item(eval_args: &[EvalArg], cwd: &Path) -> Result<BuiltinResult, S
     })
 }
 
-fn run_copy_item(args: &[String], cwd: &Path) -> Result<BuiltinResult, String> {
+fn run_copy_item(eval_args: &[EvalArg], cwd: &Path) -> Result<BuiltinResult, String> {
     let eol = eol();
-    let mut src_arg: Option<String> = None;
+    let mut sources: Vec<(String, bool)> = Vec::new();
     let mut dst_arg: Option<String> = None;
     let mut recurse = false;
 
     let mut i = 0;
-    while i < args.len() {
-        let a = &args[i];
-        if is_param(a, &["-recurse"]) {
-            recurse = true;
-            i += 1;
-        } else if is_param(a, &["-force"]) {
-            i += 1;
-        } else if is_param(a, &["-path", "-literalpath"]) && i + 1 < args.len() {
-            src_arg = Some(args[i + 1].clone());
-            i += 2;
-        } else if is_param(a, &["-destination"]) && i + 1 < args.len() {
-            dst_arg = Some(args[i + 1].clone());
-            i += 2;
-        } else if !a.starts_with('-') {
-            if src_arg.is_none() {
-                src_arg = Some(a.clone());
-            } else if dst_arg.is_none() {
-                dst_arg = Some(a.clone());
-            } else {
-                return Err("Copy-Item too many positional args".into());
+    while i < eval_args.len() {
+        if let Some(a) = eval_args[i].as_str() {
+            if is_param(&a, &["-recurse"]) {
+                recurse = true;
+                i += 1;
+                continue;
             }
-            i += 1;
-        } else {
-            return Err(format!("Copy-Item unsupported arg '{}'", a));
+            if is_param(&a, &["-force"]) {
+                i += 1;
+                continue;
+            }
+            if is_param(&a, &["-path"]) && i + 1 < eval_args.len() {
+                if let Some(list) = eval_args[i + 1].as_str_list() {
+                    sources.extend(list.into_iter().map(|p| (p, false)));
+                }
+                i += 2;
+                continue;
+            }
+            if is_param(&a, &["-literalpath"]) && i + 1 < eval_args.len() {
+                if let Some(list) = eval_args[i + 1].as_str_list() {
+                    sources.extend(list.into_iter().map(|p| (p, true)));
+                }
+                i += 2;
+                continue;
+            }
+            if is_param(&a, &["-destination"]) && i + 1 < eval_args.len() {
+                dst_arg = eval_args[i + 1].as_str();
+                i += 2;
+                continue;
+            }
+            if a.starts_with('-') {
+                return Err(format!("Copy-Item unsupported arg '{}'", a));
+            }
         }
+        if sources.is_empty() {
+            if let Some(list) = eval_args[i].as_str_list() {
+                sources.extend(list.into_iter().map(|p| (p, false)));
+                i += 1;
+                continue;
+            }
+        } else if dst_arg.is_none() {
+            dst_arg = eval_args[i].as_str();
+            i += 1;
+            continue;
+        }
+        return Err("Copy-Item too many positional args".into());
     }
 
-    let (Some(src_raw), Some(dst_raw)) = (src_arg, dst_arg) else {
+    let Some(dst_raw) = dst_arg else {
         return Err("Copy-Item missing source or destination".into());
     };
-    if src_raw.contains('*') || src_raw.contains('?') {
-        return Err("Copy-Item wildcard".into());
+    if sources.is_empty() {
+        return Err("Copy-Item missing source or destination".into());
     }
-    let src = resolve_path(cwd, &src_raw);
     let dst = resolve_path(cwd, &dst_raw);
-    if !src.exists() {
+    let mut expanded_srcs = Vec::new();
+    for (src_raw, is_literal) in sources {
+        if !is_literal && has_wildcard(&src_raw) {
+            expanded_srcs.extend(expand_wildcard_paths(cwd, &src_raw, true));
+        } else {
+            let src = resolve_path(cwd, &src_raw);
+            if !src.exists() {
+                return Ok(BuiltinResult::error(format!(
+                    "{}{eol}",
+                    i18n::err_path_not_found("Copy-Item", &src)
+                )));
+            }
+            expanded_srcs.push(src);
+        }
+    }
+    if expanded_srcs.len() > 1 && !dst.is_dir() {
         return Ok(BuiltinResult::error(format!(
-            "{}{eol}",
-            i18n::err_path_not_found("Copy-Item", &src)
+            "Copy-Item: Destination '{}' must be an existing directory when copying multiple items.{eol}",
+            dst.display()
         )));
     }
-
-    if src.is_file() {
+    for src in expanded_srcs {
         let final_dst = if dst.is_dir() {
             dst.join(src.file_name().unwrap())
         } else {
-            dst
+            dst.clone()
         };
-        fs::copy(&src, &final_dst).map_err(|e| e.to_string())?;
-    } else if src.is_dir() {
-        let final_dst = if dst.is_dir() {
-            dst.join(src.file_name().unwrap())
-        } else {
-            dst
-        };
-        copy_dir(&src, &final_dst, recurse).map_err(|e| e.to_string())?;
+        if src.is_file() {
+            fs::copy(&src, &final_dst).map_err(|e| e.to_string())?;
+        } else if src.is_dir() {
+            copy_dir(&src, &final_dst, recurse).map_err(|e| e.to_string())?;
+        }
     }
 
     Ok(BuiltinResult::empty(true))
@@ -948,56 +1229,91 @@ fn copy_dir(src: &Path, dst: &Path, recurse: bool) -> std::io::Result<()> {
     Ok(())
 }
 
-fn run_move_item(args: &[String], cwd: &Path) -> Result<BuiltinResult, String> {
+fn run_move_item(eval_args: &[EvalArg], cwd: &Path) -> Result<BuiltinResult, String> {
     let eol = eol();
-    let mut src_arg: Option<String> = None;
+    let mut sources: Vec<(String, bool)> = Vec::new();
     let mut dst_arg: Option<String> = None;
 
     let mut i = 0;
-    while i < args.len() {
-        let a = &args[i];
-        if is_param(a, &["-force"]) {
-            i += 1;
-        } else if is_param(a, &["-path", "-literalpath"]) && i + 1 < args.len() {
-            src_arg = Some(args[i + 1].clone());
-            i += 2;
-        } else if is_param(a, &["-destination"]) && i + 1 < args.len() {
-            dst_arg = Some(args[i + 1].clone());
-            i += 2;
-        } else if !a.starts_with('-') {
-            if src_arg.is_none() {
-                src_arg = Some(a.clone());
-            } else if dst_arg.is_none() {
-                dst_arg = Some(a.clone());
-            } else {
-                return Err("Move-Item too many positional args".into());
+    while i < eval_args.len() {
+        if let Some(a) = eval_args[i].as_str() {
+            if is_param(&a, &["-force"]) {
+                i += 1;
+                continue;
             }
-            i += 1;
-        } else {
-            return Err(format!("Move-Item unsupported arg '{}'", a));
+            if is_param(&a, &["-path"]) && i + 1 < eval_args.len() {
+                if let Some(list) = eval_args[i + 1].as_str_list() {
+                    sources.extend(list.into_iter().map(|p| (p, false)));
+                }
+                i += 2;
+                continue;
+            }
+            if is_param(&a, &["-literalpath"]) && i + 1 < eval_args.len() {
+                if let Some(list) = eval_args[i + 1].as_str_list() {
+                    sources.extend(list.into_iter().map(|p| (p, true)));
+                }
+                i += 2;
+                continue;
+            }
+            if is_param(&a, &["-destination"]) && i + 1 < eval_args.len() {
+                dst_arg = eval_args[i + 1].as_str();
+                i += 2;
+                continue;
+            }
+            if a.starts_with('-') {
+                return Err(format!("Move-Item unsupported arg '{}'", a));
+            }
         }
+        if sources.is_empty() {
+            if let Some(list) = eval_args[i].as_str_list() {
+                sources.extend(list.into_iter().map(|p| (p, false)));
+                i += 1;
+                continue;
+            }
+        } else if dst_arg.is_none() {
+            dst_arg = eval_args[i].as_str();
+            i += 1;
+            continue;
+        }
+        return Err("Move-Item too many positional args".into());
     }
 
-    let (Some(src_raw), Some(dst_raw)) = (src_arg, dst_arg) else {
+    let Some(dst_raw) = dst_arg else {
         return Err("Move-Item missing source or destination".into());
     };
-    if src_raw.contains('*') || src_raw.contains('?') {
-        return Err("Move-Item wildcard".into());
+    if sources.is_empty() {
+        return Err("Move-Item missing source or destination".into());
     }
-    let src = resolve_path(cwd, &src_raw);
     let dst = resolve_path(cwd, &dst_raw);
-    if !src.exists() {
+    let mut expanded_srcs = Vec::new();
+    for (src_raw, is_literal) in sources {
+        if !is_literal && has_wildcard(&src_raw) {
+            expanded_srcs.extend(expand_wildcard_paths(cwd, &src_raw, true));
+        } else {
+            let src = resolve_path(cwd, &src_raw);
+            if !src.exists() {
+                return Ok(BuiltinResult::error(format!(
+                    "{}{eol}",
+                    i18n::err_path_not_found("Move-Item", &src)
+                )));
+            }
+            expanded_srcs.push(src);
+        }
+    }
+    if expanded_srcs.len() > 1 && !dst.is_dir() {
         return Ok(BuiltinResult::error(format!(
-            "{}{eol}",
-            i18n::err_path_not_found("Move-Item", &src)
+            "Move-Item: Destination '{}' must be an existing directory when moving multiple items.{eol}",
+            dst.display()
         )));
     }
-    let final_dst = if dst.is_dir() {
-        dst.join(src.file_name().unwrap())
-    } else {
-        dst
-    };
-    fs::rename(&src, &final_dst).map_err(|e| e.to_string())?;
+    for src in expanded_srcs {
+        let final_dst = if dst.is_dir() {
+            dst.join(src.file_name().unwrap())
+        } else {
+            dst.clone()
+        };
+        fs::rename(&src, &final_dst).map_err(|e| e.to_string())?;
+    }
     Ok(BuiltinResult::empty(true))
 }
 

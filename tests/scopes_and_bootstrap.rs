@@ -12,6 +12,7 @@ fn bin() -> PathBuf {
 fn run_ps(cmd: &str) -> (i32, String, String) {
     let out = Command::new(bin())
         .env("PWSH_RS_NO_FALLBACK", "1")
+        .env("PS_LOG", "0")
         .args(["-NoProfile", "-NonInteractive", "-Command", cmd])
         .output()
         .expect("failed running pwsh-rs");

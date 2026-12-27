@@ -165,6 +165,7 @@ fn version_object_error_stack_prefix_flags_and_stealth_mode() {
     let ver_out = Command::new(pwsh_rs_bin())
         .arg("--version")
         .env("PS_STEALTH", "1")
+        .env("PS_LOG", "0")
         .output()
         .unwrap();
     assert_eq!(

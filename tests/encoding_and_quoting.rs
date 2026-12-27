@@ -12,6 +12,7 @@ fn bin() -> PathBuf {
 fn run_ps(cmd: &str) -> (i32, String, String) {
     let out = Command::new(bin())
         .args(["-NoProfile", "-NonInteractive", "-Command", cmd])
+        .env("PS_LOG", "0")
         .output()
         .expect("failed running pwsh-rs");
     (
@@ -110,6 +111,7 @@ fn encoded_command_and_utf8_encodings_roundtrip() {
     let b64 = base64::engine::general_purpose::STANDARD.encode(utf16);
     let out = Command::new(bin())
         .args(["-NoProfile", "-NonInteractive", "-EncodedCommand", &b64])
+        .env("PS_LOG", "0")
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(0));
@@ -143,6 +145,7 @@ fn encoded_command_and_utf8_encodings_roundtrip() {
 fn inventory_cli_outputs_valid_json_and_tsv() {
     let out_json = Command::new(bin())
         .args(["--inventory", "--json"])
+        .env("PS_LOG", "0")
         .output()
         .unwrap();
     assert_eq!(out_json.status.code(), Some(0));
@@ -152,6 +155,7 @@ fn inventory_cli_outputs_valid_json_and_tsv() {
 
     let out_tsv = Command::new(bin())
         .args(["--inventory", "--tsv"])
+        .env("PS_LOG", "0")
         .output()
         .unwrap();
     assert_eq!(out_tsv.status.code(), Some(0));

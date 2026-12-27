@@ -74,7 +74,9 @@ impl Executor {
             } else {
                 None
             };
+            let prev_consumer = std::mem::replace(&mut self.in_pipeline_consumer, idx > 0);
             let exec_res = self.execute_element(elem, &pipe_vals, passthrough);
+            self.in_pipeline_consumer = prev_consumer;
             let nested_err = if let Some(prev) = saved_cap {
                 std::mem::replace(&mut self.captured_err, prev).unwrap_or_default()
             } else {
@@ -167,6 +169,117 @@ impl Executor {
         Ok(pipe_vals)
     }
 
+    fn parse_var_spec(spec: &str) -> (bool, VarScope, String) {
+        let (append, rest) = if let Some(s) = spec.strip_prefix('+') {
+            (true, s)
+        } else {
+            (false, spec)
+        };
+        let (scope, name) = if let Some((sc, nm)) = rest.split_once(':') {
+            let vs = match sc.to_ascii_lowercase().as_str() {
+                "global" => VarScope::Global,
+                "script" => VarScope::Script,
+                "local" => VarScope::Local,
+                "private" => VarScope::Private,
+                _ => VarScope::Unqualified,
+            };
+            (vs, nm.to_string())
+        } else {
+            (VarScope::Unqualified, rest.to_string())
+        };
+        (append, scope, name)
+    }
+
+    fn assign_stream_var(&mut self, spec: &str, items: Vec<Value>) {
+        let (append, scope, name) = Self::parse_var_spec(spec);
+        if name.is_empty() {
+            return;
+        }
+        let next_val = if append {
+            let existing = self.resolve_var_scoped(scope, &name);
+            let mut arr = match existing {
+                Value::Null => Vec::new(),
+                Value::Array(a) => a,
+                other => vec![other],
+            };
+            arr.extend(items);
+            Value::Array(arr)
+        } else {
+            Value::Array(items)
+        };
+        self.set_var_scoped(scope, &name, next_val);
+    }
+
+    fn error_type_for_message(err_msg: &str) -> &'static str {
+        if err_msg.contains("Cannot find path") || err_msg.contains("找不到路径") {
+            "System.Management.Automation.ItemNotFoundException"
+        } else if err_msg.contains("is not recognized as a name of a cmdlet")
+            || err_msg.contains("无法将“")
+        {
+            "System.Management.Automation.CommandNotFoundException"
+        } else if err_msg.contains("Missing an argument for parameter")
+            || err_msg.contains("A parameter cannot be found")
+        {
+            "System.Management.Automation.ParameterBindingException"
+        } else {
+            "CmdletError"
+        }
+    }
+
+    fn apply_common_result(
+        &mut self,
+        mut res: BuiltinResult,
+        common: CommonParams,
+        captured_fn_errors: Option<Vec<Value>>,
+    ) -> (Vec<Value>, Vec<u8>, bool) {
+        let silent = common
+            .error_action
+            .is_some_and(ErrorActionMode::is_silent);
+        let stop = common.error_action == Some(ErrorActionMode::Stop);
+
+        if let Some(ref ov) = common.out_variable {
+            self.assign_stream_var(ov, res.values.clone());
+        }
+        if let Some(fn_errs) = captured_fn_errors {
+            if let Some(ref ev) = common.error_variable {
+                self.assign_stream_var(ev, fn_errs);
+            }
+        } else {
+            let err_obj = if !res.success && !res.stderr.is_empty() {
+                let raw_msg = String::from_utf8_lossy(&res.stderr).trim().to_string();
+                let et = Self::error_type_for_message(&raw_msg);
+                let rec_msg = raw_msg
+                    .strip_prefix("Write-Error: ")
+                    .map(str::to_string)
+                    .unwrap_or(raw_msg);
+                Some(make_typed_error_object(et, rec_msg))
+            } else {
+                None
+            };
+            if let Some(ref ev) = common.error_variable {
+                let err_items = err_obj.clone().into_iter().collect();
+                self.assign_stream_var(ev, err_items);
+            }
+            if let Some(obj) = err_obj {
+                if common.error_action != Some(ErrorActionMode::Ignore) {
+                    self.record_error(obj);
+                }
+            }
+        }
+        if silent && !res.success {
+            res.stderr.clear();
+            res.success = true;
+        } else if silent && !res.stderr.is_empty() {
+            res.stderr.clear();
+        }
+        if !res.success && (self.error_action_is_stop() || stop) {
+            self.terminated = true;
+            self.last_error_msg =
+                Some(String::from_utf8_lossy(&res.stderr).trim().to_string());
+        }
+        (res.values, res.stderr, res.success)
+    }
+
     fn execute_element(
         &mut self,
         elem: &PipelineElement,
@@ -241,9 +354,44 @@ impl Executor {
 
                 // 0. User-defined function takes priority over builtins/externals
                 if let Some(func) = self.functions.get(&cmd_name.to_ascii_lowercase()).cloned() {
-                    let vals = self.call_function(&func, &eval_args, input)?;
-                    let ok = self.thrown.is_none() && !self.terminated;
-                    return Ok((vals, Vec::new(), ok));
+                    let (fn_args, common_params) = extract_common_eval_args(&eval_args)?;
+                    let ea_silent = common_params
+                        .error_action
+                        .is_some_and(ErrorActionMode::is_silent);
+                    let from_upstream = self.in_pipeline_consumer;
+                    self.in_pipeline_consumer = false;
+                    let saved_cap = self.captured_err.replace(Vec::new());
+                    let has_ev = common_params.error_variable.is_some();
+                    if has_ev {
+                        self.active_error_sinks.push(Vec::new());
+                    }
+                    let call_res = self.call_function(&func, &fn_args, input, from_upstream);
+                    let fn_errs = if has_ev {
+                        self.active_error_sinks.pop()
+                    } else {
+                        None
+                    };
+                    let captured_inner_err =
+                        std::mem::replace(&mut self.captured_err, saved_cap).unwrap_or_default();
+                    let vals = call_res?;
+                    let ok = self.thrown.is_none() && !self.terminated && self.last_success;
+                    let applied = self.apply_common_result(
+                        BuiltinResult {
+                            values: vals,
+                            stderr: captured_inner_err,
+                            success: ok,
+                        },
+                        common_params,
+                        if has_ev {
+                            Some(fn_errs.unwrap_or_default())
+                        } else {
+                            Some(Vec::new())
+                        },
+                    );
+                    if ea_silent && self.thrown.is_none() {
+                        self.terminated = false;
+                    }
+                    return Ok(applied);
                 }
 
                 if let Some(builtin) = resolve_builtin(&cmd_name) {
@@ -251,88 +399,12 @@ impl Executor {
                     let ea_silent = common_params
                         .error_action
                         .is_some_and(ErrorActionMode::is_silent);
-                    let ea_stop = common_params.error_action == Some(ErrorActionMode::Stop);
 
                     let apply_common = |exec: &mut Self,
-                                        mut res: BuiltinResult,
+                                        res: BuiltinResult,
                                         common: CommonParams|
                      -> (Vec<Value>, Vec<u8>, bool) {
-                        let silent = common
-                            .error_action
-                            .is_some_and(ErrorActionMode::is_silent);
-                        let stop = common.error_action == Some(ErrorActionMode::Stop);
-
-                        // Initialize `-OutVariable` / `-ErrorVariable` targets (unless `+var` append mode).
-                        let parse_var_spec = |spec: &str| -> (bool, VarScope, String) {
-                            let (append, rest) = if let Some(s) = spec.strip_prefix('+') {
-                                (true, s)
-                            } else {
-                                (false, spec)
-                            };
-                            let (scope, name) = if let Some((sc, nm)) = rest.split_once(':') {
-                                let vs = match sc.to_ascii_lowercase().as_str() {
-                                    "global" => VarScope::Global,
-                                    "script" => VarScope::Script,
-                                    "local" => VarScope::Local,
-                                    "private" => VarScope::Private,
-                                    _ => VarScope::Unqualified,
-                                };
-                                (vs, nm.to_string())
-                            } else {
-                                (VarScope::Unqualified, rest.to_string())
-                            };
-                            (append, scope, name)
-                        };
-                        let assign_stream_var =
-                            |exec: &mut Self, spec: &str, items: Vec<Value>| {
-                                let (append, scope, name) = parse_var_spec(spec);
-                                if name.is_empty() {
-                                    return;
-                                }
-                                let next_val = if append {
-                                    let existing = exec.resolve_var_scoped(scope, &name);
-                                    let mut arr = match existing {
-                                        Value::Null => Vec::new(),
-                                        Value::Array(a) => a,
-                                        other => vec![other],
-                                    };
-                                    arr.extend(items);
-                                    Value::Array(arr)
-                                } else {
-                                    Value::Array(items)
-                                };
-                                exec.set_var_scoped(scope, &name, next_val);
-                            };
-
-                        if let Some(ref ov) = common.out_variable {
-                            assign_stream_var(exec, ov, res.values.clone());
-                        }
-                        if let Some(ref ev) = common.error_variable {
-                            let mut err_items = Vec::new();
-                            if !res.success && !res.stderr.is_empty() {
-                                let err_msg =
-                                    String::from_utf8_lossy(&res.stderr).trim().to_string();
-                                err_items.push(make_typed_error_object("CmdletError", err_msg));
-                            }
-                            assign_stream_var(exec, ev, err_items);
-                        }
-
-                        if !res.success && !res.stderr.is_empty() && common.error_action != Some(ErrorActionMode::Ignore) {
-                            let err_msg = String::from_utf8_lossy(&res.stderr).trim().to_string();
-                            exec.record_error(make_typed_error_object("CmdletError", err_msg));
-                        }
-                        if silent && !res.success {
-                            res.stderr.clear();
-                            res.success = true;
-                        } else if silent && !res.stderr.is_empty() {
-                            res.stderr.clear();
-                        }
-                        if !res.success && (exec.error_action_is_stop() || stop) {
-                            exec.terminated = true;
-                            exec.last_error_msg =
-                                Some(String::from_utf8_lossy(&res.stderr).trim().to_string());
-                        }
-                        (res.values, res.stderr, res.success)
+                        exec.apply_common_result(res, common, None)
                     };
 
                     if builtin == BuiltinKind::RefreshEnv {
@@ -430,10 +502,38 @@ impl Executor {
                             ParseOutcome::Fallback(r) => return Err(r),
                         };
                         self.preflight_script(&parsed)?;
-                        let vals = self.call_ps1_script_dot_source(&parsed, &[], input)?;
-                        let ok = self.thrown.is_none() && !self.terminated;
-                        let _ = (ea_silent, ea_stop);
-                        return Ok((vals, Vec::new(), ok));
+                        let saved_cap = self.captured_err.replace(Vec::new());
+                        let call_res = self.call_ps1_script_dot_source(&parsed, &[], input);
+                        let captured_inner_err =
+                            std::mem::replace(&mut self.captured_err, saved_cap)
+                                .unwrap_or_default();
+                        let vals = call_res?;
+                        let ok = self.thrown.is_none()
+                            && !self.terminated
+                            && (parsed.statements.is_empty() || self.last_success);
+                        let stderr = if !captured_inner_err.is_empty() {
+                            captured_inner_err
+                        } else if ok {
+                            Vec::new()
+                        } else if let Some(ref err_val) = self.thrown {
+                            err_val.get_property("Message").to_ps_string().into_bytes()
+                        } else if let Some(ref msg) = self.last_error_msg {
+                            msg.clone().into_bytes()
+                        } else if let Some(top_err) = self.error_stack.first() {
+                            top_err.get_property("Message").to_ps_string().into_bytes()
+                        } else {
+                            Vec::new()
+                        };
+                        let res = BuiltinResult {
+                            values: vals,
+                            stderr,
+                            success: ok,
+                        };
+                        let applied = apply_common(self, res, common_params);
+                        if ea_silent && self.thrown.is_none() {
+                            self.terminated = false;
+                        }
+                        return Ok(applied);
                     }
 
                     let overlapped = CoreutilsBridge::is_overlapped_alias(&cmd_name);
@@ -649,15 +749,29 @@ impl Executor {
                     .map_err(|e| format!("failed spawning '{}': {}", exe_path.display(), e))?;
                 let _job = proc_guard::ChildJobGuard::attach(&child);
 
-                if !stdin_bytes.is_empty() {
-                    if let Some(mut child_stdin) = child.stdin.take() {
-                        let _ = child_stdin.write_all(&stdin_bytes);
-                    }
-                }
-
-                let output = child
-                    .wait_with_output()
-                    .map_err(|e| format!("failed waiting for '{}': {}", exe_path.display(), e))?;
+                // Write stdin on a scoped thread while wait_with_output() drains stdout/stderr
+                // concurrently so large bidirectional pipes never deadlock on OS pipe buffers.
+                let output = if !stdin_bytes.is_empty() {
+                    let child_stdin = child.stdin.take();
+                    std::thread::scope(|s| {
+                        let writer = child_stdin.map(|mut stdin_pipe| {
+                            s.spawn(move || {
+                                let _ = stdin_pipe.write_all(&stdin_bytes);
+                            })
+                        });
+                        let out = child.wait_with_output().map_err(|e| {
+                            format!("failed waiting for '{}': {}", exe_path.display(), e)
+                        });
+                        if let Some(handle) = writer {
+                            let _ = handle.join();
+                        }
+                        out
+                    })?
+                } else {
+                    child
+                        .wait_with_output()
+                        .map_err(|e| format!("failed waiting for '{}': {}", exe_path.display(), e))?
+                };
 
                 let code = output.status.code().unwrap_or(1);
                 self.last_exit_code = Some(code);

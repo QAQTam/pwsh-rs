@@ -483,7 +483,16 @@ fn classify_stderr(stderr: &str) -> (CaseStatus, String) {
         );
     }
     let first_line = stderr.lines().next().unwrap_or("unknown").trim().to_string();
-    if first_line.starts_with("pwsh-rs:") {
+    if first_line.starts_with("pwsh-rs:")
+        || first_line.starts_with("NotSupportedException:")
+        || first_line.starts_with("ParserError:")
+        || first_line.starts_with("InvalidOperation: Unable to find type")
+        || first_line.starts_with("InvalidOperation: Unable to resolve")
+        || first_line.starts_with("InvalidOperation: Method invocation failed")
+        || first_line.starts_with("InvalidOperation: Unrecognized argument")
+        || first_line.contains("is not recognized as a name of a cmdlet")
+        || first_line.contains("A parameter cannot be found that matches parameter name")
+    {
         return (CaseStatus::Unsupported, first_line);
     }
     (CaseStatus::Fail, first_line)

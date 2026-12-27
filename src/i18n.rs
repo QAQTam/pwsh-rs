@@ -46,7 +46,14 @@ pub fn parse_lang_tag(raw: &str) -> Option<Lang> {
     None
 }
 
+fn stealth_enabled() -> bool {
+    env::var_os("PS_STEALTH").is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+}
+
 pub fn repl_banner(version: &str) -> String {
+    if stealth_enabled() {
+        return "PowerShell 7.7.0".to_string();
+    }
     match current_lang() {
         Lang::ZhCn => format!(
             "PowerShell-rs {}（原生极速模式；输入 'exit' 退出，'refreshenv' 刷新环境变量）",
@@ -77,61 +84,73 @@ pub fn format_unsupported(reason: &str) -> String {
 }
 
 pub fn format_unsupported_in(reason: &str, lang: Lang) -> String {
-    // 1. Unknown command
+    // 1. Unknown command -> official CommandNotFoundException wording (no pwsh-rs self-identification)
     if let Some(rest) = reason.strip_prefix("unknown command '") {
         let cmd = rest.split('\'').next().unwrap_or(rest);
         let suggestion = suggest_command(cmd);
         return match lang {
             Lang::ZhCn => {
-                let mut msg = format!("pwsh-rs: 找不到命令 '{}'", cmd);
+                let mut msg = format!(
+                    "{}: 无法将“{}”项识别为 cmdlet、函数、脚本文件或可运行程序的名称。\n请检查名称的拼写，如果包括路径，请确保路径正确，然后再试一次。",
+                    cmd, cmd
+                );
                 if let Some(s) = suggestion {
-                    msg.push_str(&format!("\n  提示: 你是不是想输入 '{}'？", s));
-                } else {
-                    msg.push_str(
-                        "\n  提示: 请检查命令拼写，或确认程序目录已加入 PATH（刚改完环境变量可运行 refreshenv 立即生效）。",
-                    );
+                    msg.push_str(&format!("\n建议: 你是不是想输入 '{}'？", s));
                 }
                 msg
             }
             Lang::En => {
-                let mut msg = format!("pwsh-rs: command not found: '{}'", cmd);
+                let mut msg = format!(
+                    "{}: The term '{}' is not recognized as a name of a cmdlet, function, script file, or executable program.\nCheck the spelling of the name, or if a path was included, verify that the path is correct and try again.",
+                    cmd, cmd
+                );
                 if let Some(s) = suggestion {
-                    msg.push_str(&format!("\n  hint: did you mean '{}'?", s));
+                    msg.push_str(&format!("\nSuggestion: Did you mean '{}'?", s));
                 }
                 msg
             }
         };
     }
 
-    // 2. Unsupported cmdlet parameter (e.g. `Get-ChildItem parameter '-Include'`)
+    // 2. Unsupported cmdlet parameter -> official NamedParameterNotFound wording
     if reason.contains(" parameter '") {
         let mut parts = reason.splitn(2, " parameter '");
         let cmd = parts.next().unwrap_or("").trim();
-        let param = parts
+        let raw_param = parts
             .next()
             .and_then(|s| s.split('\'').next())
             .unwrap_or("");
+        let param_name = raw_param.trim_start_matches('-');
         let gnu_hint = gnu_alias_for_cmdlet(cmd);
         return match lang {
             Lang::ZhCn => {
-                let mut msg = format!("pwsh-rs: 命令 '{}' 不支持参数 '{}'", cmd, param);
+                let mut msg = format!("{}: 找不到与参数名称“{}”匹配的参数。", cmd, param_name);
                 if let Some(short) = gnu_hint {
-                    if param.starts_with('-') && param.len() <= 4 && !param.starts_with("--") {
+                    if raw_param.starts_with('-')
+                        && raw_param.len() <= 4
+                        && !raw_param.starts_with("--")
+                    {
                         msg.push_str(&format!(
-                            "\n  提示: '{}' 是 PowerShell 正式命令名；如果想用 Linux 风格短参数，可以直接用 '{} {}'。",
-                            cmd, short, param
+                            "\n提示: 如需 GNU 风格短参数，可直接使用 '{} {}'。",
+                            short, raw_param
                         ));
                     }
                 }
                 msg
             }
             Lang::En => {
-                let mut msg = format!("pwsh-rs: '{}' does not support parameter '{}'", cmd, param);
+                let mut msg = format!(
+                    "{}: A parameter cannot be found that matches parameter name '{}'.",
+                    cmd, param_name
+                );
                 if let Some(short) = gnu_hint {
-                    if param.starts_with('-') && param.len() <= 4 && !param.starts_with("--") {
+                    if raw_param.starts_with('-')
+                        && raw_param.len() <= 4
+                        && !raw_param.starts_with("--")
+                    {
                         msg.push_str(&format!(
-                            "\n  hint: for GNU-style flags, use the short alias '{} {}' directly.",
-                            short, param
+                            "\nSuggestion: For GNU-style flags, use '{} {}' directly.",
+                            short, raw_param
                         ));
                     }
                 }
@@ -140,75 +159,131 @@ pub fn format_unsupported_in(reason: &str, lang: Lang) -> String {
         };
     }
 
-    // 3. Method invocation
-    if let Some(rest) = reason.strip_prefix("method invocation '") {
-        let method = rest.split('\'').next().unwrap_or(rest);
+    // 3. Common parser syntax errors -> official ParserError wording (do not mislabel as unsupported)
+    if reason.contains("unterminated double-quoted string") {
         return match lang {
-            Lang::ZhCn => format!("pwsh-rs: 暂不支持调用对象方法 '{}'", method),
-            Lang::En => format!("pwsh-rs: unsupported method invocation '{}'", method),
+            Lang::ZhCn => "ParserError: 字符串缺少终止符: \"。".into(),
+            Lang::En => "ParserError: The string is missing the terminator: \".".into(),
+        };
+    }
+    if reason.contains("unterminated single-quoted string") {
+        return match lang {
+            Lang::ZhCn => "ParserError: 字符串缺少终止符: '。".into(),
+            Lang::En => "ParserError: The string is missing the terminator: '.".into(),
+        };
+    }
+    if reason.contains("unterminated here-string") {
+        return match lang {
+            Lang::ZhCn => "ParserError: here-string 缺少终止符。".into(),
+            Lang::En => "ParserError: No characters are allowed after a here-string header or the here-string is missing its terminator.".into(),
+        };
+    }
+    if reason.starts_with("expected RParen") {
+        return match lang {
+            Lang::ZhCn => "ParserError: 表达式或语句中缺少右括号“)”。".into(),
+            Lang::En => "ParserError: Missing closing ')' in expression.".into(),
+        };
+    }
+    if reason.starts_with("expected ") {
+        return match lang {
+            Lang::ZhCn => format!("ParserError: 表达式或语句中存在意外的标记。({})", reason),
+            Lang::En => format!("ParserError: Unexpected token in expression or statement. ({})", reason),
+        };
+    }
+    if reason.starts_with("unexpected trailing token") || reason.starts_with("unexpected token") {
+        return match lang {
+            Lang::ZhCn => format!("ParserError: 表达式或语句中存在意外的标记。({})", reason),
+            Lang::En => format!("ParserError: Unexpected token in expression or statement. ({})", reason),
         };
     }
 
-    // 4. Keyword
+    // 4. Method invocation
+    if let Some(rest) = reason.strip_prefix("method invocation '") {
+        let method = rest.split('\'').next().unwrap_or(rest);
+        let clean = method.trim_start_matches('.').trim_end_matches("()");
+        return match lang {
+            Lang::ZhCn => format!(
+                "InvalidOperation: 方法调用失败，因为对象不包含名为“{}”的方法。",
+                clean
+            ),
+            Lang::En => format!(
+                "InvalidOperation: Method invocation failed because the object does not contain a method named '{}'.",
+                clean
+            ),
+        };
+    }
+
+    // 5. Keyword
     if let Some(rest) = reason.strip_prefix("keyword '") {
         let kw = rest.split('\'').next().unwrap_or(rest);
         return match lang {
-            Lang::ZhCn => format!("pwsh-rs: 暂不支持 PowerShell 关键字 '{}'", kw),
-            Lang::En => format!("pwsh-rs: unsupported PowerShell keyword '{}'", kw),
+            Lang::ZhCn => format!("ParserError: 暂不支持关键字“{}”。", kw),
+            Lang::En => format!("ParserError: Keyword '{}' is not supported.", kw),
         };
     }
 
-    // 5. Type cast
+    // 6. Type cast
     if let Some(rest) = reason.strip_prefix("unsupported type cast '") {
         let ty = rest.split('\'').next().unwrap_or(rest);
+        let clean = ty.trim_matches(|c| c == '[' || c == ']');
         return match lang {
-            Lang::ZhCn => format!("pwsh-rs: 暂不支持类型转换 '{}'", ty),
-            Lang::En => format!("pwsh-rs: unsupported type cast '{}'", ty),
+            Lang::ZhCn => format!("InvalidOperation: 找不到类型 [{}]。", clean),
+            Lang::En => format!("InvalidOperation: Unable to find type [{}].", clean),
         };
     }
 
-    // 6. .NET static member access
+    // 7. .NET static member access
     if let Some(rest) = reason.strip_prefix(".NET static member access '") {
         let target = rest.split('\'').next().unwrap_or("::");
+        if let Some((ty, _member)) = target.split_once("::") {
+            let clean = ty.trim_matches(|c| c == '[' || c == ']');
+            return match lang {
+                Lang::ZhCn => format!("InvalidOperation: 找不到类型或成员 [{}]::... ('{}')。", clean, target),
+                Lang::En => format!(
+                    "InvalidOperation: Unable to find type [{}] or static member '{}'.",
+                    clean, target
+                ),
+            };
+        }
         return match lang {
-            Lang::ZhCn => format!("pwsh-rs: 暂不支持 .NET 静态成员调用 '{}'", target),
-            Lang::En => format!("pwsh-rs: unsupported .NET static member access '{}'", target),
+            Lang::ZhCn => format!("InvalidOperation: 无法解析静态成员 '{}'", target),
+            Lang::En => format!("InvalidOperation: Unable to resolve static member '{}'.", target),
         };
     }
     if reason.contains(".NET static member access") {
         return match lang {
-            Lang::ZhCn => "pwsh-rs: 暂不支持 .NET 静态成员调用（'::'）".into(),
-            Lang::En => "pwsh-rs: unsupported .NET static member access ('::')".into(),
+            Lang::ZhCn => "InvalidOperation: 无法解析指定的 .NET 静态成员（'::'）。".into(),
+            Lang::En => "InvalidOperation: Unable to resolve .NET static member ('::').".into(),
         };
     }
 
-    // 7. .ps1 script execution
+    // 8. .ps1 script execution
     if let Some(rest) = reason.strip_prefix("PowerShell script '") {
         let path = rest.split('\'').next().unwrap_or(rest);
         return match lang {
-            Lang::ZhCn => format!("pwsh-rs: 暂不支持直接运行 .ps1 脚本文件 '{}'", path),
-            Lang::En => format!("pwsh-rs: running .ps1 script '{}' is not supported yet", path),
+            Lang::ZhCn => format!("NotSupportedException: 无法直接运行脚本文件 '{}'。", path),
+            Lang::En => format!("NotSupportedException: Running script '{}' is not supported.", path),
         };
     }
 
-    // 8. CLI flags / -File
+    // 9. CLI flags / -File
     if reason.contains("-File") {
         return match lang {
-            Lang::ZhCn => "pwsh-rs: 暂不支持使用 -File 直接运行脚本文件".into(),
-            Lang::En => "pwsh-rs: -File script execution is not supported yet".into(),
+            Lang::ZhCn => "NotSupportedException: 不支持当前 -File 调用形式。".into(),
+            Lang::En => "NotSupportedException: This -File invocation is not supported.".into(),
         };
     }
     if let Some(rest) = reason.strip_prefix("unrecognized CLI flag '") {
         let flag = rest.split('\'').next().unwrap_or(rest);
         return match lang {
-            Lang::ZhCn => format!("pwsh-rs: 无法识别的启动参数 '{}'", flag),
-            Lang::En => format!("pwsh-rs: unrecognized CLI flag '{}'", flag),
+            Lang::ZhCn => format!("InvalidOperation: 无法识别的命令行参数 '{}'。", flag),
+            Lang::En => format!("InvalidOperation: Unrecognized argument '{}'.", flag),
         };
     }
 
     match lang {
-        Lang::ZhCn => format!("pwsh-rs: 暂不支持该语法或命令: {}", reason),
-        Lang::En => format!("pwsh-rs: unsupported: {}", reason),
+        Lang::ZhCn => format!("NotSupportedException: {}", reason),
+        Lang::En => format!("NotSupportedException: {}", reason),
     }
 }
 
@@ -254,22 +329,22 @@ pub fn err_json_parse(err: &dyn std::fmt::Display) -> String {
 
 pub fn err_workdir(wd: &str, err: &dyn std::fmt::Display) -> String {
     match current_lang() {
-        Lang::ZhCn => format!("pwsh-rs: 无法切换到工作目录 '{}': {}", wd, err),
-        Lang::En => format!("pwsh-rs: failed to set working directory '{}': {}", wd, err),
+        Lang::ZhCn => format!("Set-Location: 无法切换到工作目录 '{}': {}", wd, err),
+        Lang::En => format!("Set-Location: Failed to set working directory '{}': {}", wd, err),
     }
 }
 
 pub fn err_fallback_failed(err: &dyn std::fmt::Display) -> String {
     match current_lang() {
-        Lang::ZhCn => format!("pwsh-rs: 调用系统 pwsh 失败: {}", err),
-        Lang::En => format!("pwsh-rs: fallback to pwsh failed: {}", err),
+        Lang::ZhCn => format!("pwsh: 调用系统 pwsh 失败: {}", err),
+        Lang::En => format!("pwsh: Failed to invoke system pwsh: {}", err),
     }
 }
 
 pub fn err_stdin_read(err: &dyn std::fmt::Display) -> String {
     match current_lang() {
-        Lang::ZhCn => format!("pwsh-rs: 读取输入失败: {}", err),
-        Lang::En => format!("pwsh-rs: stdin read error: {}", err),
+        Lang::ZhCn => format!("pwsh: 读取输入失败: {}", err),
+        Lang::En => format!("pwsh: Failed to read stdin: {}", err),
     }
 }
 
@@ -460,17 +535,24 @@ mod tests {
     #[test]
     fn formats_zh_and_en_without_fallback_hint() {
         let zh = format_unsupported_in("unknown command 'lss' (may be cmdlet/alias/function)", Lang::ZhCn);
-        assert!(zh.contains("找不到命令 'lss'"), "zh:\n{}", zh);
+        assert!(zh.contains("无法将“lss”项识别为 cmdlet"), "zh:\n{}", zh);
         assert!(zh.contains("你是不是想输入 'ls'"), "zh:\n{}", zh);
+        assert!(!zh.contains("pwsh-rs:"));
         assert!(!zh.contains("PS_FALLBACK=1"));
 
         let zh_param = format_unsupported_in("Get-ChildItem parameter '-la'", Lang::ZhCn);
-        assert!(zh_param.contains("命令 'Get-ChildItem' 不支持参数 '-la'"), "zh:\n{}", zh_param);
+        assert!(zh_param.contains("找不到与参数名称“la”匹配的参数"), "zh:\n{}", zh_param);
         assert!(zh_param.contains("ls -la"), "zh:\n{}", zh_param);
+        assert!(!zh_param.contains("pwsh-rs:"));
 
         let en = format_unsupported_in("unknown command 'cd..' (may be cmdlet/alias/function)", Lang::En);
-        assert!(en.contains("command not found: 'cd..'"));
-        assert!(en.contains("did you mean 'cd ..'"));
+        assert!(en.contains("The term 'cd..' is not recognized"));
+        assert!(en.contains("Did you mean 'cd ..'"));
+        assert!(!en.contains("pwsh-rs:"));
         assert!(!en.contains("PS_FALLBACK=1"));
+
+        let parse_en = format_unsupported_in("unterminated double-quoted string", Lang::En);
+        assert_eq!(parse_en, "ParserError: The string is missing the terminator: \".");
+        assert!(!parse_en.contains("pwsh-rs:"));
     }
 }

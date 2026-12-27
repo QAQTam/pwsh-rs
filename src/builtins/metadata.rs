@@ -139,6 +139,15 @@ pub const CMDLET_SPECS: &[CmdletSpec] = &[
         policy: FlagPolicy::ScanAll,
     },
     CmdletSpec {
+        kind: BuiltinKind::ClearHost,
+        name: "Clear-Host",
+        module: CORE,
+        aliases: &["cls", "clear"],
+        switches: &[],
+        values: &[],
+        policy: FlagPolicy::NoArgs,
+    },
+    CmdletSpec {
         kind: BuiltinKind::JoinString,
         name: "Join-String",
         module: UTILITY,

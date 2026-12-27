@@ -9,11 +9,30 @@ pub struct ParamDef {
     pub cast: Option<CastType>,
     pub is_switch: bool,
     pub default: Option<Expr>,
+    pub mandatory: bool,
+    pub position: Option<usize>,
+    pub value_from_pipeline: bool,
+    pub value_from_pipeline_by_property_name: bool,
+    pub value_from_remaining_args: bool,
+    pub allow_null: bool,
+    pub allow_empty_string: bool,
+    pub allow_empty_collection: bool,
+    pub parameter_set_name: Option<String>,
+    pub aliases: Vec<String>,
+    pub validate_set: Option<Vec<String>>,
+    pub validate_set_ignore_case: bool,
+    pub validate_set_error_message: Option<String>,
+    pub validate_not_null_or_empty: bool,
+    pub validate_range: Option<(f64, f64)>,
+    pub validate_pattern: Option<(String, Option<String>)>,
+    pub validate_script: Option<(Script, String, Option<String>)>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct FunctionDef {
     pub name: String,
+    pub cmdlet_binding: bool,
+    pub default_parameter_set_name: Option<String>,
     pub params: Vec<ParamDef>,
     pub begin: Option<Script>,
     pub process: Option<Script>,
@@ -361,6 +380,7 @@ pub enum CastType {
     ObjectArray,
     IntArray,
     StringArray,
+    BoolArray,
     Object,
     Version,
 }

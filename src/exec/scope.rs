@@ -6,8 +6,8 @@ use crate::dotnet::{self, DotNetCtx};
 use crate::value::Value;
 
 use super::ops::{
-    collapse_values, eval_add, eval_arg_to_value, eval_sub, set_container_index,
-    set_object_property,
+    collapse_values, eval_add, eval_arg_to_value, eval_sub, make_typed_error_object,
+    set_container_index, set_object_property,
 };
 use super::Executor;
 
@@ -504,6 +504,20 @@ impl Executor {
                     other => Ok(Value::Array(vec![Value::String(other.to_ps_string())])),
                 }
             }
+            CastType::BoolArray => {
+                if val.is_null() {
+                    return Ok(Value::Null);
+                }
+                match val {
+                    Value::Array(items) => Ok(Value::Array(
+                        items
+                            .into_iter()
+                            .map(|v| Value::Bool(v.is_truthy()))
+                            .collect(),
+                    )),
+                    other => Ok(Value::Array(vec![Value::Bool(other.is_truthy())])),
+                }
+            }
             CastType::Object => Ok(val),
             CastType::Version => {
                 let ctx = crate::dotnet::DotNetCtx {
@@ -883,10 +897,35 @@ impl Executor {
     ) -> Result<Vec<Value>, String> {
         let saved_return = std::mem::replace(&mut self.return_signal, false);
         let mut out = Vec::new();
+        let has_named_blocks = matches!(
+            script.statements.first().map(|_| ()).and(
+                if matches!(script.statements.first(), Some(Statement::Param(_))) {
+                    script.statements.get(1)
+                } else {
+                    script.statements.first()
+                }
+            ),
+            Some(Statement::NamedBlocks { .. })
+        );
+        let has_process = matches!(
+            if matches!(script.statements.first(), Some(Statement::Param(_))) {
+                script.statements.get(1)
+            } else {
+                script.statements.first()
+            },
+            Some(Statement::NamedBlocks {
+                process: Some(_),
+                ..
+            })
+        );
         let start_idx = if let Some(Statement::Param(params)) = script.statements.first() {
-            if let Err(e) = self.bind_params(params, args) {
+            if let Err(e) = self.bind_params(params, args, input, has_process, false, None) {
                 self.return_signal = saved_return;
                 return Err(e);
+            }
+            if self.thrown.is_some() {
+                self.return_signal = saved_return;
+                return Ok(out);
             }
             1
         } else {
@@ -897,27 +936,39 @@ impl Executor {
             0
         };
 
-        if let [Statement::NamedBlocks {
-            begin,
-            process,
-            end,
-            clean,
-        }] = &script.statements[start_idx..]
-        {
-            let exec_res = self.exec_named_or_body(
-                None,
-                begin.as_ref(),
-                process.as_ref(),
-                end.as_ref(),
-                input,
-                &mut out,
-            );
-            if let Some(clean_blk) = clean {
-                self.run_clean_block(clean_blk);
+        if has_named_blocks {
+            if let [Statement::NamedBlocks {
+                begin,
+                process,
+                end,
+                clean,
+            }] = &script.statements[start_idx..]
+            {
+                let vfp_params = match script.statements.first() {
+                    Some(Statement::Param(params)) => params.as_slice(),
+                    _ => &[],
+                };
+                let mut ran_any_block = false;
+                let exec_res = self.exec_named_or_body(
+                    vfp_params,
+                    None,
+                    begin.as_ref(),
+                    process.as_ref(),
+                    end.as_ref(),
+                    input,
+                    false,
+                    &mut ran_any_block,
+                    &mut out,
+                );
+                if ran_any_block {
+                    if let Some(clean_blk) = clean {
+                        self.run_clean_block(clean_blk);
+                    }
+                }
+                self.return_signal = saved_return;
+                exec_res?;
+                return Ok(out);
             }
-            self.return_signal = saved_return;
-            exec_res?;
-            return Ok(out);
         }
 
         self.insert_top_raw("input", Value::Array(input.to_vec()));
@@ -928,10 +979,174 @@ impl Executor {
         Ok(out)
     }
 
-    pub(super) fn bind_params(&mut self, params: &[ParamDef], args: &[EvalArg]) -> Result<(), String> {
+    fn throw_binding_error(&mut self, type_name: &str, msg: String) {
+        let err_val = make_typed_error_object(type_name, msg);
+        self.record_error(err_val.clone());
+        self.thrown = Some(err_val);
+        self.last_success = false;
+    }
+
+    fn validate_param_value(&mut self, p: &ParamDef, val: &Value) -> Result<(), String> {
+        if p.validate_not_null_or_empty {
+            let is_empty = match val {
+                Value::Null => true,
+                Value::String(s) => s.is_empty(),
+                Value::Array(a) => a.is_empty(),
+                Value::Hashtable(h) => h.is_empty(),
+                _ => false,
+            };
+            if is_empty {
+                return Err(format!(
+                    "The argument is null or empty for parameter '-{}'. Provide an argument that is not null or empty.",
+                    p.name
+                ));
+            }
+        }
+        if let Some(ref allowed) = p.validate_set {
+            let joined = allowed.join(",");
+            let check_one = |item: &Value| -> Result<(), String> {
+                let s = item.to_ps_string();
+                let ok = if p.validate_set_ignore_case {
+                    allowed.iter().any(|cand| cand.eq_ignore_ascii_case(&s))
+                } else {
+                    allowed.iter().any(|cand| cand == &s)
+                };
+                if ok {
+                    Ok(())
+                } else if let Some(ref tmpl) = p.validate_set_error_message {
+                    let rendered = tmpl.replace("{0}", &s).replace("{1}", &joined);
+                    Err(format!(
+                        "Cannot validate argument on parameter '{}'. {}",
+                        p.name, rendered
+                    ))
+                } else {
+                    Err(format!(
+                        "The argument '{}' does not belong to the set '{}' specified by the ValidateSet attribute for parameter '-{}'.",
+                        s, joined, p.name
+                    ))
+                }
+            };
+            if let Value::Array(items) = val {
+                for item in items {
+                    check_one(item)?;
+                }
+            } else {
+                check_one(val)?;
+            }
+        }
+        if let Some((min, max)) = p.validate_range {
+            let check_one = |item: &Value| -> Result<(), String> {
+                let Some(num) = item.to_f64().filter(|f| !f.is_nan()) else {
+                    return Err(format!(
+                        "The argument '{}' cannot be converted to a number for ValidateRange on parameter '-{}'.",
+                        item.to_ps_string(),
+                        p.name
+                    ));
+                };
+                if num < min || num > max {
+                    return Err(format!(
+                        "The {} argument is outside the range [{}, {}] for parameter '-{}'.",
+                        num, min, max, p.name
+                    ));
+                }
+                Ok(())
+            };
+            if let Value::Array(items) = val {
+                for item in items {
+                    check_one(item)?;
+                }
+            } else {
+                check_one(val)?;
+            }
+        }
+        if let Some((ref pattern, ref err_msg)) = p.validate_pattern {
+            let re = regex::RegexBuilder::new(pattern)
+                .case_insensitive(true)
+                .build()
+                .map_err(|e| format!("Invalid ValidatePattern '{}': {}", pattern, e))?;
+            let check_one = |item: &Value| -> Result<(), String> {
+                let s = item.to_ps_string();
+                if re.is_match(&s) {
+                    Ok(())
+                } else if let Some(tmpl) = err_msg {
+                    let rendered = tmpl.replace("{0}", &s).replace("{1}", pattern);
+                    Err(format!(
+                        "Cannot validate argument on parameter '{}'. {}",
+                        p.name, rendered
+                    ))
+                } else {
+                    Err(format!(
+                        "Cannot validate argument on parameter '{}'. The argument \"{}\" does not match the \"{}\" pattern.",
+                        p.name, s, pattern
+                    ))
+                }
+            };
+            if let Value::Array(items) = val {
+                for item in items {
+                    check_one(item)?;
+                }
+            } else {
+                check_one(val)?;
+            }
+        }
+        if let Some((ref script, ref script_text, ref err_msg)) = p.validate_script {
+            let items: Vec<Value> = match val {
+                Value::Array(a) => a.clone(),
+                other => vec![other.clone()],
+            };
+            for item in items {
+                let saved_under = self.insert_top_raw("_", item.clone());
+                let mut res = Vec::new();
+                let exec_res = self.exec_statements(&script.statements, Some(&mut res), false);
+                self.restore_top_raw("_", saved_under);
+                exec_res?;
+                let ok = collapse_values(res).is_truthy();
+                if !ok {
+                    let s = item.to_ps_string();
+                    if let Some(tmpl) = err_msg {
+                        let rendered = tmpl.replace("{0}", &s).replace("{1}", script_text);
+                        return Err(format!(
+                            "Cannot validate argument on parameter '{}'. {}",
+                            p.name, rendered
+                        ));
+                    }
+                    return Err(format!(
+                        "Cannot validate argument on parameter '{}'. The \"{}\" validation script for the argument with value \"{}\" did not return a result of True.",
+                        p.name, script_text, s
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn param_matches_flag(p: &ParamDef, flag: &str) -> bool {
+        p.name.eq_ignore_ascii_case(flag)
+            || p.aliases.iter().any(|a| a.eq_ignore_ascii_case(flag))
+    }
+
+    pub(super) fn bind_params(
+        &mut self,
+        params: &[ParamDef],
+        args: &[EvalArg],
+        input: &[Value],
+        has_process: bool,
+        cmdlet_binding: bool,
+        default_parameter_set_name: Option<&str>,
+    ) -> Result<(), String> {
         let mut bound: Vec<Option<Value>> = vec![None; params.len()];
+        let mut bound_sets: Vec<String> = Vec::new();
+        let mut positional_vals: Vec<Value> = Vec::new();
         let mut extra_positional: Vec<Value> = Vec::new();
-        let mut next_pos = 0usize;
+
+        let record_param_set = |p: &ParamDef, sets: &mut Vec<String>| {
+            if let Some(ref psn) = p.parameter_set_name {
+                let lower = psn.to_ascii_lowercase();
+                if !sets.contains(&lower) {
+                    sets.push(lower);
+                }
+            }
+        };
 
         let mut i = 0;
         while i < args.len() {
@@ -939,10 +1154,10 @@ impl Executor {
                 if let Some(flag_raw) = s.strip_prefix('-') {
                     // Support colon-attached syntax: `-ReadOnly:$CheckOnly` -> `"-ReadOnly:True"` / `"-ReadOnly:False"`
                     if let Some((flag, colon_val)) = flag_raw.split_once(':') {
-                        if let Some(pidx) = params
-                            .iter()
-                            .position(|p| p.name.eq_ignore_ascii_case(flag))
+                        if let Some(pidx) =
+                            params.iter().position(|p| Self::param_matches_flag(p, flag))
                         {
+                            record_param_set(&params[pidx], &mut bound_sets);
                             if params[pidx].is_switch {
                                 let v_lower = colon_val.trim().to_ascii_lowercase();
                                 let b = matches!(v_lower.as_str(), "true" | "$true" | "1");
@@ -956,8 +1171,9 @@ impl Executor {
                     }
                     if let Some(pidx) = params
                         .iter()
-                        .position(|p| p.name.eq_ignore_ascii_case(flag_raw))
+                        .position(|p| Self::param_matches_flag(p, flag_raw))
                     {
+                        record_param_set(&params[pidx], &mut bound_sets);
                         if params[pidx].is_switch {
                             bound[pidx] = Some(Value::Bool(true));
                             i += 1;
@@ -972,38 +1188,188 @@ impl Executor {
                 }
             }
 
-            let val = eval_arg_to_value(&args[i]);
-            // Find next unbound non-switch positional parameter
-            while next_pos < params.len()
-                && (bound[next_pos].is_some() || params[next_pos].is_switch)
-            {
-                next_pos += 1;
-            }
-            if next_pos < params.len() {
-                bound[next_pos] = Some(val);
-                next_pos += 1;
-            } else {
-                extra_positional.push(val);
-            }
+            positional_vals.push(eval_arg_to_value(&args[i]));
             i += 1;
         }
 
+        if bound_sets.len() > 1 {
+            self.throw_binding_error(
+                "System.Management.Automation.ParameterBindingException",
+                "Parameter set cannot be resolved using the specified named parameters. (AmbiguousParameterSet)".into(),
+            );
+            return Ok(());
+        }
+        let active_set: Option<String> = bound_sets
+            .first()
+            .cloned()
+            .or_else(|| default_parameter_set_name.map(|s| s.to_ascii_lowercase()));
+
+        // Order positional candidates: explicit `[Parameter(Position = N)]` first (ascending N),
+        // then remaining non-switch, non-ValueFromRemainingArguments parameters in declaration order.
+        // Filter by the active/default parameter set when parameter sets are declared.
+        let mut pos_order: Vec<usize> = (0..params.len())
+            .filter(|&idx| {
+                let p = &params[idx];
+                let set_ok = match (&active_set, &p.parameter_set_name) {
+                    (Some(aset), Some(psn)) => psn.eq_ignore_ascii_case(aset),
+                    _ => true,
+                };
+                bound[idx].is_none()
+                    && !p.is_switch
+                    && !p.value_from_remaining_args
+                    && set_ok
+            })
+            .collect();
+        pos_order.sort_by_key(|&idx| match params[idx].position {
+            Some(p) => (0u8, p, idx),
+            None => (1u8, usize::MAX, idx),
+        });
+        let mut pos_iter = pos_order.into_iter();
+        for val in positional_vals {
+            if let Some(pidx) = pos_iter.next() {
+                bound[pidx] = Some(val);
+            } else {
+                extra_positional.push(val);
+            }
+        }
+
+        let norm_input = if !has_process
+            && !input.is_empty()
+            && params
+                .iter()
+                .enumerate()
+                .any(|(idx, p)| p.value_from_pipeline && bound[idx].is_none())
+        {
+            crate::builtins::normalize_pipeline_input(input)
+        } else {
+            Vec::new()
+        };
+
         let mut bound_params_entries: Vec<(String, Value)> = Vec::new();
         for (idx, p) in params.iter().enumerate() {
-            let was_bound = bound[idx].is_some();
+            let mut was_bound = bound[idx].is_some();
+            if !was_bound && p.value_from_remaining_args {
+                bound[idx] = Some(Value::Array(extra_positional.clone()));
+                was_bound = !extra_positional.is_empty();
+            }
+            if !was_bound && !has_process && p.value_from_pipeline {
+                if let Some(last_item) = norm_input.last() {
+                    bound[idx] = Some(last_item.clone());
+                    was_bound = true;
+                }
+            }
+            let deferred_pipeline_mandatory = has_process
+                && (p.value_from_pipeline || p.value_from_pipeline_by_property_name)
+                && !input.is_empty();
+            if !was_bound && p.mandatory && p.default.is_none() && !deferred_pipeline_mandatory {
+                self.throw_binding_error(
+                    "System.Management.Automation.ParameterBindingException",
+                    format!("Missing mandatory parameter '-{}'.", p.name),
+                );
+                return Ok(());
+            }
             let raw_val = match bound[idx].take() {
                 Some(v) => v,
                 None if p.is_switch => Value::Bool(false),
+                None if p.cast == Some(CastType::Bool) && p.default.is_none() => Value::Bool(false),
                 None => match &p.default {
                     Some(def_expr) => self.eval_expr(def_expr)?,
                     None => Value::Null,
                 },
             };
             let final_val = if let Some(cast) = p.cast {
-                self.cast_value(cast, raw_val)?
+                if cast == CastType::BoolArray && cmdlet_binding && was_bound {
+                    let items: Vec<Value> = match raw_val.clone() {
+                        Value::Array(a) => a,
+                        other => vec![other],
+                    };
+                    let mut converted = Vec::with_capacity(items.len());
+                    for item in items {
+                        if let Value::String(ref s) = item {
+                            let sl = s.trim().to_ascii_lowercase();
+                            match sl.as_str() {
+                                "true" | "$true" | "1" => converted.push(Value::Bool(true)),
+                                "false" | "$false" | "0" => converted.push(Value::Bool(false)),
+                                _ => {
+                                    self.throw_binding_error(
+                                        "System.Management.Automation.ParameterBindingArgumentTransformationException",
+                                        format!(
+                                            "Cannot process argument transformation on parameter '{}'. Cannot convert value \"{}\" to type \"System.Boolean\".",
+                                            p.name, s
+                                        ),
+                                    );
+                                    return Ok(());
+                                }
+                            }
+                        } else {
+                            converted.push(Value::Bool(item.is_truthy()));
+                        }
+                    }
+                    Value::Array(converted)
+                } else {
+                    match self.cast_value(cast, raw_val.clone()) {
+                        Ok(v) => v,
+                        Err(msg) => {
+                            if was_bound {
+                                self.throw_binding_error(
+                                    "System.Management.Automation.ParameterBindingArgumentTransformationException",
+                                    msg,
+                                );
+                                return Ok(());
+                            }
+                            return Err(msg);
+                        }
+                    }
+                }
             } else {
                 raw_val
             };
+            if was_bound {
+                if let Err(msg) = self.validate_param_value(p, &final_val) {
+                    self.throw_binding_error(
+                        "System.Management.Automation.ValidationMetadataException",
+                        msg,
+                    );
+                    return Ok(());
+                }
+            }
+            if was_bound && p.mandatory {
+                if final_val.is_null() && !p.allow_null {
+                    self.throw_binding_error(
+                        "System.Management.Automation.ParameterBindingValidationException",
+                        format!(
+                            "Cannot bind argument to parameter '{}' because it is null. (ParameterArgumentValidationErrorNullNotAllowed)",
+                            p.name
+                        ),
+                    );
+                    return Ok(());
+                }
+                if p.cast == Some(CastType::String)
+                    && matches!(final_val, Value::String(ref s) if s.is_empty())
+                    && !p.allow_empty_string
+                {
+                    self.throw_binding_error(
+                        "System.Management.Automation.ParameterBindingValidationException",
+                        format!(
+                            "Cannot bind argument to parameter '{}' because it is an empty string. (ParameterArgumentValidationErrorEmptyStringNotAllowed)",
+                            p.name
+                        ),
+                    );
+                    return Ok(());
+                }
+                if matches!(final_val, Value::Array(ref a) if a.is_empty())
+                    && !p.allow_empty_collection
+                {
+                    self.throw_binding_error(
+                        "System.Management.Automation.ParameterBindingValidationException",
+                        format!(
+                            "Cannot bind argument to parameter '{}' because it is an empty collection. (ParameterArgumentValidationErrorEmptyArrayNotAllowed)",
+                            p.name
+                        ),
+                    );
+                    return Ok(());
+                }
+            }
             if was_bound {
                 bound_params_entries.push((p.name.clone(), final_val.clone()));
             }
@@ -1020,31 +1386,50 @@ impl Executor {
         func: &FunctionDef,
         args: &[EvalArg],
         input: &[Value],
+        from_pipeline_upstream: bool,
     ) -> Result<Vec<Value>, String> {
         self.scopes.push(ScopeFrame::new_local());
         let saved_return = std::mem::replace(&mut self.return_signal, false);
 
         let mut out = Vec::new();
-        let bind_res = self.bind_params(&func.params, args);
+        let bind_res = self.bind_params(
+            &func.params,
+            args,
+            input,
+            func.process.is_some(),
+            func.cmdlet_binding,
+            func.default_parameter_set_name.as_deref(),
+        );
         if let Err(e) = bind_res {
             self.scopes.pop();
             self.return_signal = saved_return;
             return Err(e);
         }
+        if self.thrown.is_some() {
+            self.scopes.pop();
+            self.return_signal = saved_return;
+            return Ok(out);
+        }
 
+        let mut ran_any_block = false;
         let exec_res = self.exec_named_or_body(
+            &func.params,
             func.body.as_ref(),
             func.begin.as_ref(),
             func.process.as_ref(),
             func.end.as_ref(),
             input,
+            from_pipeline_upstream,
+            &mut ran_any_block,
             &mut out,
         );
 
-        // PowerShell 7.3 `clean {}` block ALWAYS runs (even after `return` or `throw`),
-        // and its pipeline output is discarded while side effects are preserved.
-        if let Some(ref clean_blk) = func.clean {
-            self.run_clean_block(clean_blk);
+        // PowerShell 7.3 `clean {}` block runs when at least one other named block executed
+        // (even after `return` or `throw`), and its pipeline output is discarded.
+        if ran_any_block {
+            if let Some(ref clean_blk) = func.clean {
+                self.run_clean_block(clean_blk);
+            }
         }
 
         self.scopes.pop();
@@ -1053,21 +1438,37 @@ impl Executor {
         Ok(out)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn exec_named_or_body(
         &mut self,
+        params: &[ParamDef],
         body: Option<&Script>,
         begin: Option<&Script>,
         process: Option<&Script>,
         end: Option<&Script>,
         input: &[Value],
+        from_pipeline_upstream: bool,
+        ran_any_block: &mut bool,
         out: &mut Vec<Value>,
     ) -> Result<(), String> {
         self.insert_top_raw("input", Value::Array(input.to_vec()));
         if let Some(body) = body {
+            *ran_any_block = true;
             self.exec_statements(&body.statements, Some(out), false)?;
             return Ok(());
         }
+        // In PowerShell 7.3+, when a downstream command receives no input from upstream and has
+        // only `process {}` (no `begin`/`end`), neither `process` nor `clean` executes.
+        if from_pipeline_upstream
+            && input.is_empty()
+            && begin.is_none()
+            && end.is_none()
+            && process.is_some()
+        {
+            return Ok(());
+        }
         if let Some(b) = begin {
+            *ran_any_block = true;
             self.exec_statements(&b.statements, Some(out), false)?;
         }
         if !self.return_signal
@@ -1076,13 +1477,68 @@ impl Executor {
             && self.explicit_exit.is_none()
         {
             if let Some(p) = process {
+                let bound_keys: Vec<String> = match self
+                    .scopes
+                    .last()
+                    .and_then(|f| f.vars.get("psboundparameters"))
+                {
+                    Some(Value::Hashtable(entries)) => {
+                        entries.iter().map(|(k, _)| k.to_ascii_lowercase()).collect()
+                    }
+                    _ => Vec::new(),
+                };
                 if input.is_empty() {
-                    self.insert_top_raw("_", Value::Null);
-                    self.exec_statements(&p.statements, Some(out), false)?;
-                    self.return_signal = false;
+                    if !from_pipeline_upstream {
+                        *ran_any_block = true;
+                        self.insert_top_raw("_", Value::Null);
+                        self.exec_statements(&p.statements, Some(out), false)?;
+                        self.return_signal = false;
+                    }
                 } else {
+                    *ran_any_block = true;
                     let items = crate::builtins::normalize_pipeline_input(input);
                     for item in items {
+                        for param in params {
+                            if bound_keys.contains(&param.name.to_ascii_lowercase()) {
+                                continue;
+                            }
+                            let candidate = if param.value_from_pipeline {
+                                Some(item.clone())
+                            } else if param.value_from_pipeline_by_property_name {
+                                let prop_val = item.get_property(&param.name);
+                                if prop_val.is_null() {
+                                    None
+                                } else {
+                                    Some(prop_val)
+                                }
+                            } else {
+                                None
+                            };
+                            if let Some(cand_val) = candidate {
+                                let val = if let Some(cast) = param.cast {
+                                    match self.cast_value(cast, cand_val) {
+                                        Ok(v) => v,
+                                        Err(msg) => {
+                                            self.record_error(make_typed_error_object(
+                                                "System.Management.Automation.ParameterBindingArgumentTransformationException",
+                                                msg,
+                                            ));
+                                            continue;
+                                        }
+                                    }
+                                } else {
+                                    cand_val
+                                };
+                                if let Err(msg) = self.validate_param_value(param, &val) {
+                                    self.throw_binding_error(
+                                        "System.Management.Automation.ValidationMetadataException",
+                                        msg,
+                                    );
+                                    return Ok(());
+                                }
+                                self.set_var_scoped(VarScope::Local, &param.name, val);
+                            }
+                        }
                         self.insert_top_raw("_", item);
                         self.exec_statements(&p.statements, Some(out), false)?;
                         // In PowerShell, `return` inside `process {}` only ends the current item's invocation.
@@ -1103,6 +1559,7 @@ impl Executor {
             && self.explicit_exit.is_none()
         {
             if let Some(e) = end {
+                *ran_any_block = true;
                 self.exec_statements(&e.statements, Some(out), false)?;
             }
         }
@@ -1155,11 +1612,35 @@ impl Executor {
         let saved_return = std::mem::replace(&mut self.return_signal, false);
 
         let mut out = Vec::new();
+        let has_named_blocks = matches!(
+            if matches!(script.statements.first(), Some(Statement::Param(_))) {
+                script.statements.get(1)
+            } else {
+                script.statements.first()
+            },
+            Some(Statement::NamedBlocks { .. })
+        );
+        let has_process = matches!(
+            if matches!(script.statements.first(), Some(Statement::Param(_))) {
+                script.statements.get(1)
+            } else {
+                script.statements.first()
+            },
+            Some(Statement::NamedBlocks {
+                process: Some(_),
+                ..
+            })
+        );
         let start_idx = if let Some(Statement::Param(params)) = script.statements.first() {
-            if let Err(e) = self.bind_params(params, args) {
+            if let Err(e) = self.bind_params(params, args, input, has_process, false, None) {
                 self.scopes.pop();
                 self.return_signal = saved_return;
                 return Err(e);
+            }
+            if self.thrown.is_some() {
+                self.scopes.pop();
+                self.return_signal = saved_return;
+                return Ok(out);
             }
             1
         } else {
@@ -1168,28 +1649,40 @@ impl Executor {
             0
         };
 
-        if let [Statement::NamedBlocks {
-            begin,
-            process,
-            end,
-            clean,
-        }] = &script.statements[start_idx..]
-        {
-            let exec_res = self.exec_named_or_body(
-                None,
-                begin.as_ref(),
-                process.as_ref(),
-                end.as_ref(),
-                input,
-                &mut out,
-            );
-            if let Some(clean_blk) = clean {
-                self.run_clean_block(clean_blk);
+        if has_named_blocks {
+            if let [Statement::NamedBlocks {
+                begin,
+                process,
+                end,
+                clean,
+            }] = &script.statements[start_idx..]
+            {
+                let vfp_params = match script.statements.first() {
+                    Some(Statement::Param(params)) => params.as_slice(),
+                    _ => &[],
+                };
+                let mut ran_any_block = false;
+                let exec_res = self.exec_named_or_body(
+                    vfp_params,
+                    None,
+                    begin.as_ref(),
+                    process.as_ref(),
+                    end.as_ref(),
+                    input,
+                    false,
+                    &mut ran_any_block,
+                    &mut out,
+                );
+                if ran_any_block {
+                    if let Some(clean_blk) = clean {
+                        self.run_clean_block(clean_blk);
+                    }
+                }
+                self.scopes.pop();
+                self.return_signal = saved_return;
+                exec_res?;
+                return Ok(out);
             }
-            self.scopes.pop();
-            self.return_signal = saved_return;
-            exec_res?;
-            return Ok(out);
         }
 
         self.insert_top_raw("input", Value::Array(input.to_vec()));
