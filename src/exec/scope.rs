@@ -920,9 +920,7 @@ impl Executor {
             return Ok(out);
         }
 
-        if !input.is_empty() {
-            self.insert_top_raw("input", Value::Array(input.to_vec()));
-        }
+        self.insert_top_raw("input", Value::Array(input.to_vec()));
 
         let res = self.exec_statements(&script.statements[start_idx..], Some(&mut out), false);
         self.return_signal = saved_return;
@@ -1064,10 +1062,8 @@ impl Executor {
         input: &[Value],
         out: &mut Vec<Value>,
     ) -> Result<(), String> {
+        self.insert_top_raw("input", Value::Array(input.to_vec()));
         if let Some(body) = body {
-            if !input.is_empty() {
-                self.insert_top_raw("input", Value::Array(input.to_vec()));
-            }
             self.exec_statements(&body.statements, Some(out), false)?;
             return Ok(());
         }
@@ -1196,9 +1192,7 @@ impl Executor {
             return Ok(out);
         }
 
-        if !input.is_empty() {
-            self.insert_top_raw("input", Value::Array(input.to_vec()));
-        }
+        self.insert_top_raw("input", Value::Array(input.to_vec()));
 
         let res = self.exec_statements(&script.statements[start_idx..], Some(&mut out), false);
         self.scopes.pop();
