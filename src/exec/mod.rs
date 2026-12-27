@@ -5,6 +5,8 @@ mod preflight;
 mod scope;
 mod stmt;
 
+pub use scope::ScopeFrame;
+
 use std::collections::{HashMap, HashSet};
 use std::env;
 use std::io::{self, Write};
@@ -43,8 +45,8 @@ pub struct Executor {
     dir_stack: Vec<PathBuf>,
     /// Case-preserving env map keyed by uppercase env name (Windows convention).
     env_map: HashMap<String, (String, String)>,
-    /// User variables keyed by lowercase name.
-    vars: HashMap<String, Value>,
+    /// Layered PowerShell variable scope stack (`scopes[0]` is Global).
+    pub(crate) scopes: Vec<ScopeFrame>,
     /// Parent variables captured for `$using:var` inside `ForEach-Object -Parallel`.
     using_vars: HashMap<String, Value>,
     /// User-defined functions keyed by lowercase name.
@@ -95,7 +97,7 @@ impl Executor {
             cwd,
             dir_stack: Vec::new(),
             env_map,
-            vars: HashMap::new(),
+            scopes: vec![ScopeFrame::new_script()],
             using_vars: HashMap::new(),
             functions: HashMap::new(),
             preflight_fns: HashSet::new(),
@@ -161,21 +163,18 @@ impl Executor {
     }
 
     pub(super) fn error_action_is_stop(&self) -> bool {
-        self.vars
-            .get("erroractionpreference")
+        self.resolve_raw_var(VarScope::Unqualified, "erroractionpreference")
             .is_some_and(|v| v.to_ps_string().eq_ignore_ascii_case("stop"))
     }
 
     pub(super) fn native_use_error_action_preference(&self) -> bool {
-        self.vars
-            .get("psnativecommanduseerroractionpreference")
+        self.resolve_raw_var(VarScope::Unqualified, "psnativecommanduseerroractionpreference")
             .is_some_and(|v| v.is_truthy())
     }
 
     pub(super) fn native_argument_passing_style(&self) -> native_args::ArgumentStyle {
         let raw = self
-            .vars
-            .get("psnativecommandargumentpassing")
+            .resolve_raw_var(VarScope::Unqualified, "psnativecommandargumentpassing")
             .map(|v| v.to_ps_string());
         native_args::ArgumentStyle::from_preference(raw.as_deref())
     }
@@ -193,10 +192,9 @@ impl Executor {
             .parent()
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_default();
-        self.vars
-            .insert("psscriptroot".into(), Value::String(root));
-        self.vars.insert(
-            "pscommandpath".into(),
+        self.insert_top_raw("psscriptroot", Value::String(root));
+        self.insert_top_raw(
+            "pscommandpath",
             Value::String(clean.to_string_lossy().into_owned()),
         );
     }
@@ -233,8 +231,8 @@ impl Executor {
             }
             1
         } else {
-            self.vars.insert(
-                "args".into(),
+            self.insert_top_raw(
+                "args",
                 Value::Array(raw_args.iter().cloned().map(Value::String).collect()),
             );
             0
@@ -289,7 +287,7 @@ impl Executor {
             cwd,
             dir_stack: Vec::new(),
             env_map,
-            vars: HashMap::new(),
+            scopes: vec![ScopeFrame::new_script()],
             using_vars,
             functions,
             preflight_fns: HashSet::new(),
@@ -313,17 +311,10 @@ impl Executor {
 
 impl ScriptBlockRunner for Executor {
     fn eval_block_with_item(&mut self, block: &Script, item: &Value) -> Result<Vec<Value>, String> {
-        let prev_under = self.vars.insert("_".into(), item.clone());
+        let prev_under = self.insert_top_raw("_", item.clone());
         let mut out = Vec::new();
         let res = self.exec_statements(&block.statements, Some(&mut out), false);
-        match prev_under {
-            Some(old) => {
-                self.vars.insert("_".into(), old);
-            }
-            None => {
-                self.vars.remove("_");
-            }
-        }
+        self.restore_top_raw("_", prev_under);
         res?;
         Ok(out)
     }
@@ -347,7 +338,7 @@ impl ScriptBlockRunner for Executor {
 
         let base_cwd = &self.cwd;
         let base_env = &self.env_map;
-        let base_vars = &self.vars;
+        let base_vars = self.visible_vars_snapshot();
         let base_fns = &self.functions;
 
         std::thread::scope(|s| {
@@ -400,7 +391,7 @@ impl ScriptBlockRunner for Executor {
     }
 
     fn set_var(&mut self, name: &str, value: Value) {
-        self.vars.insert(name.to_ascii_lowercase(), value);
+        self.set_var_scoped(VarScope::Unqualified, name, value);
     }
 }
 

@@ -213,20 +213,39 @@ impl Parser {
                 match e {
                     Expr::Var(v) => {
                         return Ok(Expr::PrefixStep {
+                            scope: VarScope::Unqualified,
                             var_name: v,
                             delta: 1,
                         });
                     }
-                    Expr::Member { target, property } => {
-                        if let Expr::Var(v) = *target {
+                    Expr::ScopedVar(scope, v) => {
+                        return Ok(Expr::PrefixStep {
+                            scope,
+                            var_name: v,
+                            delta: 1,
+                        });
+                    }
+                    Expr::Member { target, property } => match *target {
+                        Expr::Var(v) => {
                             return Ok(Expr::MemberStep {
+                                scope: VarScope::Unqualified,
                                 var_name: v,
                                 property,
                                 delta: 1,
                                 prefix: true,
                             });
                         }
-                    }
+                        Expr::ScopedVar(scope, v) => {
+                            return Ok(Expr::MemberStep {
+                                scope,
+                                var_name: v,
+                                property,
+                                delta: 1,
+                                prefix: true,
+                            });
+                        }
+                        _ => {}
+                    },
                     _ => {}
                 }
                 return Err("prefix '++' requires a variable".into());
@@ -237,20 +256,39 @@ impl Parser {
                 match e {
                     Expr::Var(v) => {
                         return Ok(Expr::PrefixStep {
+                            scope: VarScope::Unqualified,
                             var_name: v,
                             delta: -1,
                         });
                     }
-                    Expr::Member { target, property } => {
-                        if let Expr::Var(v) = *target {
+                    Expr::ScopedVar(scope, v) => {
+                        return Ok(Expr::PrefixStep {
+                            scope,
+                            var_name: v,
+                            delta: -1,
+                        });
+                    }
+                    Expr::Member { target, property } => match *target {
+                        Expr::Var(v) => {
                             return Ok(Expr::MemberStep {
+                                scope: VarScope::Unqualified,
                                 var_name: v,
                                 property,
                                 delta: -1,
                                 prefix: true,
                             });
                         }
-                    }
+                        Expr::ScopedVar(scope, v) => {
+                            return Ok(Expr::MemberStep {
+                                scope,
+                                var_name: v,
+                                property,
+                                delta: -1,
+                                prefix: true,
+                            });
+                        }
+                        _ => {}
+                    },
                     _ => {}
                 }
                 return Err("prefix '--' requires a variable".into());
@@ -415,7 +453,7 @@ impl Parser {
                 // Variables `$x`, `$env:X`, `$using:X`
                 matches!(
                     w.parts.first(),
-                    Some(WordPart::Var(_) | WordPart::EnvVar(_) | WordPart::UsingVar(_) | WordPart::SubExpr(_))
+                    Some(WordPart::Var(_) | WordPart::ScopedVar(_, _) | WordPart::EnvVar(_) | WordPart::UsingVar(_) | WordPart::SubExpr(_))
                 )
             }
             _ => false,
@@ -490,14 +528,30 @@ impl Parser {
                     Expr::Var(v) => {
                         self.pos += 1;
                         expr = Expr::PostfixStep {
+                            scope: VarScope::Unqualified,
                             var_name: v,
                             delta: 1,
                         };
                     }
-                    Expr::Member { target, property } if matches!(*target, Expr::Var(_)) => {
-                        let Expr::Var(v) = *target else { unreachable!() };
+                    Expr::ScopedVar(scope, v) => {
+                        self.pos += 1;
+                        expr = Expr::PostfixStep {
+                            scope,
+                            var_name: v,
+                            delta: 1,
+                        };
+                    }
+                    Expr::Member { target, property }
+                        if matches!(*target, Expr::Var(_) | Expr::ScopedVar(_, _)) =>
+                    {
+                        let (scope, v) = match *target {
+                            Expr::Var(v) => (VarScope::Unqualified, v),
+                            Expr::ScopedVar(s, v) => (s, v),
+                            _ => unreachable!(),
+                        };
                         self.pos += 1;
                         expr = Expr::MemberStep {
+                            scope,
                             var_name: v,
                             property,
                             delta: 1,
@@ -513,14 +567,30 @@ impl Parser {
                     Expr::Var(v) => {
                         self.pos += 1;
                         expr = Expr::PostfixStep {
+                            scope: VarScope::Unqualified,
                             var_name: v,
                             delta: -1,
                         };
                     }
-                    Expr::Member { target, property } if matches!(*target, Expr::Var(_)) => {
-                        let Expr::Var(v) = *target else { unreachable!() };
+                    Expr::ScopedVar(scope, v) => {
+                        self.pos += 1;
+                        expr = Expr::PostfixStep {
+                            scope,
+                            var_name: v,
+                            delta: -1,
+                        };
+                    }
+                    Expr::Member { target, property }
+                        if matches!(*target, Expr::Var(_) | Expr::ScopedVar(_, _)) =>
+                    {
+                        let (scope, v) = match *target {
+                            Expr::Var(v) => (VarScope::Unqualified, v),
+                            Expr::ScopedVar(s, v) => (s, v),
+                            _ => unreachable!(),
+                        };
                         self.pos += 1;
                         expr = Expr::MemberStep {
+                            scope,
                             var_name: v,
                             property,
                             delta: -1,
@@ -626,6 +696,7 @@ impl Parser {
                 let prop_expr = if !w.quoted && w.parts.len() == 1 {
                     match &w.parts[0] {
                         WordPart::Var(v) => Expr::Var(v.clone()),
+                        WordPart::ScopedVar(s, v) => Expr::ScopedVar(*s, v.clone()),
                         WordPart::EnvVar(e) => Expr::EnvVar(e.clone()),
                         WordPart::UsingVar(u) => Expr::UsingVar(u.clone()),
                         _ => Expr::String(w),
@@ -732,6 +803,9 @@ impl Parser {
                                 "false" => Expr::Bool(false),
                                 _ => Expr::Var(v.clone()),
                             });
+                        }
+                        WordPart::ScopedVar(s, v) => {
+                            return Ok(Expr::ScopedVar(*s, v.clone()));
                         }
                         WordPart::EnvVar(e) => return Ok(Expr::EnvVar(e.clone())),
                         WordPart::UsingVar(u) => return Ok(Expr::UsingVar(u.clone())),

@@ -1,4 +1,4 @@
-use crate::ast::{AssignOp, AssignTarget, BinaryOp, CastType, Expr};
+use crate::ast::{AssignOp, AssignTarget, BinaryOp, CastType, Expr, VarScope};
 use crate::lexer::Token;
 
 pub(super) fn parse_comparison_op(s: &str) -> Option<BinaryOp> {
@@ -116,10 +116,10 @@ pub(super) fn token_to_assign_op(t: &Token) -> Option<AssignOp> {
 
 pub(super) fn is_assignable_expr(expr: &Expr) -> bool {
     match expr {
-        Expr::Var(_) | Expr::EnvVar(_) | Expr::StaticMember { .. } => true,
-        Expr::Cast { expr, .. } => matches!(expr.as_ref(), Expr::Var(_)),
+        Expr::Var(_) | Expr::ScopedVar(_, _) | Expr::EnvVar(_) | Expr::StaticMember { .. } => true,
+        Expr::Cast { expr, .. } => matches!(expr.as_ref(), Expr::Var(_) | Expr::ScopedVar(_, _)),
         Expr::Member { target, .. } | Expr::Index { target, .. } => {
-            matches!(target.as_ref(), Expr::Var(_))
+            matches!(target.as_ref(), Expr::Var(_) | Expr::ScopedVar(_, _))
         }
         Expr::ArrayLiteral(items) => !items.is_empty() && items.iter().all(is_assignable_expr),
         _ => false,
@@ -129,20 +129,42 @@ pub(super) fn is_assignable_expr(expr: &Expr) -> bool {
 pub(super) fn expr_to_assign_target(expr: Expr) -> Option<AssignTarget> {
     match expr {
         Expr::Var(name) => Some(AssignTarget::Var(name)),
+        Expr::ScopedVar(scope, name) => Some(AssignTarget::ScopedVar { scope, name }),
         Expr::EnvVar(name) => Some(AssignTarget::Env(name)),
         Expr::Cast { type_name, expr } => match *expr {
             Expr::Var(name) => Some(AssignTarget::TypedVar {
                 cast: type_name,
+                scope: VarScope::Unqualified,
+                name,
+            }),
+            Expr::ScopedVar(scope, name) => Some(AssignTarget::TypedVar {
+                cast: type_name,
+                scope,
                 name,
             }),
             _ => None,
         },
         Expr::Member { target, property } => match *target {
-            Expr::Var(var_name) => Some(AssignTarget::Member { var_name, property }),
+            Expr::Var(var_name) => Some(AssignTarget::Member {
+                scope: VarScope::Unqualified,
+                var_name,
+                property,
+            }),
+            Expr::ScopedVar(scope, var_name) => Some(AssignTarget::Member {
+                scope,
+                var_name,
+                property,
+            }),
             _ => None,
         },
         Expr::Index { target, index } => match *target {
             Expr::Var(var_name) => Some(AssignTarget::Index {
+                scope: VarScope::Unqualified,
+                var_name,
+                index: *index,
+            }),
+            Expr::ScopedVar(scope, var_name) => Some(AssignTarget::Index {
+                scope,
                 var_name,
                 index: *index,
             }),

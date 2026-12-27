@@ -176,12 +176,12 @@ impl Executor {
                 let eval_args: Vec<EvalArg> =
                     eval_args_flagged.iter().map(|(a, _)| a.clone()).collect();
 
-                // Direct ScriptBlock invocation: `& { ... }` (child scope) or `. { ... }` (dot-source current scope)
+                // Direct ScriptBlock invocation: `& { ... }` (child local scope) or `. { ... }` (dot-source current scope)
                 if let CommandTarget::ScriptBlock(ref sb) = cmd.target {
                     let vals = if cmd.invoke_mode == InvokeMode::DotSource {
                         self.call_ps1_script_dot_source(sb, &eval_args, input)?
                     } else {
-                        self.call_ps1_script(sb, &eval_args, input)?
+                        self.call_script_block(sb, &eval_args, input)?
                     };
                     let ok = self.thrown.is_none() && !self.terminated;
                     return Ok((vals, Vec::new(), ok));
@@ -198,7 +198,7 @@ impl Executor {
                     let vals = if cmd.invoke_mode == InvokeMode::DotSource {
                         self.call_ps1_script_dot_source(&sb, &eval_args, input)?
                     } else {
-                        self.call_ps1_script(&sb, &eval_args, input)?
+                        self.call_script_block(&sb, &eval_args, input)?
                     };
                     let ok = self.thrown.is_none() && !self.terminated;
                     return Ok((vals, Vec::new(), ok));
@@ -299,7 +299,7 @@ impl Executor {
                         let res = builtin_variables::run_var_or_new_object_builtin(
                             builtin,
                             &builtin_args,
-                            &mut self.vars,
+                            &mut self.scopes,
                             &self.cwd,
                             &self.env_map,
                         )?;
@@ -458,30 +458,16 @@ impl Executor {
                         .into_iter()
                         .map(|a| EvalArg::Value(Value::String(a.text)))
                         .collect();
-                    let prev_root = self.vars.get("psscriptroot").cloned();
-                    let prev_cmd_path = self.vars.get("pscommandpath").cloned();
+                    let prev_root = self.get_top_raw("psscriptroot");
+                    let prev_cmd_path = self.get_top_raw("pscommandpath");
                     self.set_script_path(&exe_path);
                     let call_res = if cmd.invoke_mode == InvokeMode::DotSource {
                         self.call_ps1_script_dot_source(&script_ast, &ps1_eval_args, input)
                     } else {
                         self.call_ps1_script(&script_ast, &ps1_eval_args, input)
                     };
-                    match prev_root {
-                        Some(v) => {
-                            self.vars.insert("psscriptroot".into(), v);
-                        }
-                        None => {
-                            self.vars.remove("psscriptroot");
-                        }
-                    }
-                    match prev_cmd_path {
-                        Some(v) => {
-                            self.vars.insert("pscommandpath".into(), v);
-                        }
-                        None => {
-                            self.vars.remove("pscommandpath");
-                        }
-                    }
+                    self.restore_top_raw("psscriptroot", prev_root);
+                    self.restore_top_raw("pscommandpath", prev_cmd_path);
                     let vals = call_res?;
                     let ok = self.thrown.is_none() && !self.terminated;
                     return Ok((vals, Vec::new(), ok));

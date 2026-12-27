@@ -42,21 +42,14 @@ impl Executor {
                     types.is_empty() || error_matches_catch_types(&err_val, types)
                 }) {
                     self.thrown = None;
-                    let prev_under = self.vars.insert("_".into(), err_val.clone());
+                    let prev_under = self.insert_top_raw("_", err_val.clone());
                     let prev_loop = std::mem::replace(&mut self.loop_signal, LoopSignal::None);
                     let trap_res = self.exec_statements(
                         &trap_body.statements,
                         capture.as_deref_mut(),
                         top_level,
                     );
-                    match prev_under {
-                        Some(old) => {
-                            self.vars.insert("_".into(), old);
-                        }
-                        None => {
-                            self.vars.remove("_");
-                        }
-                    }
+                    self.restore_top_raw("_", prev_under);
                     let trap_sig = std::mem::replace(&mut self.loop_signal, prev_loop);
                     trap_res?;
                     match trap_sig {
@@ -157,7 +150,7 @@ impl Executor {
                         self.last_success = false;
                         break;
                     }
-                    self.vars.insert(key.clone(), item);
+                    self.set_var_scoped(VarScope::Unqualified, &key, item);
                     self.exec_statements(&body.statements, capture.as_deref_mut(), top_level)?;
                     if self.explicit_exit.is_some()
                         || self.terminated
@@ -324,9 +317,9 @@ impl Executor {
                         other => vec![other],
                     }
                 };
-                let prev_under = self.vars.get("_").cloned();
+                let prev_under = self.get_top_raw("_");
                 for item in items {
-                    self.vars.insert("_".into(), item.clone());
+                    self.insert_top_raw("_", item.clone());
                     let mut matched_any = false;
                     let mut default_body: Option<&Script> = None;
 
@@ -417,14 +410,7 @@ impl Executor {
                         break;
                     }
                 }
-                match prev_under {
-                    Some(old) => {
-                        self.vars.insert("_".into(), old);
-                    }
-                    None => {
-                        self.vars.remove("_");
-                    }
-                }
+                self.restore_top_raw("_", prev_under);
                 Ok(())
             }
             Statement::Trap { .. } => Ok(()),
@@ -463,20 +449,13 @@ impl Executor {
                         c.types.is_empty() || error_matches_catch_types(&err_val, &c.types)
                     });
                     if let Some(cb) = matched_catch {
-                        let prev_under = self.vars.insert("_".into(), err_val);
+                        let prev_under = self.insert_top_raw("_", err_val);
                         let res = self.exec_statements(
                             &cb.body.statements,
                             capture.as_deref_mut(),
                             top_level,
                         );
-                        match prev_under {
-                            Some(old) => {
-                                self.vars.insert("_".into(), old);
-                            }
-                            None => {
-                                self.vars.remove("_");
-                            }
-                        }
+                        self.restore_top_raw("_", prev_under);
                         res?;
                     } else {
                         // No matching catch block: re-arm the error so it propagates after `finally`

@@ -1107,7 +1107,10 @@ impl Parser {
                 }
                 if w.parts.len() == 1 {
                     match &w.parts[0] {
-                        WordPart::Var(_) | WordPart::EnvVar(_) | WordPart::UsingVar(_) => {
+                        WordPart::Var(_)
+                        | WordPart::ScopedVar(_, _)
+                        | WordPart::EnvVar(_)
+                        | WordPart::UsingVar(_) => {
                             return true;
                         }
                         WordPart::Literal(s) => {

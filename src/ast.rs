@@ -131,14 +131,43 @@ pub enum AssignOp {
     NullCoalesceSet, // ??=
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum VarScope {
+    #[default]
+    Unqualified,
+    Global,
+    Script,
+    Local,
+    Private,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum AssignTarget {
     Env(String),
     Var(String),
-    TypedVar { cast: CastType, name: String },
-    Member { var_name: String, property: String },
-    Index { var_name: String, index: Expr },
-    StaticMember { target: Expr, property: String },
+    ScopedVar {
+        scope: VarScope,
+        name: String,
+    },
+    TypedVar {
+        cast: CastType,
+        scope: VarScope,
+        name: String,
+    },
+    Member {
+        scope: VarScope,
+        var_name: String,
+        property: String,
+    },
+    Index {
+        scope: VarScope,
+        var_name: String,
+        index: Expr,
+    },
+    StaticMember {
+        target: Expr,
+        property: String,
+    },
     Multi(Vec<AssignTarget>),
 }
 
@@ -216,6 +245,7 @@ pub enum Expr {
     Float(f64),
     String(Word),
     Var(String),
+    ScopedVar(VarScope, String),
     EnvVar(String),
     UsingVar(String),
     ArrayLiteral(Vec<Expr>),
@@ -285,14 +315,17 @@ pub enum Expr {
         args: Vec<Expr>,
     },
     PostfixStep {
+        scope: VarScope,
         var_name: String,
         delta: i64,
     },
     PrefixStep {
+        scope: VarScope,
         var_name: String,
         delta: i64,
     },
     MemberStep {
+        scope: VarScope,
         var_name: String,
         property: String,
         delta: i64,
@@ -410,6 +443,7 @@ impl Word {
 pub enum WordPart {
     Literal(String),
     Var(String),
+    ScopedVar(VarScope, String),
     EnvVar(String),
     UsingVar(String),
     SubExpr(Script),

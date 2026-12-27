@@ -322,7 +322,7 @@ pub fn tokenize(input: &str) -> LexOutcome {
             let attached_after_var = !spaced
                 && matches!(
                     tokens.last().map(|t| &t.kind),
-                    Some(Token::Word(w)) if !w.quoted && matches!(w.parts.as_slice(), [WordPart::Var(_)])
+                    Some(Token::Word(w)) if !w.quoted && matches!(w.parts.as_slice(), [WordPart::Var(_) | WordPart::ScopedVar(_, _)])
                 );
             let before_var = i + 2 < chars.len() && chars[i + 2] == '$';
             if attached_after_var || before_var {
@@ -500,6 +500,7 @@ fn is_member_target_prev(tokens: &[SpannedToken]) -> bool {
                     w.parts.last(),
                     Some(
                         WordPart::Var(_)
+                            | WordPart::ScopedVar(_, _)
                             | WordPart::EnvVar(_)
                             | WordPart::UsingVar(_)
                             | WordPart::SubExpr(_)
@@ -924,8 +925,8 @@ fn try_lex_var(chars: &[char], i: usize) -> Result<Option<(WordPart, usize)>, St
         if scope == "using" {
             return Ok(Some((WordPart::UsingVar(rest), k)));
         }
-        if matches!(scope.as_str(), "local" | "script" | "private" | "global") {
-            return Ok(Some((WordPart::Var(rest), k)));
+        if let Some(vs) = parse_var_scope(&scope) {
+            return Ok(Some((WordPart::ScopedVar(vs, rest), k)));
         }
         return Err(format!("unsupported variable scope '${}:{}'", scope, rest));
     }
@@ -941,9 +942,22 @@ fn classify_var_name(name: &str) -> Result<WordPart, String> {
         if scope.eq_ignore_ascii_case("using") {
             return Ok(WordPart::UsingVar(rest.to_string()));
         }
+        if let Some(vs) = parse_var_scope(&scope.to_ascii_lowercase()) {
+            return Ok(WordPart::ScopedVar(vs, rest.to_string()));
+        }
         return Err(format!("unsupported braced variable scope '{}'", scope));
     }
     Ok(WordPart::Var(name.to_string()))
+}
+
+fn parse_var_scope(scope: &str) -> Option<crate::ast::VarScope> {
+    match scope {
+        "local" => Some(crate::ast::VarScope::Local),
+        "script" => Some(crate::ast::VarScope::Script),
+        "private" => Some(crate::ast::VarScope::Private),
+        "global" => Some(crate::ast::VarScope::Global),
+        _ => None,
+    }
 }
 
 fn is_var_char(ch: char) -> bool {

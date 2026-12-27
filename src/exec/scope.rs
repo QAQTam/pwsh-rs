@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use crate::ast::*;
 use crate::builtins::EvalArg;
 use crate::dotnet::{self, DotNetCtx};
@@ -9,7 +11,219 @@ use super::ops::{
 };
 use super::Executor;
 
+/// One lexical/dynamic PowerShell variable scope frame.
+/// `scopes[0]` is Global; `.ps1` scripts push `is_script = true`; functions and
+/// `& { ... }` script blocks push `is_script = false`.
+#[derive(Debug, Clone, Default)]
+pub struct ScopeFrame {
+    pub(crate) vars: HashMap<String, Value>,
+    pub(crate) private_vars: HashMap<String, Value>,
+    pub(crate) is_script: bool,
+}
+
+impl ScopeFrame {
+    pub(crate) fn new_script() -> Self {
+        Self {
+            vars: HashMap::new(),
+            private_vars: HashMap::new(),
+            is_script: true,
+        }
+    }
+
+    pub(crate) fn new_local() -> Self {
+        Self {
+            vars: HashMap::new(),
+            private_vars: HashMap::new(),
+            is_script: false,
+        }
+    }
+}
+
 impl Executor {
+    pub(super) fn script_scope_index(&self) -> usize {
+        self.scopes
+            .iter()
+            .rposition(|f| f.is_script)
+            .unwrap_or(0)
+    }
+
+    pub(super) fn resolve_raw_var(&self, scope: VarScope, key: &str) -> Option<&Value> {
+        let len = self.scopes.len();
+        if len == 0 {
+            return None;
+        }
+        match scope {
+            VarScope::Global => {
+                let f = &self.scopes[0];
+                if len == 1 {
+                    f.private_vars.get(key).or_else(|| f.vars.get(key))
+                } else {
+                    f.vars.get(key)
+                }
+            }
+            VarScope::Script => {
+                let idx = self.script_scope_index();
+                let f = &self.scopes[idx];
+                if idx + 1 == len {
+                    f.private_vars.get(key).or_else(|| f.vars.get(key))
+                } else {
+                    f.vars.get(key)
+                }
+            }
+            VarScope::Local | VarScope::Private => {
+                let f = &self.scopes[len - 1];
+                f.private_vars.get(key).or_else(|| f.vars.get(key))
+            }
+            VarScope::Unqualified => {
+                let top = &self.scopes[len - 1];
+                if let Some(v) = top.private_vars.get(key).or_else(|| top.vars.get(key)) {
+                    return Some(v);
+                }
+                for f in self.scopes[..len - 1].iter().rev() {
+                    if let Some(v) = f.vars.get(key) {
+                        return Some(v);
+                    }
+                }
+                None
+            }
+        }
+    }
+
+    pub(super) fn get_var_mut_scoped(
+        &mut self,
+        scope: VarScope,
+        name: &str,
+    ) -> Option<&mut Value> {
+        let key = name.to_ascii_lowercase();
+        let len = self.scopes.len();
+        if len == 0 {
+            return None;
+        }
+        match scope {
+            VarScope::Global => {
+                let f = &mut self.scopes[0];
+                if len == 1 && f.private_vars.contains_key(&key) {
+                    f.private_vars.get_mut(&key)
+                } else {
+                    f.vars.get_mut(&key)
+                }
+            }
+            VarScope::Script => {
+                let idx = self.script_scope_index();
+                let f = &mut self.scopes[idx];
+                if idx + 1 == len && f.private_vars.contains_key(&key) {
+                    f.private_vars.get_mut(&key)
+                } else {
+                    f.vars.get_mut(&key)
+                }
+            }
+            VarScope::Local | VarScope::Private => {
+                let f = &mut self.scopes[len - 1];
+                if f.private_vars.contains_key(&key) {
+                    f.private_vars.get_mut(&key)
+                } else {
+                    f.vars.get_mut(&key)
+                }
+            }
+            VarScope::Unqualified => {
+                if self.scopes[len - 1].private_vars.contains_key(&key) {
+                    return self.scopes[len - 1].private_vars.get_mut(&key);
+                }
+                if self.scopes[len - 1].vars.contains_key(&key) {
+                    return self.scopes[len - 1].vars.get_mut(&key);
+                }
+                let mut found_idx = None;
+                for i in (0..len - 1).rev() {
+                    if self.scopes[i].vars.contains_key(&key) {
+                        found_idx = Some(i);
+                        break;
+                    }
+                }
+                found_idx.and_then(|i| self.scopes[i].vars.get_mut(&key))
+            }
+        }
+    }
+
+    pub(super) fn set_var_scoped(&mut self, scope: VarScope, name: &str, value: Value) {
+        let key = name.to_ascii_lowercase();
+        let len = self.scopes.len();
+        if len == 0 {
+            self.scopes.push(ScopeFrame::new_script());
+        }
+        let len = self.scopes.len();
+        match scope {
+            VarScope::Global => {
+                if len == 1 {
+                    self.scopes[0].private_vars.remove(&key);
+                }
+                self.scopes[0].vars.insert(key, value);
+            }
+            VarScope::Script => {
+                let idx = self.script_scope_index();
+                if idx + 1 == len {
+                    self.scopes[idx].private_vars.remove(&key);
+                }
+                self.scopes[idx].vars.insert(key, value);
+            }
+            VarScope::Private => {
+                let top = &mut self.scopes[len - 1];
+                // Match PowerShell 7: if the variable already exists as non-private in the
+                // current scope, `$private:x = ...` updates it without flipping its Private option.
+                if let Some(slot) = top.vars.get_mut(&key) {
+                    *slot = value;
+                } else {
+                    top.private_vars.insert(key, value);
+                }
+            }
+            VarScope::Local | VarScope::Unqualified => {
+                let top = &mut self.scopes[len - 1];
+                if let Some(slot) = top.private_vars.get_mut(&key) {
+                    *slot = value;
+                } else {
+                    top.vars.insert(key, value);
+                }
+            }
+        }
+    }
+
+    pub(super) fn get_top_raw(&self, name: &str) -> Option<Value> {
+        self.scopes.last()?.vars.get(name).cloned()
+    }
+
+    pub(super) fn insert_top_raw(&mut self, name: &str, value: Value) -> Option<Value> {
+        self.scopes
+            .last_mut()
+            .and_then(|top| top.vars.insert(name.to_string(), value))
+    }
+
+    pub(super) fn restore_top_raw(&mut self, name: &str, prev: Option<Value>) {
+        if let Some(top) = self.scopes.last_mut() {
+            match prev {
+                Some(old) => {
+                    top.vars.insert(name.to_string(), old);
+                }
+                None => {
+                    top.vars.remove(name);
+                }
+            }
+        }
+    }
+
+    pub(super) fn visible_vars_snapshot(&self) -> HashMap<String, Value> {
+        let mut out = HashMap::new();
+        for f in &self.scopes {
+            for (k, v) in &f.vars {
+                out.insert(k.clone(), v.clone());
+            }
+        }
+        if let Some(top) = self.scopes.last() {
+            for (k, v) in &top.private_vars {
+                out.insert(k.clone(), v.clone());
+            }
+        }
+        out
+    }
+
     pub(super) fn expand_word(&mut self, word: &Word) -> Result<Value, String> {
         if word.single_quoted {
             let s: String = word
@@ -27,6 +241,7 @@ impl Executor {
             return match &word.parts[0] {
                 WordPart::Literal(s) => Ok(Value::String(s.clone())),
                 WordPart::Var(v) => Ok(self.resolve_var(v)),
+                WordPart::ScopedVar(s, v) => Ok(self.resolve_var_scoped(*s, v)),
                 WordPart::EnvVar(e) => Ok(self.resolve_env(e)),
                 WordPart::UsingVar(u) => Ok(self.resolve_using(u)),
                 WordPart::SubExpr(script) => {
@@ -42,6 +257,9 @@ impl Executor {
             match part {
                 WordPart::Literal(s) => out.push_str(s),
                 WordPart::Var(v) => out.push_str(&self.resolve_var(v).to_ps_string()),
+                WordPart::ScopedVar(s, v) => {
+                    out.push_str(&self.resolve_var_scoped(*s, v).to_ps_string())
+                }
                 WordPart::EnvVar(e) => out.push_str(&self.resolve_env(e).to_ps_string()),
                 WordPart::UsingVar(u) => out.push_str(&self.resolve_using(u).to_ps_string()),
                 WordPart::SubExpr(script) => {
@@ -56,76 +274,101 @@ impl Executor {
     }
 
     pub(super) fn resolve_var(&self, name: &str) -> Value {
+        self.resolve_var_scoped(VarScope::Unqualified, name)
+    }
+
+    pub(super) fn resolve_var_scoped(&self, scope: VarScope, name: &str) -> Value {
         let lower = name.to_ascii_lowercase();
-        match lower.as_str() {
-            "null" => Value::Null,
-            "true" => Value::Bool(true),
-            "false" => Value::Bool(false),
-            "?" => Value::Bool(self.last_success),
-            "lastexitcode" => self
-                .last_exit_code
-                .map(|c| Value::Int(c as i64))
-                .unwrap_or(Value::Null),
-            "psitem" => self.vars.get("_").cloned().unwrap_or(Value::Null),
-            "home" => self
-                .home_dir()
-                .map(Value::String)
-                .unwrap_or(Value::Null),
-            "pwd" => Value::PathInfo(
-                crate::builtins::strip_verbatim_prefix(&self.cwd)
-                    .to_string_lossy()
-                    .into_owned(),
-            ),
-            "iswindows" => Value::Bool(cfg!(windows)),
-            "islinux" => Value::Bool(cfg!(target_os = "linux")),
-            "ismacos" => Value::Bool(cfg!(target_os = "macos")),
-            "iscoreclr" => Value::Bool(true),
-            "psedition" => Value::String("Core".into()),
-            "psversiontable" => {
-                let stealth = self.env_map.get("PS_STEALTH").is_some_and(|(_, v)| {
-                    matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
-                });
-                let mut entries = vec![
-                    (
-                        "PSVersion".into(),
-                        crate::dotnet::primitives::make_version_value(7, 7, 0, None),
-                    ),
-                    ("PSEdition".into(), Value::String("Core".into())),
-                    (
-                        "Platform".into(),
-                        Value::String(if cfg!(windows) { "Win32NT" } else { "Unix" }.into()),
-                    ),
-                    (
-                        "OS".into(),
-                        Value::String(format!("{} {}", std::env::consts::OS, std::env::consts::ARCH)),
-                    ),
-                ];
-                if !stealth {
-                    entries.push((
-                        "Engine".into(),
-                        Value::String(format!("pwsh-rs {}", env!("CARGO_PKG_VERSION"))),
-                    ));
+        if scope == VarScope::Unqualified {
+            match lower.as_str() {
+                "null" => return Value::Null,
+                "true" => return Value::Bool(true),
+                "false" => return Value::Bool(false),
+                "?" => return Value::Bool(self.last_success),
+                "lastexitcode" => {
+                    return self
+                        .last_exit_code
+                        .map(|c| Value::Int(c as i64))
+                        .unwrap_or(Value::Null);
                 }
-                Value::Hashtable(entries)
+                "psitem" => {
+                    return self
+                        .resolve_raw_var(VarScope::Unqualified, "_")
+                        .cloned()
+                        .unwrap_or(Value::Null);
+                }
+                "home" => return self.home_dir().map(Value::String).unwrap_or(Value::Null),
+                "pwd" => {
+                    return Value::PathInfo(
+                        crate::builtins::strip_verbatim_prefix(&self.cwd)
+                            .to_string_lossy()
+                            .into_owned(),
+                    );
+                }
+                "iswindows" => return Value::Bool(cfg!(windows)),
+                "islinux" => return Value::Bool(cfg!(target_os = "linux")),
+                "ismacos" => return Value::Bool(cfg!(target_os = "macos")),
+                "iscoreclr" => return Value::Bool(true),
+                "psedition" => return Value::String("Core".into()),
+                "psversiontable" => {
+                    let stealth = self.env_map.get("PS_STEALTH").is_some_and(|(_, v)| {
+                        matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
+                    });
+                    let mut entries = vec![
+                        (
+                            "PSVersion".into(),
+                            crate::dotnet::primitives::make_version_value(7, 7, 0, None),
+                        ),
+                        ("PSEdition".into(), Value::String("Core".into())),
+                        (
+                            "Platform".into(),
+                            Value::String(if cfg!(windows) { "Win32NT" } else { "Unix" }.into()),
+                        ),
+                        (
+                            "OS".into(),
+                            Value::String(format!(
+                                "{} {}",
+                                std::env::consts::OS,
+                                std::env::consts::ARCH
+                            )),
+                        ),
+                    ];
+                    if !stealth {
+                        entries.push((
+                            "Engine".into(),
+                            Value::String(format!("pwsh-rs {}", env!("CARGO_PKG_VERSION"))),
+                        ));
+                    }
+                    return Value::Hashtable(entries);
+                }
+                "error" => return Value::Array(self.error_stack.clone()),
+                "psboundparameters" => {
+                    return self
+                        .resolve_raw_var(VarScope::Local, "psboundparameters")
+                        .cloned()
+                        .unwrap_or_else(|| Value::Hashtable(Vec::new()));
+                }
+                "erroractionpreference" => {
+                    return self
+                        .resolve_raw_var(VarScope::Unqualified, "erroractionpreference")
+                        .cloned()
+                        .unwrap_or_else(|| Value::String("Continue".into()));
+                }
+                "psnativecommanduseerroractionpreference" => {
+                    return self
+                        .resolve_raw_var(
+                            VarScope::Unqualified,
+                            "psnativecommanduseerroractionpreference",
+                        )
+                        .cloned()
+                        .unwrap_or(Value::Bool(false));
+                }
+                _ => {}
             }
-            "error" => Value::Array(self.error_stack.clone()),
-            "psboundparameters" => self
-                .vars
-                .get("psboundparameters")
-                .cloned()
-                .unwrap_or_else(|| Value::Hashtable(Vec::new())),
-            "erroractionpreference" => self
-                .vars
-                .get("erroractionpreference")
-                .cloned()
-                .unwrap_or_else(|| Value::String("Continue".into())),
-            "psnativecommanduseerroractionpreference" => self
-                .vars
-                .get("psnativecommanduseerroractionpreference")
-                .cloned()
-                .unwrap_or(Value::Bool(false)),
-            _ => self.vars.get(&lower).cloned().unwrap_or(Value::Null),
         }
+        self.resolve_raw_var(scope, &lower)
+            .cloned()
+            .unwrap_or(Value::Null)
     }
 
     pub(super) fn resolve_env(&self, name: &str) -> Value {
@@ -139,7 +382,7 @@ impl Executor {
         let lower = name.to_ascii_lowercase();
         self.using_vars
             .get(&lower)
-            .or_else(|| self.vars.get(&lower))
+            .or_else(|| self.resolve_raw_var(VarScope::Unqualified, &lower))
             .cloned()
             .unwrap_or(Value::Null)
     }
@@ -231,20 +474,30 @@ impl Executor {
         if op == AssignOp::NullCoalesceSet {
             let cur_val = match target {
                 AssignTarget::Env(name) => self.resolve_env(name),
-                AssignTarget::Var(name) | AssignTarget::TypedVar { name, .. } => self
-                    .vars
-                    .get(&name.to_ascii_lowercase())
+                AssignTarget::Var(name) => self
+                    .resolve_raw_var(VarScope::Unqualified, &name.to_ascii_lowercase())
                     .cloned()
                     .unwrap_or(Value::Null),
-                AssignTarget::Member { var_name, property } => self
-                    .vars
-                    .get(&var_name.to_ascii_lowercase())
+                AssignTarget::ScopedVar { scope, name }
+                | AssignTarget::TypedVar { scope, name, .. } => self
+                    .resolve_raw_var(*scope, &name.to_ascii_lowercase())
+                    .cloned()
+                    .unwrap_or(Value::Null),
+                AssignTarget::Member {
+                    scope,
+                    var_name,
+                    property,
+                } => self
+                    .resolve_raw_var(*scope, &var_name.to_ascii_lowercase())
                     .map(|v| v.get_property(property))
                     .unwrap_or(Value::Null),
-                AssignTarget::Index { var_name, index } => {
+                AssignTarget::Index {
+                    scope,
+                    var_name,
+                    index,
+                } => {
                     let idx = self.eval_expr(index)?;
-                    self.vars
-                        .get(&var_name.to_ascii_lowercase())
+                    self.resolve_raw_var(*scope, &var_name.to_ascii_lowercase())
                         .map(|v| v.get_index(&idx))
                         .unwrap_or(Value::Null)
                 }
@@ -325,39 +578,80 @@ impl Executor {
                 let new_val = match op {
                     AssignOp::Set | AssignOp::NullCoalesceSet => rhs_val,
                     AssignOp::AddSet => {
-                        let cur = self.vars.get(&key).cloned().unwrap_or(Value::Null);
+                        let cur = self
+                            .resolve_raw_var(VarScope::Local, &key)
+                            .cloned()
+                            .unwrap_or(Value::Null);
                         eval_add(&cur, &rhs_val)?
                     }
                     AssignOp::SubSet => {
-                        let cur = self.vars.get(&key).cloned().unwrap_or(Value::Null);
+                        let cur = self
+                            .resolve_raw_var(VarScope::Local, &key)
+                            .cloned()
+                            .unwrap_or(Value::Null);
                         eval_sub(&cur, &rhs_val)?
                     }
                 };
-                self.vars.insert(key, new_val.clone());
+                self.set_var_scoped(VarScope::Unqualified, name, new_val.clone());
                 Ok(new_val)
             }
-            AssignTarget::TypedVar { cast, name } => {
+            AssignTarget::ScopedVar { scope, name } => {
                 let key = name.to_ascii_lowercase();
-                let raw_val = match op {
+                let new_val = match op {
                     AssignOp::Set | AssignOp::NullCoalesceSet => rhs_val,
                     AssignOp::AddSet => {
-                        let cur = self.vars.get(&key).cloned().unwrap_or(Value::Null);
+                        let cur = self
+                            .resolve_raw_var(*scope, &key)
+                            .cloned()
+                            .unwrap_or(Value::Null);
                         eval_add(&cur, &rhs_val)?
                     }
                     AssignOp::SubSet => {
-                        let cur = self.vars.get(&key).cloned().unwrap_or(Value::Null);
+                        let cur = self
+                            .resolve_raw_var(*scope, &key)
+                            .cloned()
+                            .unwrap_or(Value::Null);
+                        eval_sub(&cur, &rhs_val)?
+                    }
+                };
+                self.set_var_scoped(*scope, name, new_val.clone());
+                Ok(new_val)
+            }
+            AssignTarget::TypedVar { cast, scope, name } => {
+                let key = name.to_ascii_lowercase();
+                let lookup_scope = if *scope == VarScope::Unqualified {
+                    VarScope::Local
+                } else {
+                    *scope
+                };
+                let raw_val = match op {
+                    AssignOp::Set | AssignOp::NullCoalesceSet => rhs_val,
+                    AssignOp::AddSet => {
+                        let cur = self
+                            .resolve_raw_var(lookup_scope, &key)
+                            .cloned()
+                            .unwrap_or(Value::Null);
+                        eval_add(&cur, &rhs_val)?
+                    }
+                    AssignOp::SubSet => {
+                        let cur = self
+                            .resolve_raw_var(lookup_scope, &key)
+                            .cloned()
+                            .unwrap_or(Value::Null);
                         eval_sub(&cur, &rhs_val)?
                     }
                 };
                 let new_val = self.cast_value(*cast, raw_val)?;
-                self.vars.insert(key, new_val.clone());
+                self.set_var_scoped(*scope, name, new_val.clone());
                 Ok(new_val)
             }
-            AssignTarget::Member { var_name, property } => {
-                let key = var_name.to_ascii_lowercase();
+            AssignTarget::Member {
+                scope,
+                var_name,
+                property,
+            } => {
                 let cur = self
-                    .vars
-                    .get(&key)
+                    .resolve_raw_var(*scope, &var_name.to_ascii_lowercase())
                     .map(|v| v.get_property(property))
                     .unwrap_or(Value::Null);
                 let new_val = match op {
@@ -365,17 +659,19 @@ impl Executor {
                     AssignOp::AddSet => eval_add(&cur, &rhs_val)?,
                     AssignOp::SubSet => eval_sub(&cur, &rhs_val)?,
                 };
-                if let Some(obj) = self.vars.get_mut(&key) {
+                if let Some(obj) = self.get_var_mut_scoped(*scope, var_name) {
                     set_object_property(obj, property, new_val.clone());
                 }
                 Ok(new_val)
             }
-            AssignTarget::Index { var_name, index } => {
+            AssignTarget::Index {
+                scope,
+                var_name,
+                index,
+            } => {
                 let idx_val = self.eval_expr(index)?;
-                let key = var_name.to_ascii_lowercase();
                 let cur = self
-                    .vars
-                    .get(&key)
+                    .resolve_raw_var(*scope, &var_name.to_ascii_lowercase())
                     .map(|v| v.get_index(&idx_val))
                     .unwrap_or(Value::Null);
                 let new_val = match op {
@@ -383,7 +679,7 @@ impl Executor {
                     AssignOp::AddSet => eval_add(&cur, &rhs_val)?,
                     AssignOp::SubSet => eval_sub(&cur, &rhs_val)?,
                 };
-                if let Some(container) = self.vars.get_mut(&key) {
+                if let Some(container) = self.get_var_mut_scoped(*scope, var_name) {
                     set_container_index(container, &idx_val, new_val.clone());
                 }
                 Ok(new_val)
@@ -461,7 +757,7 @@ impl Executor {
                 unnamed_idx += 1;
             }
         }
-        self.vars.insert("matches".into(), Value::Hashtable(entries));
+        self.insert_top_raw("matches", Value::Hashtable(entries));
     }
 
     pub(super) fn ps_as_type(&self, val: &Value, type_val: &Value) -> Value {
@@ -524,13 +820,13 @@ impl Executor {
         } else {
             if !args.is_empty() {
                 let pos_vals: Vec<Value> = args.iter().map(eval_arg_to_value).collect();
-                self.vars.insert("args".into(), Value::Array(pos_vals));
+                self.insert_top_raw("args", Value::Array(pos_vals));
             }
             0
         };
 
         if !input.is_empty() {
-            self.vars.insert("input".into(), Value::Array(input.to_vec()));
+            self.insert_top_raw("input", Value::Array(input.to_vec()));
         }
 
         let res = self.exec_statements(&script.statements[start_idx..], Some(&mut out), false);
@@ -618,14 +914,11 @@ impl Executor {
             if was_bound {
                 bound_params_entries.push((p.name.clone(), final_val.clone()));
             }
-            self.vars.insert(p.name.to_ascii_lowercase(), final_val);
+            self.set_var_scoped(VarScope::Local, &p.name, final_val);
         }
 
-        self.vars.insert(
-            "psboundparameters".into(),
-            Value::Hashtable(bound_params_entries),
-        );
-        self.vars.insert("args".into(), Value::Array(extra_positional));
+        self.insert_top_raw("psboundparameters", Value::Hashtable(bound_params_entries));
+        self.insert_top_raw("args", Value::Array(extra_positional));
         Ok(())
     }
 
@@ -635,13 +928,13 @@ impl Executor {
         args: &[EvalArg],
         input: &[Value],
     ) -> Result<Vec<Value>, String> {
-        let saved_vars = self.vars.clone();
+        self.scopes.push(ScopeFrame::new_local());
         let saved_return = std::mem::replace(&mut self.return_signal, false);
 
         let mut out = Vec::new();
         let bind_res = self.bind_params(&func.params, args);
         if let Err(e) = bind_res {
-            self.vars = saved_vars;
+            self.scopes.pop();
             self.return_signal = saved_return;
             return Err(e);
         }
@@ -649,7 +942,7 @@ impl Executor {
         let exec_res = (|| -> Result<(), String> {
             if let Some(ref body) = func.body {
                 if !input.is_empty() {
-                    self.vars.insert("input".into(), Value::Array(input.to_vec()));
+                    self.insert_top_raw("input", Value::Array(input.to_vec()));
                 }
                 self.exec_statements(&body.statements, Some(&mut out), false)?;
             } else {
@@ -663,13 +956,13 @@ impl Executor {
                 {
                     if let Some(ref p) = func.process {
                         if input.is_empty() {
-                            self.vars.insert("_".into(), Value::Null);
+                            self.insert_top_raw("_", Value::Null);
                             self.exec_statements(&p.statements, Some(&mut out), false)?;
                             self.return_signal = false;
                         } else {
                             let items = crate::builtins::normalize_pipeline_input(input);
                             for item in items {
-                                self.vars.insert("_".into(), item);
+                                self.insert_top_raw("_", item);
                                 self.exec_statements(&p.statements, Some(&mut out), false)?;
                                 // In PowerShell, `return` inside `process {}` only ends the current item's invocation.
                                 self.return_signal = false;
@@ -713,41 +1006,62 @@ impl Executor {
             self.return_signal = saved_ret;
         }
 
-        self.vars = saved_vars;
+        self.scopes.pop();
         self.return_signal = saved_return;
         exec_res?;
         Ok(out)
     }
 
+    /// Execute `& { ... }` or `& $sb` in a new non-script local child scope.
+    pub(super) fn call_script_block(
+        &mut self,
+        script: &Script,
+        args: &[EvalArg],
+        input: &[Value],
+    ) -> Result<Vec<Value>, String> {
+        self.call_script_in_frame(script, args, input, ScopeFrame::new_local())
+    }
+
+    /// Execute a non-dot-sourced `.ps1` file in a new script scope frame (`$script:` boundary).
     pub(super) fn call_ps1_script(
         &mut self,
         script: &Script,
         args: &[EvalArg],
         input: &[Value],
     ) -> Result<Vec<Value>, String> {
-        let saved_vars = self.vars.clone();
+        self.call_script_in_frame(script, args, input, ScopeFrame::new_script())
+    }
+
+    fn call_script_in_frame(
+        &mut self,
+        script: &Script,
+        args: &[EvalArg],
+        input: &[Value],
+        frame: ScopeFrame,
+    ) -> Result<Vec<Value>, String> {
+        self.scopes.push(frame);
         let saved_return = std::mem::replace(&mut self.return_signal, false);
 
         let mut out = Vec::new();
         let start_idx = if let Some(Statement::Param(params)) = script.statements.first() {
             if let Err(e) = self.bind_params(params, args) {
-                self.vars = saved_vars;
+                self.scopes.pop();
                 self.return_signal = saved_return;
                 return Err(e);
             }
             1
         } else {
             let pos_vals: Vec<Value> = args.iter().map(eval_arg_to_value).collect();
-            self.vars.insert("args".into(), Value::Array(pos_vals));
+            self.insert_top_raw("args", Value::Array(pos_vals));
             0
         };
 
         if !input.is_empty() {
-            self.vars.insert("input".into(), Value::Array(input.to_vec()));
+            self.insert_top_raw("input", Value::Array(input.to_vec()));
         }
 
         let res = self.exec_statements(&script.statements[start_idx..], Some(&mut out), false);
-        self.vars = saved_vars;
+        self.scopes.pop();
         self.return_signal = saved_return;
         res?;
         Ok(out)

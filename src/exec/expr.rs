@@ -24,6 +24,7 @@ impl Executor {
             Expr::Float(f) => Ok(Value::Float(*f)),
             Expr::String(w) => self.expand_word(w),
             Expr::Var(name) => Ok(self.resolve_var(name)),
+            Expr::ScopedVar(scope, name) => Ok(self.resolve_var_scoped(*scope, name)),
             Expr::EnvVar(name) => Ok(self.resolve_env(name)),
             Expr::UsingVar(name) => Ok(self.resolve_using(name)),
             Expr::ArrayLiteral(items) => {
@@ -224,9 +225,13 @@ impl Executor {
 
                 // Support in-place mutating Hashtable methods like `$h.Add('k', 1)` / `$h.Remove('k')`
                 if methods::is_mutating_hashtable_method(method) {
-                    if let Expr::Var(var_name) = target.as_ref() {
-                        let key = var_name.to_ascii_lowercase();
-                        if let Some(val) = self.vars.get_mut(&key) {
+                    let var_target = match target.as_ref() {
+                        Expr::Var(n) => Some((VarScope::Unqualified, n.as_str())),
+                        Expr::ScopedVar(s, n) => Some((*s, n.as_str())),
+                        _ => None,
+                    };
+                    if let Some((scope, var_name)) = var_target {
+                        if let Some(val) = self.get_var_mut_scoped(scope, var_name) {
                             if *null_conditional && val.is_null() {
                                 return Ok(Value::Null);
                             }
@@ -331,42 +336,45 @@ impl Executor {
                     Err(e) => self.handle_dotnet_error(e),
                 }
             }
-            Expr::PostfixStep { var_name, delta } => {
-                let key = var_name.to_ascii_lowercase();
+            Expr::PostfixStep {
+                scope,
+                var_name,
+                delta,
+            } => {
                 let cur = self
-                    .vars
-                    .get(&key)
+                    .resolve_raw_var(*scope, &var_name.to_ascii_lowercase())
                     .and_then(|v| v.to_i64())
                     .unwrap_or(0);
-                self.vars.insert(key, Value::Int(cur + delta));
+                self.set_var_scoped(*scope, var_name, Value::Int(cur + delta));
                 Ok(Value::Int(cur))
             }
-            Expr::PrefixStep { var_name, delta } => {
-                let key = var_name.to_ascii_lowercase();
+            Expr::PrefixStep {
+                scope,
+                var_name,
+                delta,
+            } => {
                 let cur = self
-                    .vars
-                    .get(&key)
+                    .resolve_raw_var(*scope, &var_name.to_ascii_lowercase())
                     .and_then(|v| v.to_i64())
                     .unwrap_or(0);
                 let next = cur + delta;
-                self.vars.insert(key, Value::Int(next));
+                self.set_var_scoped(*scope, var_name, Value::Int(next));
                 Ok(Value::Int(next))
             }
             Expr::MemberStep {
+                scope,
                 var_name,
                 property,
                 delta,
                 prefix,
             } => {
-                let key = var_name.to_ascii_lowercase();
                 let cur = self
-                    .vars
-                    .get(&key)
+                    .resolve_raw_var(*scope, &var_name.to_ascii_lowercase())
                     .map(|v| v.get_property(property))
                     .and_then(|v| v.to_i64())
                     .unwrap_or(0);
                 let next = cur + delta;
-                if let Some(obj) = self.vars.get_mut(&key) {
+                if let Some(obj) = self.get_var_mut_scoped(*scope, var_name) {
                     set_object_property(obj, property, Value::Int(next));
                 }
                 Ok(Value::Int(if *prefix { next } else { cur }))

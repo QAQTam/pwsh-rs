@@ -129,6 +129,7 @@ impl Executor {
         match target {
             AssignTarget::Env(_)
             | AssignTarget::Var(_)
+            | AssignTarget::ScopedVar { .. }
             | AssignTarget::TypedVar { .. }
             | AssignTarget::Member { .. } => Ok(()),
             AssignTarget::Index { index, .. } => self.preflight_expr(index),
@@ -197,7 +198,7 @@ impl Executor {
                             // Allow `& $scriptBlock` or `. $scriptBlock`
                             if cmd.invoke_mode != InvokeMode::Normal
                                 && !w.quoted
-                                && matches!(w.parts.as_slice(), [WordPart::Var(_)])
+                                && matches!(w.parts.as_slice(), [WordPart::Var(_) | WordPart::ScopedVar(_, _)])
                             {
                                 continue;
                             }
@@ -309,6 +310,7 @@ impl Executor {
             | Expr::Int(_)
             | Expr::Float(_)
             | Expr::Var(_)
+            | Expr::ScopedVar(_, _)
             | Expr::EnvVar(_)
             | Expr::UsingVar(_)
             | Expr::TypeLiteral(_) => Ok(()),

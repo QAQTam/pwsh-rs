@@ -166,20 +166,29 @@ pub(super) fn make_regex_match_object(full_text: &str, caps: &regex::Captures<'_
     let char_index = full_text
         .get(..m0.start())
         .unwrap_or_default()
-        .chars()
+        .encode_utf16()
         .count() as i64;
     let char_len = val_str.encode_utf16().count() as i64;
     let groups: Vec<Value> = (0..caps.len())
         .map(|i| {
-            let g_str = caps
-                .get(i)
-                .map(|m| m.as_str().to_string())
-                .unwrap_or_default();
+            let (g_str, g_index, g_success) = match caps.get(i) {
+                Some(m) => (
+                    m.as_str().to_string(),
+                    full_text
+                        .get(..m.start())
+                        .unwrap_or_default()
+                        .encode_utf16()
+                        .count() as i64,
+                    true,
+                ),
+                None => (String::new(), 0, false),
+            };
             let g_len = g_str.encode_utf16().count() as i64;
             Value::Object(vec![
                 ("Value".into(), Value::String(g_str)),
+                ("Index".into(), Value::Int(g_index)),
                 ("Length".into(), Value::Int(g_len)),
-                ("Success".into(), Value::Bool(caps.get(i).is_some())),
+                ("Success".into(), Value::Bool(g_success)),
             ])
         })
         .collect();

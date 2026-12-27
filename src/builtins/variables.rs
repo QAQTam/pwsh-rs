@@ -1,22 +1,82 @@
 use std::collections::HashMap;
 use std::path::Path;
 
+use crate::exec::ScopeFrame;
 use crate::value::Value;
 
 use super::{BuiltinKind, BuiltinResult, EvalArg, eol, resolve_flag, wildcard_match_case};
 
+enum ScopeTarget {
+    Frame(usize),
+    PrivateTop,
+}
+
+fn resolve_scope_target(scopes: &[ScopeFrame], spec: Option<&str>) -> Result<ScopeTarget, String> {
+    let len = scopes.len();
+    if len == 0 {
+        return Err("no active variable scope".into());
+    }
+    let Some(raw) = spec else {
+        return Ok(ScopeTarget::Frame(len - 1));
+    };
+    let lower = raw.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "global" => Ok(ScopeTarget::Frame(0)),
+        "script" => Ok(ScopeTarget::Frame(
+            scopes.iter().rposition(|f| f.is_script).unwrap_or(0),
+        )),
+        "local" => Ok(ScopeTarget::Frame(len - 1)),
+        "private" => Ok(ScopeTarget::PrivateTop),
+        other => match other.parse::<usize>() {
+            Ok(n) if n < len => Ok(ScopeTarget::Frame(len - 1 - n)),
+            _ => Err(format!("invalid -Scope '{}'", raw)),
+        },
+    }
+}
+
+fn collect_visible_vars(scopes: &[ScopeFrame], scope_spec: Option<&str>) -> Result<HashMap<String, Value>, String> {
+    let len = scopes.len();
+    if let Some(raw) = scope_spec {
+        return match resolve_scope_target(scopes, Some(raw))? {
+            ScopeTarget::PrivateTop => Ok(scopes[len - 1].private_vars.clone()),
+            ScopeTarget::Frame(idx) => {
+                let mut m = scopes[idx].vars.clone();
+                if idx + 1 == len {
+                    for (k, v) in &scopes[idx].private_vars {
+                        m.insert(k.clone(), v.clone());
+                    }
+                }
+                Ok(m)
+            }
+        };
+    }
+    let mut m = HashMap::new();
+    for f in scopes {
+        for (k, v) in &f.vars {
+            m.insert(k.clone(), v.clone());
+        }
+    }
+    if let Some(top) = scopes.last() {
+        for (k, v) in &top.private_vars {
+            m.insert(k.clone(), v.clone());
+        }
+    }
+    Ok(m)
+}
+
 pub fn run_var_or_new_object_builtin(
     kind: BuiltinKind,
     args: &[EvalArg],
-    vars: &mut HashMap<String, Value>,
+    scopes: &mut [ScopeFrame],
     cwd: &Path,
     env_map: &HashMap<String, (String, String)>,
 ) -> Result<BuiltinResult, String> {
-        match kind {
+    match kind {
         BuiltinKind::GetVariable => {
             const SWITCHES: &[&str] = &["-valueonly"];
             const VALUES: &[&str] = &["-name", "-scope", "-include", "-exclude"];
             let mut names: Vec<String> = Vec::new();
+            let mut scope_spec: Option<String> = None;
             let mut value_only = false;
 
             let mut i = 0;
@@ -32,10 +92,14 @@ pub fn run_var_or_new_object_builtin(
                         }
                         if let Some(vf) = resolve_flag(&s, VALUES) {
                             if i + 1 < args.len() {
-                                if vf == "-name" {
-                                    if let Some(list) = args[i + 1].as_str_list() {
-                                        names.extend(list);
+                                match vf {
+                                    "-name" => {
+                                        if let Some(list) = args[i + 1].as_str_list() {
+                                            names.extend(list);
+                                        }
                                     }
+                                    "-scope" => scope_spec = args[i + 1].as_str(),
+                                    _ => {}
                                 }
                                 i += 2;
                                 continue;
@@ -50,13 +114,14 @@ pub fn run_var_or_new_object_builtin(
                 i += 1;
             }
 
-            let mut keys: Vec<String> = vars.keys().cloned().collect();
+            let visible = collect_visible_vars(scopes, scope_spec.as_deref())?;
+            let mut keys: Vec<String> = visible.keys().cloned().collect();
             keys.sort();
             let mut out = Vec::new();
 
             if names.is_empty() {
                 for k in keys {
-                    if let Some(v) = vars.get(&k) {
+                    if let Some(v) = visible.get(&k) {
                         if value_only {
                             out.push(v.clone());
                         } else {
@@ -75,7 +140,7 @@ pub fn run_var_or_new_object_builtin(
                 for k in &keys {
                     if wildcard_match_case(&q, k, false) {
                         matched = true;
-                        if let Some(v) = vars.get(k) {
+                        if let Some(v) = visible.get(k) {
                             if value_only {
                                 out.push(v.clone());
                             } else {
@@ -101,6 +166,7 @@ pub fn run_var_or_new_object_builtin(
             const SWITCHES: &[&str] = &["-passthru", "-force"];
             const VALUES: &[&str] = &["-name", "-value", "-scope", "-description", "-option"];
             let mut name: Option<String> = None;
+            let mut scope_spec: Option<String> = None;
             let mut value: Value = Value::Null;
             let mut has_val = false;
             let mut pass_thru = false;
@@ -120,6 +186,7 @@ pub fn run_var_or_new_object_builtin(
                             if i + 1 < args.len() {
                                 match vf {
                                     "-name" => name = args[i + 1].as_str(),
+                                    "-scope" => scope_spec = args[i + 1].as_str(),
                                     "-value" => {
                                         has_val = true;
                                         value = match &args[i + 1] {
@@ -158,7 +225,28 @@ pub fn run_var_or_new_object_builtin(
                     eol()
                 )));
             };
-            vars.insert(n.to_ascii_lowercase(), value.clone());
+            let key = n.to_ascii_lowercase();
+            let len = scopes.len();
+            match resolve_scope_target(scopes, scope_spec.as_deref())? {
+                ScopeTarget::PrivateTop => {
+                    if scopes[len - 1].vars.contains_key(&key) {
+                        scopes[len - 1].vars.insert(key, value.clone());
+                    } else {
+                        scopes[len - 1].private_vars.insert(key, value.clone());
+                    }
+                }
+                ScopeTarget::Frame(idx) => {
+                    let is_top = idx + 1 == len;
+                    if scope_spec.is_some() && is_top {
+                        scopes[idx].private_vars.remove(&key);
+                        scopes[idx].vars.insert(key, value.clone());
+                    } else if is_top && scopes[idx].private_vars.contains_key(&key) {
+                        scopes[idx].private_vars.insert(key, value.clone());
+                    } else {
+                        scopes[idx].vars.insert(key, value.clone());
+                    }
+                }
+            }
             if pass_thru {
                 Ok(BuiltinResult::values(vec![Value::Object(vec![
                     ("Name".into(), Value::String(n)),
@@ -172,6 +260,7 @@ pub fn run_var_or_new_object_builtin(
             const SWITCHES: &[&str] = &["-force"];
             const VALUES: &[&str] = &["-name", "-scope", "-include", "-exclude"];
             let mut names: Vec<String> = Vec::new();
+            let mut scope_spec: Option<String> = None;
             let mut i = 0;
             while i < args.len() {
                 if let Some(s) = args[i].as_str() {
@@ -182,10 +271,14 @@ pub fn run_var_or_new_object_builtin(
                         }
                         if let Some(vf) = resolve_flag(&s, VALUES) {
                             if i + 1 < args.len() {
-                                if vf == "-name" {
-                                    if let Some(list) = args[i + 1].as_str_list() {
-                                        names.extend(list);
+                                match vf {
+                                    "-name" => {
+                                        if let Some(list) = args[i + 1].as_str_list() {
+                                            names.extend(list);
+                                        }
                                     }
+                                    "-scope" => scope_spec = args[i + 1].as_str(),
+                                    _ => {}
                                 }
                                 i += 2;
                                 continue;
@@ -199,21 +292,56 @@ pub fn run_var_or_new_object_builtin(
                 }
                 i += 1;
             }
+            let target = resolve_scope_target(scopes, scope_spec.as_deref())?;
+            let len = scopes.len();
             for q in names {
-                let matching: Vec<String> = vars
-                    .keys()
-                    .filter(|k| wildcard_match_case(&q, k, false))
-                    .cloned()
-                    .collect();
-                if matching.is_empty() {
+                let mut found = false;
+                match target {
+                    ScopeTarget::PrivateTop => {
+                        let matching: Vec<String> = scopes[len - 1]
+                            .private_vars
+                            .keys()
+                            .filter(|k| wildcard_match_case(&q, k, false))
+                            .cloned()
+                            .collect();
+                        if !matching.is_empty() {
+                            found = true;
+                            for k in matching {
+                                scopes[len - 1].private_vars.remove(&k);
+                            }
+                        }
+                    }
+                    ScopeTarget::Frame(idx) => {
+                        let matching: Vec<String> = scopes[idx]
+                            .vars
+                            .keys()
+                            .filter(|k| wildcard_match_case(&q, k, false))
+                            .cloned()
+                            .collect();
+                        for k in matching {
+                            found = true;
+                            scopes[idx].vars.remove(&k);
+                        }
+                        if idx + 1 == len {
+                            let pmatch: Vec<String> = scopes[idx]
+                                .private_vars
+                                .keys()
+                                .filter(|k| wildcard_match_case(&q, k, false))
+                                .cloned()
+                                .collect();
+                            for k in pmatch {
+                                found = true;
+                                scopes[idx].private_vars.remove(&k);
+                            }
+                        }
+                    }
+                }
+                if !found {
                     return Ok(BuiltinResult::error(format!(
                         "Remove-Variable: Cannot find a variable with the name '{}'.{}",
                         q,
                         eol()
                     )));
-                }
-                for k in matching {
-                    vars.remove(&k);
                 }
             }
             Ok(BuiltinResult::empty(true))
@@ -222,6 +350,7 @@ pub fn run_var_or_new_object_builtin(
             const SWITCHES: &[&str] = &["-force", "-passthru"];
             const VALUES: &[&str] = &["-name", "-scope", "-include", "-exclude"];
             let mut names: Vec<String> = Vec::new();
+            let mut scope_spec: Option<String> = None;
             let mut pass_thru = false;
             let mut i = 0;
             while i < args.len() {
@@ -236,10 +365,14 @@ pub fn run_var_or_new_object_builtin(
                         }
                         if let Some(vf) = resolve_flag(&s, VALUES) {
                             if i + 1 < args.len() {
-                                if vf == "-name" {
-                                    if let Some(list) = args[i + 1].as_str_list() {
-                                        names.extend(list);
+                                match vf {
+                                    "-name" => {
+                                        if let Some(list) = args[i + 1].as_str_list() {
+                                            names.extend(list);
+                                        }
                                     }
+                                    "-scope" => scope_spec = args[i + 1].as_str(),
+                                    _ => {}
                                 }
                                 i += 2;
                                 continue;
@@ -253,28 +386,73 @@ pub fn run_var_or_new_object_builtin(
                 }
                 i += 1;
             }
+            let target = resolve_scope_target(scopes, scope_spec.as_deref())?;
+            let len = scopes.len();
             let mut out = Vec::new();
             for q in names {
-                let matching: Vec<String> = vars
-                    .keys()
-                    .filter(|k| wildcard_match_case(&q, k, false))
-                    .cloned()
-                    .collect();
-                if matching.is_empty() {
+                let mut found = false;
+                match target {
+                    ScopeTarget::PrivateTop => {
+                        let matching: Vec<String> = scopes[len - 1]
+                            .private_vars
+                            .keys()
+                            .filter(|k| wildcard_match_case(&q, k, false))
+                            .cloned()
+                            .collect();
+                        for k in matching {
+                            found = true;
+                            scopes[len - 1].private_vars.insert(k.clone(), Value::Null);
+                            if pass_thru {
+                                out.push(Value::Object(vec![
+                                    ("Name".into(), Value::String(k)),
+                                    ("Value".into(), Value::Null),
+                                ]));
+                            }
+                        }
+                    }
+                    ScopeTarget::Frame(idx) => {
+                        let matching: Vec<String> = scopes[idx]
+                            .vars
+                            .keys()
+                            .filter(|k| wildcard_match_case(&q, k, false))
+                            .cloned()
+                            .collect();
+                        for k in matching {
+                            found = true;
+                            scopes[idx].vars.insert(k.clone(), Value::Null);
+                            if pass_thru {
+                                out.push(Value::Object(vec![
+                                    ("Name".into(), Value::String(k)),
+                                    ("Value".into(), Value::Null),
+                                ]));
+                            }
+                        }
+                        if idx + 1 == len {
+                            let pmatch: Vec<String> = scopes[idx]
+                                .private_vars
+                                .keys()
+                                .filter(|k| wildcard_match_case(&q, k, false))
+                                .cloned()
+                                .collect();
+                            for k in pmatch {
+                                found = true;
+                                scopes[idx].private_vars.insert(k.clone(), Value::Null);
+                                if pass_thru {
+                                    out.push(Value::Object(vec![
+                                        ("Name".into(), Value::String(k)),
+                                        ("Value".into(), Value::Null),
+                                    ]));
+                                }
+                            }
+                        }
+                    }
+                }
+                if !found {
                     return Ok(BuiltinResult::error(format!(
                         "Clear-Variable: Cannot find a variable with the name '{}'.{}",
                         q,
                         eol()
                     )));
-                }
-                for k in matching {
-                    vars.insert(k.clone(), Value::Null);
-                    if pass_thru {
-                        out.push(Value::Object(vec![
-                            ("Name".into(), Value::String(k)),
-                            ("Value".into(), Value::Null),
-                        ]));
-                    }
                 }
             }
             Ok(BuiltinResult::values(out))
@@ -346,8 +524,8 @@ pub fn run_var_or_new_object_builtin(
             }
 
             let ctx = crate::dotnet::DotNetCtx {
-                cwd: cwd,
-                env_map: env_map,
+                cwd,
+                env_map,
             };
             match crate::dotnet::registry().resolve(&tn) {
                 Some(ty) => match ty.construct(&ctor_args, &ctx) {
