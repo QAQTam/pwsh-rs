@@ -1,0 +1,408 @@
+mod expr;
+mod ops;
+mod pipeline;
+mod preflight;
+mod scope;
+mod stmt;
+
+use std::collections::{HashMap, HashSet};
+use std::env;
+use std::io::{self, Write};
+use std::path::PathBuf;
+use crate::ast::*;
+use crate::builtins::{EvalArg, ScriptBlockRunner};
+use crate::coreutils::CoreutilsBridge;
+use crate::native_args;
+use crate::output::OutDefaultFormatter;
+use crate::platform;
+use crate::style;
+use crate::value::Value;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ArgOrigin {
+    Normal,
+    UnquotedWord,
+    Verbatim,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExecOutcome {
+    Completed(i32),
+    Fallback(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum LoopSignal {
+    None,
+    Break,
+    Continue,
+}
+
+pub struct Executor {
+    cwd: PathBuf,
+    dir_stack: Vec<PathBuf>,
+    /// Case-preserving env map keyed by uppercase env name (Windows convention).
+    env_map: HashMap<String, (String, String)>,
+    /// User variables keyed by lowercase name.
+    vars: HashMap<String, Value>,
+    /// Parent variables captured for `$using:var` inside `ForEach-Object -Parallel`.
+    using_vars: HashMap<String, Value>,
+    /// User-defined functions keyed by lowercase name.
+    functions: HashMap<String, FunctionDef>,
+    /// Function names discovered during static preflight of the current script.
+    preflight_fns: HashSet<String>,
+    /// `$?`
+    last_success: bool,
+    /// `$LASTEXITCODE`
+    last_exit_code: Option<i32>,
+    /// Set by `exit [code]`
+    explicit_exit: Option<i32>,
+    /// Set by terminating errors (e.g. `$ErrorActionPreference = 'Stop'`)
+    terminated: bool,
+    /// Last error text captured when a terminating error occurs
+    last_error_msg: Option<String>,
+    /// Set by `return [expr]` inside a function or script
+    return_signal: bool,
+    /// Set by `throw [expr]` until caught by `try { ... } catch { ... }`
+    thrown: Option<Value>,
+    /// Depth of active `try { ... }` blocks (suppresses stderr for caught terminating errors)
+    try_depth: usize,
+    /// Recent errors stack (`$Error`, newest at index 0)
+    error_stack: Vec<Value>,
+    /// Loop control flow signal
+    loop_signal: LoopSignal,
+    /// Top-level Out-Default formatter that coalesces consecutive same-type objects.
+    out_formatter: OutDefaultFormatter,
+    out_buffer: Vec<u8>,
+    /// Lazy bridge to microsoft/coreutils multi-call binary (70+ GNU utilities).
+    coreutils: CoreutilsBridge,
+}
+
+impl Default for Executor {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Executor {
+    pub fn new() -> Self {
+        let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let mut env_map = HashMap::new();
+        for (k, v) in env::vars() {
+            env_map.insert(k.to_ascii_uppercase(), (k, v));
+        }
+        Self {
+            cwd,
+            dir_stack: Vec::new(),
+            env_map,
+            vars: HashMap::new(),
+            using_vars: HashMap::new(),
+            functions: HashMap::new(),
+            preflight_fns: HashSet::new(),
+            last_success: true,
+            last_exit_code: None,
+            explicit_exit: None,
+            terminated: false,
+            last_error_msg: None,
+            return_signal: false,
+            thrown: None,
+            try_depth: 0,
+            error_stack: Vec::new(),
+            loop_signal: LoopSignal::None,
+            out_formatter: OutDefaultFormatter::with_color(style::stdout_color_enabled()),
+            out_buffer: Vec::new(),
+            coreutils: CoreutilsBridge::new(),
+        }
+    }
+
+    pub fn last_success(&self) -> bool {
+        self.last_success
+    }
+
+    pub fn cwd(&self) -> &std::path::Path {
+        &self.cwd
+    }
+
+    pub fn take_explicit_exit(&mut self) -> Option<i32> {
+        self.explicit_exit.take()
+    }
+
+    pub fn env_overrides(&self) -> HashMap<String, Option<String>> {
+        self.env_map
+            .values()
+            .map(|(k, v)| (k.clone(), Some(v.clone())))
+            .collect()
+    }
+
+    pub fn refresh_env_from_registry(&mut self) -> Result<platform::RefreshStats, String> {
+        platform::refresh_env_from_registry(&mut self.env_map)
+    }
+
+    pub(super) fn path_env(&self) -> Option<&str> {
+        self.env_map.get("PATH").map(|(_, v)| v.as_str())
+    }
+
+    pub(super) fn home_dir(&self) -> Option<String> {
+        #[cfg(windows)]
+        {
+            self.env_map
+                .get("USERPROFILE")
+                .or_else(|| self.env_map.get("HOME"))
+                .map(|(_, v)| v.clone())
+                .filter(|v| !v.is_empty())
+        }
+        #[cfg(not(windows))]
+        {
+            self.env_map
+                .get("HOME")
+                .map(|(_, v)| v.clone())
+                .filter(|v| !v.is_empty())
+        }
+    }
+
+    pub(super) fn error_action_is_stop(&self) -> bool {
+        self.vars
+            .get("erroractionpreference")
+            .is_some_and(|v| v.to_ps_string().eq_ignore_ascii_case("stop"))
+    }
+
+    pub(super) fn native_use_error_action_preference(&self) -> bool {
+        self.vars
+            .get("psnativecommanduseerroractionpreference")
+            .is_some_and(|v| v.is_truthy())
+    }
+
+    pub(super) fn native_argument_passing_style(&self) -> native_args::ArgumentStyle {
+        let raw = self
+            .vars
+            .get("psnativecommandargumentpassing")
+            .map(|v| v.to_ps_string());
+        native_args::ArgumentStyle::from_preference(raw.as_deref())
+    }
+
+    pub fn set_script_path(&mut self, script_path: &std::path::Path) {
+        let abs = if script_path.is_absolute() {
+            script_path.to_path_buf()
+        } else {
+            self.cwd.join(script_path)
+        };
+        let clean = crate::builtins::strip_verbatim_prefix(
+            &std::fs::canonicalize(&abs).unwrap_or(abs),
+        );
+        let root = clean
+            .parent()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        self.vars
+            .insert("psscriptroot".into(), Value::String(root));
+        self.vars.insert(
+            "pscommandpath".into(),
+            Value::String(clean.to_string_lossy().into_owned()),
+        );
+    }
+
+    pub(super) fn record_error(&mut self, err: Value) {
+        self.error_stack.insert(0, err);
+        if self.error_stack.len() > 256 {
+            self.error_stack.truncate(256);
+        }
+    }
+
+    pub fn execute_script(&mut self, script: &Script) -> ExecOutcome {
+        self.execute_script_with_args(script, &[])
+    }
+
+    pub fn execute_script_with_args(&mut self, script: &Script, raw_args: &[String]) -> ExecOutcome {
+        self.terminated = false;
+        self.last_error_msg = None;
+        self.return_signal = false;
+        self.thrown = None;
+        self.preflight_fns.clear();
+        if let Err(reason) = self.preflight_script(script) {
+            return ExecOutcome::Fallback(reason);
+        }
+
+        // Bind top-level script `param(...)` and `$args` if present
+        let eval_args: Vec<EvalArg> = raw_args
+            .iter()
+            .map(|s| EvalArg::Value(Value::String(s.clone())))
+            .collect();
+        let start_idx = if let Some(Statement::Param(params)) = script.statements.first() {
+            if let Err(reason) = self.bind_params(params, &eval_args) {
+                return ExecOutcome::Fallback(reason);
+            }
+            1
+        } else {
+            if !raw_args.is_empty() {
+                self.vars.insert(
+                    "args".into(),
+                    Value::Array(raw_args.iter().cloned().map(Value::String).collect()),
+                );
+            }
+            0
+        };
+
+        let mut sink = Vec::new();
+        if let Err(reason) =
+            self.exec_statements(&script.statements[start_idx..], Some(&mut sink), true)
+        {
+            return ExecOutcome::Fallback(reason);
+        }
+
+        self.flush_top_level_output();
+
+        if let Some(err_val) = self.thrown.take() {
+            let msg = err_val.get_property("Message").to_ps_string();
+            let line = format!("Exception: {}\n", msg);
+            let _ = io::stderr().write_all(line.as_bytes());
+            self.last_success = false;
+            return ExecOutcome::Completed(1);
+        }
+
+        if let Some(code) = self.explicit_exit {
+            return ExecOutcome::Completed(code);
+        }
+
+        let final_code = if self.last_success && !self.terminated {
+            0
+        } else {
+            1
+        };
+        ExecOutcome::Completed(final_code)
+    }
+
+    pub(super) fn flush_top_level_output(&mut self) {
+        self.out_formatter.finish(&mut self.out_buffer);
+        if !self.out_buffer.is_empty() {
+            let _ = io::stdout().write_all(&self.out_buffer);
+            let _ = io::stdout().flush();
+            self.out_buffer.clear();
+        }
+    }
+
+
+    pub(super) fn new_parallel_worker(
+        cwd: PathBuf,
+        env_map: HashMap<String, (String, String)>,
+        using_vars: HashMap<String, Value>,
+        functions: HashMap<String, FunctionDef>,
+    ) -> Self {
+        Self {
+            cwd,
+            dir_stack: Vec::new(),
+            env_map,
+            vars: HashMap::new(),
+            using_vars,
+            functions,
+            preflight_fns: HashSet::new(),
+            last_success: true,
+            last_exit_code: None,
+            explicit_exit: None,
+            terminated: false,
+            last_error_msg: None,
+            return_signal: false,
+            thrown: None,
+            try_depth: 0,
+            error_stack: Vec::new(),
+            loop_signal: LoopSignal::None,
+            out_formatter: OutDefaultFormatter::new(),
+            out_buffer: Vec::new(),
+            coreutils: CoreutilsBridge::new(),
+        }
+    }
+
+}
+
+impl ScriptBlockRunner for Executor {
+    fn eval_block_with_item(&mut self, block: &Script, item: &Value) -> Result<Vec<Value>, String> {
+        let prev_under = self.vars.insert("_".into(), item.clone());
+        let mut out = Vec::new();
+        let res = self.exec_statements(&block.statements, Some(&mut out), false);
+        match prev_under {
+            Some(old) => {
+                self.vars.insert("_".into(), old);
+            }
+            None => {
+                self.vars.remove("_");
+            }
+        }
+        res?;
+        Ok(out)
+    }
+
+    fn run_parallel(
+        &mut self,
+        block: &Script,
+        items: &[Value],
+        throttle: usize,
+    ) -> Result<Vec<Value>, String> {
+        use std::sync::Mutex;
+
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let worker_count = throttle.max(1).min(items.len());
+        let next_idx = Mutex::new(0usize);
+        let collected: Mutex<Vec<Vec<Value>>> = Mutex::new(vec![Vec::new(); items.len()]);
+        let first_err: Mutex<Option<String>> = Mutex::new(None);
+
+        let base_cwd = &self.cwd;
+        let base_env = &self.env_map;
+        let base_vars = &self.vars;
+        let base_fns = &self.functions;
+
+        std::thread::scope(|s| {
+            for _ in 0..worker_count {
+                s.spawn(|| loop {
+                    if first_err.lock().unwrap().is_some() {
+                        break;
+                    }
+                    let idx = {
+                        let mut guard = next_idx.lock().unwrap();
+                        let cur = *guard;
+                        if cur >= items.len() {
+                            break;
+                        }
+                        *guard += 1;
+                        cur
+                    };
+
+                    let mut worker = Executor::new_parallel_worker(
+                        base_cwd.clone(),
+                        base_env.clone(),
+                        base_vars.clone(),
+                        base_fns.clone(),
+                    );
+                    match worker.eval_block_with_item(block, &items[idx]) {
+                        Ok(vals) => {
+                            collected.lock().unwrap()[idx] = vals;
+                        }
+                        Err(e) => {
+                            let mut err_guard = first_err.lock().unwrap();
+                            if err_guard.is_none() {
+                                *err_guard = Some(e);
+                            }
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        if let Some(err) = first_err.into_inner().unwrap() {
+            return Err(err);
+        }
+
+        let mut out = Vec::new();
+        for chunk in collected.into_inner().unwrap() {
+            out.extend(chunk);
+        }
+        Ok(out)
+    }
+
+    fn set_var(&mut self, name: &str, value: Value) {
+        self.vars.insert(name.to_ascii_lowercase(), value);
+    }
+}
+

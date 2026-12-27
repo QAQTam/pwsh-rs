@@ -11,6 +11,7 @@ pub mod registry;
 pub mod search;
 pub mod system;
 pub mod utility;
+pub mod variables;
 pub mod web;
 
 use std::path::{Path, PathBuf};
