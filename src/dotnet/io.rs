@@ -12,6 +12,7 @@ static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 pub fn register(reg: &mut DotNetRegistry) {
     reg.register(PathType);
     reg.register(FileType);
+    reg.register(FileInfoType);
     reg.register(DirectoryType);
 }
 
@@ -550,5 +551,46 @@ fn map_io_err(e: std::io::Error) -> DotNetError {
             DotNetError::runtime("System.UnauthorizedAccessException", e.to_string())
         }
         _ => DotNetError::io(e.to_string()),
+    }
+}
+
+// --- [System.IO.FileInfo] ---
+
+struct FileInfoType;
+
+impl DotNetType for FileInfoType {
+    fn full_name(&self) -> &'static str {
+        "System.IO.FileInfo"
+    }
+
+    fn aliases(&self) -> &'static [&'static str] {
+        &["io.fileinfo", "fileinfo"]
+    }
+
+    fn construct(&self, args: &[Value], ctx: &DotNetCtx<'_>) -> Result<Value, DotNetError> {
+        let raw = args
+            .first()
+            .map(|v| v.to_ps_string())
+            .ok_or_else(|| DotNetError::arg("FileInfo::new expects a path argument"))?;
+        let p = PathBuf::from(&raw);
+        let full = resolve_path(ctx.cwd, &raw);
+        if let Some(mut entry) = crate::value::make_fs_entry(&full, ctx.cwd) {
+            entry.path = p;
+            return Ok(Value::FsEntry(entry));
+        }
+        let file_name = p
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| raw.clone());
+        let parent = p.parent().unwrap_or(ctx.cwd).to_path_buf();
+        Ok(Value::FsEntry(crate::value::FsEntry {
+            path: p,
+            parent,
+            rel_name: raw,
+            file_name,
+            is_dir: false,
+            len: 0,
+            mtime: std::time::SystemTime::UNIX_EPOCH,
+        }))
     }
 }

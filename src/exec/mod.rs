@@ -63,6 +63,8 @@ pub struct Executor {
     terminated: bool,
     /// Last error text captured when a terminating error occurs
     last_error_msg: Option<String>,
+    /// Active stderr capture sink when executing inside `2>` / `*>` redirection.
+    captured_err: Option<Vec<u8>>,
     /// Set by `return [expr]` inside a function or script
     return_signal: bool,
     /// Set by `throw [expr]` until caught by `try { ... } catch { ... }`
@@ -108,6 +110,7 @@ impl Executor {
             explicit_exit: None,
             terminated: false,
             last_error_msg: None,
+            captured_err: None,
             return_signal: false,
             thrown: None,
             catch_error_stack: Vec::new(),
@@ -307,6 +310,7 @@ impl Executor {
             explicit_exit: None,
             terminated: false,
             last_error_msg: None,
+            captured_err: None,
             return_signal: false,
             thrown: None,
             catch_error_stack: Vec::new(),

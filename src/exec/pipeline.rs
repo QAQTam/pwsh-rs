@@ -65,8 +65,27 @@ impl Executor {
         for (idx, elem) in pipeline.elements.iter().enumerate() {
             let is_last = idx == last_idx;
             let passthrough = top_level && is_last && elem.redirections.is_empty();
-            let (out_vals, err_bytes, ok) =
-                self.execute_element(elem, &pipe_vals, passthrough)?;
+            let captures_err = elem
+                .redirections
+                .iter()
+                .any(|r| matches!(r.stream, RedirStream::Error | RedirStream::All));
+            let saved_cap = if captures_err {
+                Some(self.captured_err.replace(Vec::new()))
+            } else {
+                None
+            };
+            let exec_res = self.execute_element(elem, &pipe_vals, passthrough);
+            let nested_err = if let Some(prev) = saved_cap {
+                std::mem::replace(&mut self.captured_err, prev).unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            let (out_vals, mut err_bytes, ok) = exec_res?;
+            if !nested_err.is_empty() {
+                let mut combined = nested_err;
+                combined.extend_from_slice(&err_bytes);
+                err_bytes = combined;
+            }
 
             if !ok {
                 pipeline_ok = false;
@@ -81,7 +100,11 @@ impl Executor {
                     self.out_formatter.push_values(&out_vals, &mut self.out_buffer);
                 }
                 if !err_bytes.is_empty() && !(self.terminated && self.try_depth > 0) {
-                    let _ = io::stderr().write_all(&err_bytes);
+                    if let Some(ref mut cap) = self.captured_err {
+                        cap.extend_from_slice(&err_bytes);
+                    } else {
+                        let _ = io::stderr().write_all(&err_bytes);
+                    }
                 }
                 if self.terminated || self.thrown.is_some() {
                     self.last_success = false;
@@ -91,7 +114,11 @@ impl Executor {
 
             if elem.redirections.is_empty() {
                 if !err_bytes.is_empty() && !(self.terminated && self.try_depth > 0) {
-                    let _ = io::stderr().write_all(&err_bytes);
+                    if let Some(ref mut cap) = self.captured_err {
+                        cap.extend_from_slice(&err_bytes);
+                    } else {
+                        let _ = io::stderr().write_all(&err_bytes);
+                    }
                 }
                 if is_last {
                     if top_level {
@@ -109,7 +136,11 @@ impl Executor {
                     self.apply_redirections(&elem.redirections, out_bytes, err_bytes)?;
 
                 if !remaining_err.is_empty() {
-                    let _ = io::stderr().write_all(&remaining_err);
+                    if let Some(ref mut cap) = self.captured_err {
+                        cap.extend_from_slice(&remaining_err);
+                    } else {
+                        let _ = io::stderr().write_all(&remaining_err);
+                    }
                 }
 
                 if is_last {

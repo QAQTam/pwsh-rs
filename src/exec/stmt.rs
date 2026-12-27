@@ -5,7 +5,10 @@ use crate::builtins::{resolve_path, wildcard_match_case};
 use crate::proc_guard;
 use crate::value::{Value, flatten_into_stream, ps_equals};
 
-use super::ops::{error_matches_catch_types, make_error_object, make_typed_error_object};
+use super::ops::{
+    error_matches_catch_types, make_action_pref_stop_error, make_error_object,
+    make_typed_error_object,
+};
 use super::{Executor, LoopSignal};
 
 impl Executor {
@@ -446,7 +449,16 @@ impl Executor {
                         .last_error_msg
                         .take()
                         .unwrap_or_else(|| "TerminatingError".into());
-                    Some(make_error_object(msg))
+                    let inner_type = if msg.contains("Cannot find path")
+                        || msg.contains("找不到路径")
+                    {
+                        "System.Management.Automation.ItemNotFoundException"
+                    } else if msg.contains("is not recognized as a name of a cmdlet") {
+                        "System.Management.Automation.CommandNotFoundException"
+                    } else {
+                        "System.Management.Automation.RuntimeException"
+                    };
+                    Some(make_action_pref_stop_error(inner_type, msg))
                 } else {
                     None
                 };

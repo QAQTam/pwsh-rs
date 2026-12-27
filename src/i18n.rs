@@ -290,8 +290,9 @@ pub fn err_command_not_found_gcm(name: &str) -> String {
     match current_lang() {
         Lang::ZhCn => format!("Get-Command: 找不到命令 '{}'。", name),
         Lang::En => format!(
-            "Get-Command: The term '{}' is not recognized as a name of a cmdlet, function, script file, or executable program.",
-            name
+            "Get-Command: The term '{}' is not recognized as a name of a cmdlet, function, script file, or executable program.{}",
+            name,
+            "\n    + FullyQualifiedErrorId : CommandNotFoundException,Microsoft.PowerShell.Commands.GetCommandCommand"
         ),
     }
 }

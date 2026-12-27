@@ -42,10 +42,94 @@ pub fn register(reg: &mut DotNetRegistry) {
             "System.Management.Automation.RuntimeException",
             &["runtimeexception"],
         ),
+        (
+            "System.Management.Automation.ItemNotFoundException",
+            &["itemnotfoundexception"],
+        ),
+        (
+            "System.Management.Automation.ActionPreferenceStopException",
+            &["actionpreferencestopexception"],
+        ),
+        (
+            "System.Management.Automation.CmdletInvocationException",
+            &["cmdletinvocationexception"],
+        ),
+        (
+            "System.Management.Automation.ParameterBindingException",
+            &["parameterbindingexception"],
+        ),
+        (
+            "System.Management.Automation.CommandNotFoundException",
+            &["commandnotfoundexception"],
+        ),
     ];
     for &(full, aliases) in EXCEPTIONS {
         reg.register(ExceptionType { full, aliases });
     }
+}
+
+pub fn make_exception_value(type_name: &str, message: String) -> Value {
+    let static_name: &'static str = match type_name.to_ascii_lowercase().as_str() {
+        "system.exception" | "exception" => "System.Exception",
+        "system.systemexception" | "systemexception" => "System.SystemException",
+        "system.argumentexception" | "argumentexception" => "System.ArgumentException",
+        "system.argumentnullexception" | "argumentnullexception" => {
+            "System.ArgumentNullException"
+        }
+        "system.argumentoutofrangeexception" | "argumentoutofrangeexception" => {
+            "System.ArgumentOutOfRangeException"
+        }
+        "system.invalidoperationexception" | "invalidoperationexception" => {
+            "System.InvalidOperationException"
+        }
+        "system.formatexception" | "formatexception" => "System.FormatException",
+        "system.notsupportedexception" | "notsupportedexception" => "System.NotSupportedException",
+        "system.notimplementedexception" | "notimplementedexception" => {
+            "System.NotImplementedException"
+        }
+        "system.dividebyzeroexception" | "dividebyzeroexception" => "System.DivideByZeroException",
+        "system.overflowexception" | "overflowexception" => "System.OverflowException",
+        "system.nullreferenceexception" | "nullreferenceexception" => {
+            "System.NullReferenceException"
+        }
+        "system.indexoutofrangeexception" | "indexoutofrangeexception" => {
+            "System.IndexOutOfRangeException"
+        }
+        "system.keynotfoundexception" | "keynotfoundexception" => "System.KeyNotFoundException",
+        "system.timeoutexception" | "timeoutexception" => "System.TimeoutException",
+        "system.io.ioexception" | "ioexception" => "System.IO.IOException",
+        "system.io.filenotfoundexception" | "filenotfoundexception" => {
+            "System.IO.FileNotFoundException"
+        }
+        "system.io.directorynotfoundexception" | "directorynotfoundexception" => {
+            "System.IO.DirectoryNotFoundException"
+        }
+        "system.unauthorizedaccessexception" | "unauthorizedaccessexception" => {
+            "System.UnauthorizedAccessException"
+        }
+        "system.management.automation.itemnotfoundexception" | "itemnotfoundexception" => {
+            "System.Management.Automation.ItemNotFoundException"
+        }
+        "system.management.automation.actionpreferencestopexception"
+        | "actionpreferencestopexception" => {
+            "System.Management.Automation.ActionPreferenceStopException"
+        }
+        "system.management.automation.cmdletinvocationexception" | "cmdletinvocationexception" => {
+            "System.Management.Automation.CmdletInvocationException"
+        }
+        "system.management.automation.parameterbindingexception" | "parameterbindingexception" => {
+            "System.Management.Automation.ParameterBindingException"
+        }
+        "system.management.automation.commandnotfoundexception" | "commandnotfoundexception" => {
+            "System.Management.Automation.CommandNotFoundException"
+        }
+        _ => "System.Management.Automation.RuntimeException",
+    };
+    wrap_obj(ExceptionObj {
+        type_name: static_name,
+        message,
+        inner: None,
+    })
 }
 
 // --- [System.Collections.ArrayList] ---

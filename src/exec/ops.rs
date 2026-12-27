@@ -76,10 +76,20 @@ pub(super) fn make_typed_error_object(type_name: &str, msg: String) -> Value {
         ("FullyQualifiedErrorId".into(), Value::String(type_name.into())),
         (
             "Exception".into(),
-            Value::Object(vec![
-                ("Message".into(), Value::String(msg)),
-                ("TypeName".into(), Value::String(type_name.into())),
-            ]),
+            crate::dotnet::collections::make_exception_value(type_name, msg),
+        ),
+    ])
+}
+
+pub(super) fn make_action_pref_stop_error(inner_type: &str, msg: String) -> Value {
+    Value::Object(vec![
+        ("Message".into(), Value::String(msg.clone())),
+        ("ErrorType".into(), Value::String(inner_type.into())),
+        ("FullyQualifiedErrorId".into(), Value::String(inner_type.into())),
+        ("IsActionPreferenceStop".into(), Value::Bool(true)),
+        (
+            "Exception".into(),
+            crate::dotnet::collections::make_exception_value(inner_type, msg),
         ),
     ])
 }
@@ -88,6 +98,7 @@ pub(super) fn error_matches_catch_types(err: &Value, types: &[String]) -> bool {
     let msg = err.get_property("Message").to_ps_string().to_ascii_lowercase();
     let etype = err.get_property("ErrorType").to_ps_string().to_ascii_lowercase();
     let etype_short = etype.rsplit('.').next().unwrap_or(&etype);
+    let is_ap_stop = err.get_property("IsActionPreferenceStop").is_truthy();
     for t in types {
         let lower = t.to_ascii_lowercase();
         let short = lower.rsplit('.').next().unwrap_or(&lower);
@@ -95,6 +106,9 @@ pub(super) fn error_matches_catch_types(err: &Value, types: &[String]) -> bool {
             short,
             "exception" | "systemexception" | "runtimeexception" | "errorrecord" | "object"
         ) {
+            return true;
+        }
+        if short == "actionpreferencestopexception" && is_ap_stop {
             return true;
         }
         if etype == lower || etype_short == short || msg.contains(short) {
