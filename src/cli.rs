@@ -14,6 +14,7 @@ pub enum InventoryFormat {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CliAction {
     Command(String),
+    CommandWithArgs { command: String, args: Vec<String> },
     File { path: String, args: Vec<String> },
     Interactive,
     Version,
@@ -156,16 +157,46 @@ pub fn parse_args(args: &[String]) -> Result<ParsedCli, String> {
                 }
                 working_directory = Some(args[i + 1].clone());
                 i += 2;
-            } else if is_flag(&flag, "outputformat", "of") || is_flag(&flag, "inputformat", "if") {
-                return Ok(ParsedCli {
-                    no_profile,
-                    non_interactive,
-                    no_logo,
-                    no_exit,
-                    login,
-                    working_directory,
-                    action: CliAction::Fallback(format!("unsupported flag {}", arg)),
-                });
+            } else if is_flag(&flag, "outputformat", "o") || flag == "of" {
+                if i + 1 >= args.len() {
+                    return Err(format!("missing value for {}", arg));
+                }
+                if !args[i + 1].eq_ignore_ascii_case("text") {
+                    return Ok(ParsedCli {
+                        no_profile,
+                        non_interactive,
+                        no_logo,
+                        no_exit,
+                        login,
+                        working_directory,
+                        action: CliAction::Fallback(format!(
+                            "unsupported {} value '{}'",
+                            arg,
+                            args[i + 1]
+                        )),
+                    });
+                }
+                i += 2;
+            } else if is_flag(&flag, "inputformat", "inp") || flag == "if" {
+                if i + 1 >= args.len() {
+                    return Err(format!("missing value for {}", arg));
+                }
+                if !args[i + 1].eq_ignore_ascii_case("text") {
+                    return Ok(ParsedCli {
+                        no_profile,
+                        non_interactive,
+                        no_logo,
+                        no_exit,
+                        login,
+                        working_directory,
+                        action: CliAction::Fallback(format!(
+                            "unsupported {} value '{}'",
+                            arg,
+                            args[i + 1]
+                        )),
+                    });
+                }
+                i += 2;
             } else if is_flag(&flag, "version", "v") {
                 return Ok(ParsedCli {
                     no_profile,
@@ -175,6 +206,45 @@ pub fn parse_args(args: &[String]) -> Result<ParsedCli, String> {
                     login,
                     working_directory,
                     action: CliAction::Version,
+                });
+            } else if flag == "commandwithargs" || flag == "cwa" {
+                if i + 1 >= args.len() {
+                    return Err("missing command for -CommandWithArgs".into());
+                }
+                if args[i + 1] == "-" {
+                    if i + 2 != args.len() {
+                        return Err("too many parameters for -CommandWithArgs -".into());
+                    }
+                    let mut buf = String::new();
+                    io::stdin()
+                        .read_to_string(&mut buf)
+                        .map_err(|e| format!("failed reading stdin: {}", e))?;
+                    return Ok(ParsedCli {
+                        no_profile,
+                        non_interactive,
+                        no_logo,
+                        no_exit,
+                        login,
+                        working_directory,
+                        action: CliAction::CommandWithArgs {
+                            command: buf,
+                            args: Vec::new(),
+                        },
+                    });
+                }
+                let command = args[i + 1].clone();
+                let cmd_args = args[i + 2..].to_vec();
+                return Ok(ParsedCli {
+                    no_profile,
+                    non_interactive,
+                    no_logo,
+                    no_exit,
+                    login,
+                    working_directory,
+                    action: CliAction::CommandWithArgs {
+                        command,
+                        args: cmd_args,
+                    },
                 });
             } else if is_flag(&flag, "command", "c") {
                 let rest = &args[i + 1..];
@@ -346,5 +416,104 @@ mod tests {
         let b64 = base64::engine::general_purpose::STANDARD.encode(utf16);
         let decoded = decode_encoded_command(&b64).unwrap();
         assert_eq!(decoded, "echo ok");
+    }
+
+    #[test]
+    fn accepts_text_input_and_output_formats() {
+        let args: Vec<String> = vec![
+            "-NoProfile",
+            "-NonInteractive",
+            "-InputFormat",
+            "Text",
+            "-OutputFormat",
+            "Text",
+            "-Command",
+            "echo ok",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let parsed = parse_args(&args).unwrap();
+        assert!(parsed.no_profile);
+        assert!(parsed.non_interactive);
+        assert_eq!(parsed.action, CliAction::Command("echo ok".into()));
+
+        let short_args: Vec<String> = vec!["-if", "text", "-of", "TEXT", "-c", "1+1"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        assert_eq!(
+            parse_args(&short_args).unwrap().action,
+            CliAction::Command("1+1".into())
+        );
+
+        let xml_out: Vec<String> = vec!["-OutputFormat", "Xml", "-Command", "echo ok"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        assert!(matches!(
+            parse_args(&xml_out).unwrap().action,
+            CliAction::Fallback(_)
+        ));
+
+        let xml_in: Vec<String> = vec!["-InputFormat", "XML", "-Command", "echo ok"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        assert!(matches!(
+            parse_args(&xml_in).unwrap().action,
+            CliAction::Fallback(_)
+        ));
+
+        let missing: Vec<String> = vec!["-InputFormat"].into_iter().map(String::from).collect();
+        assert!(parse_args(&missing).is_err());
+
+        let missing_out: Vec<String> = vec!["-OutputFormat"].into_iter().map(String::from).collect();
+        assert!(parse_args(&missing_out).is_err());
+    }
+
+    #[test]
+    fn parses_command_with_args() {
+        let args: Vec<String> = vec![
+            "-NoProfile",
+            "-InputFormat",
+            "Text",
+            "-OutputFormat",
+            "Text",
+            "-CommandWithArgs",
+            "$args -join '|'",
+            "hello world",
+            "-flag",
+            "$literal",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let parsed = parse_args(&args).unwrap();
+        assert_eq!(
+            parsed.action,
+            CliAction::CommandWithArgs {
+                command: "$args -join '|'".into(),
+                args: vec!["hello world".into(), "-flag".into(), "$literal".into()],
+            }
+        );
+
+        let cwa: Vec<String> = vec!["-cwa", "Write-Output $args.Count"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        assert_eq!(
+            parse_args(&cwa).unwrap().action,
+            CliAction::CommandWithArgs {
+                command: "Write-Output $args.Count".into(),
+                args: Vec::new(),
+            }
+        );
+
+        let missing: Vec<String> = vec!["-CommandWithArgs"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        assert!(parse_args(&missing).is_err());
     }
 }

@@ -233,12 +233,10 @@ impl Executor {
             }
             1
         } else {
-            if !raw_args.is_empty() {
-                self.vars.insert(
-                    "args".into(),
-                    Value::Array(raw_args.iter().cloned().map(Value::String).collect()),
-                );
-            }
+            self.vars.insert(
+                "args".into(),
+                Value::Array(raw_args.iter().cloned().map(Value::String).collect()),
+            );
             0
         };
 

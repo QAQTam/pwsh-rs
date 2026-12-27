@@ -53,6 +53,7 @@ fn main() -> ExitCode {
 
     let (script, script_args, script_file_path) = match parsed_cli.action {
         CliAction::Command(cmd) => (cmd, Vec::new(), None),
+        CliAction::CommandWithArgs { command, args } => (command, args, None),
         CliAction::File { path, args } => {
             let raw = match std::fs::read_to_string(&path) {
                 Ok(s) => s.strip_prefix('\u{feff}').unwrap_or(&s).to_string(),
