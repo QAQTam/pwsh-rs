@@ -24,6 +24,17 @@ pub fn register(reg: &mut DotNetRegistry) {
     reg.register(NullStringType);
     reg.register(AutomationNullType);
     reg.register(CultureInfoType);
+    reg.register(VersionType);
+}
+
+/// Construct a `[System.Version]` / `[semver]` DotNet object value (e.g. for `$PSVersionTable.PSVersion`).
+pub fn make_version_value(major: i64, minor: i64, patch: i64, revision: Option<i64>) -> Value {
+    wrap_obj(VersionObj {
+        major,
+        minor,
+        build: patch,
+        revision,
+    })
 }
 
 // --- [string] / [System.String] ---
@@ -721,5 +732,182 @@ impl DotNetType for CultureInfoType {
     fn construct(&self, args: &[Value], _ctx: &DotNetCtx<'_>) -> Result<Value, DotNetError> {
         let name = args.first().map(|v| v.to_ps_string()).unwrap_or_default();
         Ok(wrap_obj(CultureInfoObj::new(&name)))
+    }
+}
+
+// --- [version] / [System.Version] / [semver] ---
+
+#[derive(Debug, Clone)]
+struct VersionObj {
+    major: i64,
+    minor: i64,
+    build: i64,
+    revision: Option<i64>,
+}
+
+impl VersionObj {
+    fn parse(raw: &str) -> Result<Self, DotNetError> {
+        let trimmed = raw.trim().split('-').next().unwrap_or("").trim();
+        let parts: Vec<&str> = trimmed.split('.').collect();
+        if parts.len() < 2 || parts.len() > 4 {
+            return Err(DotNetError::format(format!(
+                "Cannot convert value \"{}\" to type \"System.Version\".",
+                raw
+            )));
+        }
+        let nums: Result<Vec<i64>, _> = parts.iter().map(|p| p.parse::<i64>()).collect();
+        let nums = nums.map_err(|_| {
+            DotNetError::format(format!(
+                "Cannot convert value \"{}\" to type \"System.Version\".",
+                raw
+            ))
+        })?;
+        Ok(Self {
+            major: nums[0],
+            minor: nums[1],
+            build: nums.get(2).copied().unwrap_or(-1),
+            revision: nums.get(3).copied(),
+        })
+    }
+
+    fn display_str(&self) -> String {
+        if let Some(rev) = self.revision {
+            format!("{}.{}.{}.{}", self.major, self.minor, self.build.max(0), rev)
+        } else if self.build >= 0 {
+            format!("{}.{}.{}", self.major, self.minor, self.build)
+        } else {
+            format!("{}.{}", self.major, self.minor)
+        }
+    }
+
+    fn cmp_tuple(&self) -> (i64, i64, i64, i64) {
+        (
+            self.major,
+            self.minor,
+            self.build.max(0),
+            self.revision.unwrap_or(0),
+        )
+    }
+}
+
+impl DotNetObject for VersionObj {
+    fn type_name(&self) -> &'static str {
+        "System.Management.Automation.SemanticVersion"
+    }
+
+    fn to_ps_string(&self) -> String {
+        self.display_str()
+    }
+
+    fn get_prop(&self, prop: &str) -> Value {
+        match prop.to_ascii_lowercase().as_str() {
+            "major" => Value::Int(self.major),
+            "minor" => Value::Int(self.minor),
+            "patch" | "build" => Value::Int(self.build),
+            "revision" => Value::Int(self.revision.unwrap_or(-1)),
+            "prereleaselabel" | "buildlabel" => Value::String(String::new()),
+            _ => Value::Null,
+        }
+    }
+
+    fn invoke(&mut self, method: &str, args: &[Value]) -> Result<super::InvokeResult, DotNetError> {
+        match method.to_ascii_lowercase().as_str() {
+            "tostring" => Ok(super::InvokeResult::Value(Value::String(self.display_str()))),
+            "compareto" => {
+                let other_str = args.first().map(|v| v.to_ps_string()).unwrap_or_default();
+                let other = VersionObj::parse(&other_str)?;
+                let ord = self.cmp_tuple().cmp(&other.cmp_tuple());
+                let n = match ord {
+                    std::cmp::Ordering::Less => -1,
+                    std::cmp::Ordering::Equal => 0,
+                    std::cmp::Ordering::Greater => 1,
+                };
+                Ok(super::InvokeResult::Value(Value::Int(n)))
+            }
+            _ => Err(DotNetError::UnknownMember {
+                type_name: self.type_name().into(),
+                member: format!("{}()", method),
+            }),
+        }
+    }
+
+    fn ps_equals(&self, other: &Value, _case_sensitive: bool) -> bool {
+        self.ps_compare(other) == Some(std::cmp::Ordering::Equal)
+    }
+
+    fn ps_compare(&self, other: &Value) -> Option<std::cmp::Ordering> {
+        let parsed = VersionObj::parse(&other.to_ps_string()).ok()?;
+        Some(self.cmp_tuple().cmp(&parsed.cmp_tuple()))
+    }
+
+    fn is_instance_of(&self, target_lower: &str) -> bool {
+        matches!(
+            target_lower,
+            "version"
+                | "system.version"
+                | "semver"
+                | "semanticversion"
+                | "system.management.automation.semanticversion"
+        )
+    }
+}
+
+struct VersionType;
+impl DotNetType for VersionType {
+    fn full_name(&self) -> &'static str {
+        "System.Version"
+    }
+
+    fn aliases(&self) -> &'static [&'static str] {
+        &["version", "semver", "system.management.automation.semanticversion"]
+    }
+
+    fn invoke_static(
+        &self,
+        method: &str,
+        args: &[Value],
+        ctx: &DotNetCtx<'_>,
+    ) -> Result<Value, DotNetError> {
+        match method.to_ascii_lowercase().as_str() {
+            "new" | "parse" => self.construct(args, ctx),
+            _ => Err(DotNetError::UnknownMember {
+                type_name: self.full_name().into(),
+                member: format!("{}()", method),
+            }),
+        }
+    }
+
+    fn construct(&self, args: &[Value], _ctx: &DotNetCtx<'_>) -> Result<Value, DotNetError> {
+        match args.len() {
+            0 => Ok(wrap_obj(VersionObj {
+                major: 0,
+                minor: 0,
+                build: -1,
+                revision: None,
+            })),
+            1 => Ok(wrap_obj(VersionObj::parse(&args[0].to_ps_string())?)),
+            2 => Ok(wrap_obj(VersionObj {
+                major: args[0].to_i64().ok_or_else(|| DotNetError::arg("invalid major"))?,
+                minor: args[1].to_i64().ok_or_else(|| DotNetError::arg("invalid minor"))?,
+                build: -1,
+                revision: None,
+            })),
+            3 => Ok(wrap_obj(VersionObj {
+                major: args[0].to_i64().ok_or_else(|| DotNetError::arg("invalid major"))?,
+                minor: args[1].to_i64().ok_or_else(|| DotNetError::arg("invalid minor"))?,
+                build: args[2].to_i64().ok_or_else(|| DotNetError::arg("invalid build"))?,
+                revision: None,
+            })),
+            _ => Ok(wrap_obj(VersionObj {
+                major: args[0].to_i64().ok_or_else(|| DotNetError::arg("invalid major"))?,
+                minor: args[1].to_i64().ok_or_else(|| DotNetError::arg("invalid minor"))?,
+                build: args[2].to_i64().ok_or_else(|| DotNetError::arg("invalid build"))?,
+                revision: Some(
+                    args[3]
+                        .to_i64()
+                        .ok_or_else(|| DotNetError::arg("invalid revision"))?,
+                ),
+            })),
+        }
     }
 }

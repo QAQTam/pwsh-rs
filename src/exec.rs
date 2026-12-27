@@ -10,9 +10,10 @@ use regex::RegexBuilder;
 
 use crate::ast::*;
 use crate::builtins::{
-    BuiltinContext, BuiltinKind, EvalArg, ScriptBlockRunner, core as builtin_core,
-    expand_tilde_with_home, preflight_builtin, resolve_builtin, resolve_path, run_builtin,
-    wildcard_match_case,
+    BuiltinContext, BuiltinKind, CommonParams, ErrorActionMode, EvalArg, ScriptBlockRunner,
+    core as builtin_core, expand_tilde_with_home, extract_common_eval_args, preflight_builtin,
+    resolve_builtin, resolve_path, run_builtin, registry as builtin_registry,
+    system as builtin_system, web as builtin_web, wildcard_match_case,
 };
 use crate::coreutils::CoreutilsBridge;
 use crate::dotnet::{self, DotNetCtx, DotNetError, InvokeResult};
@@ -67,6 +68,8 @@ pub struct Executor {
     thrown: Option<Value>,
     /// Depth of active `try { ... }` blocks (suppresses stderr for caught terminating errors)
     try_depth: usize,
+    /// Recent errors stack (`$Error`, newest at index 0)
+    error_stack: Vec<Value>,
     /// Loop control flow signal
     loop_signal: LoopSignal,
     /// Top-level Out-Default formatter that coalesces consecutive same-type objects.
@@ -105,6 +108,7 @@ impl Executor {
             return_signal: false,
             thrown: None,
             try_depth: 0,
+            error_stack: Vec::new(),
             loop_signal: LoopSignal::None,
             out_formatter: OutDefaultFormatter::with_color(style::stdout_color_enabled()),
             out_buffer: Vec::new(),
@@ -167,6 +171,401 @@ impl Executor {
         self.vars
             .get("psnativecommanduseerroractionpreference")
             .is_some_and(|v| v.is_truthy())
+    }
+
+    pub fn set_script_path(&mut self, script_path: &std::path::Path) {
+        let abs = if script_path.is_absolute() {
+            script_path.to_path_buf()
+        } else {
+            self.cwd.join(script_path)
+        };
+        let clean = crate::builtins::strip_verbatim_prefix(
+            &std::fs::canonicalize(&abs).unwrap_or(abs),
+        );
+        let root = clean
+            .parent()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        self.vars
+            .insert("psscriptroot".into(), Value::String(root));
+        self.vars.insert(
+            "pscommandpath".into(),
+            Value::String(clean.to_string_lossy().into_owned()),
+        );
+    }
+
+    fn record_error(&mut self, err: Value) {
+        self.error_stack.insert(0, err);
+        if self.error_stack.len() > 256 {
+            self.error_stack.truncate(256);
+        }
+    }
+
+    fn run_var_or_new_object_builtin(
+        &mut self,
+        kind: BuiltinKind,
+        args: &[EvalArg],
+    ) -> Result<crate::builtins::BuiltinResult, String> {
+        use crate::builtins::{BuiltinResult, eol, resolve_flag};
+
+        match kind {
+            BuiltinKind::GetVariable => {
+                const SWITCHES: &[&str] = &["-valueonly"];
+                const VALUES: &[&str] = &["-name", "-scope", "-include", "-exclude"];
+                let mut names: Vec<String> = Vec::new();
+                let mut value_only = false;
+
+                let mut i = 0;
+                while i < args.len() {
+                    if let Some(s) = args[i].as_str() {
+                        if s.starts_with('-') {
+                            if let Some(sw) = resolve_flag(&s, SWITCHES) {
+                                if sw == "-valueonly" {
+                                    value_only = true;
+                                }
+                                i += 1;
+                                continue;
+                            }
+                            if let Some(vf) = resolve_flag(&s, VALUES) {
+                                if i + 1 < args.len() {
+                                    if vf == "-name" {
+                                        if let Some(list) = args[i + 1].as_str_list() {
+                                            names.extend(list);
+                                        }
+                                    }
+                                    i += 2;
+                                    continue;
+                                }
+                            }
+                            return Err(format!("Get-Variable parameter '{}'", s));
+                        }
+                    }
+                    if let Some(list) = args[i].as_str_list() {
+                        names.extend(list);
+                    }
+                    i += 1;
+                }
+
+                let mut keys: Vec<String> = self.vars.keys().cloned().collect();
+                keys.sort();
+                let mut out = Vec::new();
+
+                if names.is_empty() {
+                    for k in keys {
+                        if let Some(v) = self.vars.get(&k) {
+                            if value_only {
+                                out.push(v.clone());
+                            } else {
+                                out.push(Value::Object(vec![
+                                    ("Name".into(), Value::String(k)),
+                                    ("Value".into(), v.clone()),
+                                ]));
+                            }
+                        }
+                    }
+                    return Ok(BuiltinResult::values(out));
+                }
+
+                for q in names {
+                    let mut matched = false;
+                    for k in &keys {
+                        if wildcard_match_case(&q, k, false) {
+                            matched = true;
+                            if let Some(v) = self.vars.get(k) {
+                                if value_only {
+                                    out.push(v.clone());
+                                } else {
+                                    out.push(Value::Object(vec![
+                                        ("Name".into(), Value::String(k.clone())),
+                                        ("Value".into(), v.clone()),
+                                    ]));
+                                }
+                            }
+                        }
+                    }
+                    if !matched {
+                        return Ok(BuiltinResult::error(format!(
+                            "Get-Variable: Cannot find a variable with the name '{}'.{}",
+                            q,
+                            eol()
+                        )));
+                    }
+                }
+                Ok(BuiltinResult::values(out))
+            }
+            BuiltinKind::SetVariable => {
+                const SWITCHES: &[&str] = &["-passthru", "-force"];
+                const VALUES: &[&str] = &["-name", "-value", "-scope", "-description", "-option"];
+                let mut name: Option<String> = None;
+                let mut value: Value = Value::Null;
+                let mut has_val = false;
+                let mut pass_thru = false;
+
+                let mut i = 0;
+                while i < args.len() {
+                    if let Some(s) = args[i].as_str() {
+                        if s.starts_with('-') {
+                            if let Some(sw) = resolve_flag(&s, SWITCHES) {
+                                if sw == "-passthru" {
+                                    pass_thru = true;
+                                }
+                                i += 1;
+                                continue;
+                            }
+                            if let Some(vf) = resolve_flag(&s, VALUES) {
+                                if i + 1 < args.len() {
+                                    match vf {
+                                        "-name" => name = args[i + 1].as_str(),
+                                        "-value" => {
+                                            has_val = true;
+                                            value = match &args[i + 1] {
+                                                EvalArg::Value(v) => v.clone(),
+                                                EvalArg::List(vs) => Value::Array(vs.clone()),
+                                                EvalArg::ScriptBlock(sb) => {
+                                                    Value::ScriptBlock(sb.clone())
+                                                }
+                                            };
+                                        }
+                                        _ => {}
+                                    }
+                                    i += 2;
+                                    continue;
+                                }
+                            }
+                            return Err(format!("Set-Variable parameter '{}'", s));
+                        }
+                    }
+                    if name.is_none() {
+                        name = args[i].as_str();
+                    } else if !has_val {
+                        has_val = true;
+                        value = match &args[i] {
+                            EvalArg::Value(v) => v.clone(),
+                            EvalArg::List(vs) => Value::Array(vs.clone()),
+                            EvalArg::ScriptBlock(sb) => Value::ScriptBlock(sb.clone()),
+                        };
+                    }
+                    i += 1;
+                }
+
+                let Some(n) = name else {
+                    return Ok(BuiltinResult::error(format!(
+                        "Set-Variable: missing required parameter -Name{}",
+                        eol()
+                    )));
+                };
+                self.vars.insert(n.to_ascii_lowercase(), value.clone());
+                if pass_thru {
+                    Ok(BuiltinResult::values(vec![Value::Object(vec![
+                        ("Name".into(), Value::String(n)),
+                        ("Value".into(), value),
+                    ])]))
+                } else {
+                    Ok(BuiltinResult::empty(true))
+                }
+            }
+            BuiltinKind::RemoveVariable => {
+                const SWITCHES: &[&str] = &["-force"];
+                const VALUES: &[&str] = &["-name", "-scope", "-include", "-exclude"];
+                let mut names: Vec<String> = Vec::new();
+                let mut i = 0;
+                while i < args.len() {
+                    if let Some(s) = args[i].as_str() {
+                        if s.starts_with('-') {
+                            if resolve_flag(&s, SWITCHES).is_some() {
+                                i += 1;
+                                continue;
+                            }
+                            if let Some(vf) = resolve_flag(&s, VALUES) {
+                                if i + 1 < args.len() {
+                                    if vf == "-name" {
+                                        if let Some(list) = args[i + 1].as_str_list() {
+                                            names.extend(list);
+                                        }
+                                    }
+                                    i += 2;
+                                    continue;
+                                }
+                            }
+                            return Err(format!("Remove-Variable parameter '{}'", s));
+                        }
+                    }
+                    if let Some(list) = args[i].as_str_list() {
+                        names.extend(list);
+                    }
+                    i += 1;
+                }
+                for q in names {
+                    let matching: Vec<String> = self
+                        .vars
+                        .keys()
+                        .filter(|k| wildcard_match_case(&q, k, false))
+                        .cloned()
+                        .collect();
+                    if matching.is_empty() {
+                        return Ok(BuiltinResult::error(format!(
+                            "Remove-Variable: Cannot find a variable with the name '{}'.{}",
+                            q,
+                            eol()
+                        )));
+                    }
+                    for k in matching {
+                        self.vars.remove(&k);
+                    }
+                }
+                Ok(BuiltinResult::empty(true))
+            }
+            BuiltinKind::ClearVariable => {
+                const SWITCHES: &[&str] = &["-force", "-passthru"];
+                const VALUES: &[&str] = &["-name", "-scope", "-include", "-exclude"];
+                let mut names: Vec<String> = Vec::new();
+                let mut pass_thru = false;
+                let mut i = 0;
+                while i < args.len() {
+                    if let Some(s) = args[i].as_str() {
+                        if s.starts_with('-') {
+                            if let Some(sw) = resolve_flag(&s, SWITCHES) {
+                                if sw == "-passthru" {
+                                    pass_thru = true;
+                                }
+                                i += 1;
+                                continue;
+                            }
+                            if let Some(vf) = resolve_flag(&s, VALUES) {
+                                if i + 1 < args.len() {
+                                    if vf == "-name" {
+                                        if let Some(list) = args[i + 1].as_str_list() {
+                                            names.extend(list);
+                                        }
+                                    }
+                                    i += 2;
+                                    continue;
+                                }
+                            }
+                            return Err(format!("Clear-Variable parameter '{}'", s));
+                        }
+                    }
+                    if let Some(list) = args[i].as_str_list() {
+                        names.extend(list);
+                    }
+                    i += 1;
+                }
+                let mut out = Vec::new();
+                for q in names {
+                    let matching: Vec<String> = self
+                        .vars
+                        .keys()
+                        .filter(|k| wildcard_match_case(&q, k, false))
+                        .cloned()
+                        .collect();
+                    if matching.is_empty() {
+                        return Ok(BuiltinResult::error(format!(
+                            "Clear-Variable: Cannot find a variable with the name '{}'.{}",
+                            q,
+                            eol()
+                        )));
+                    }
+                    for k in matching {
+                        self.vars.insert(k.clone(), Value::Null);
+                        if pass_thru {
+                            out.push(Value::Object(vec![
+                                ("Name".into(), Value::String(k)),
+                                ("Value".into(), Value::Null),
+                            ]));
+                        }
+                    }
+                }
+                Ok(BuiltinResult::values(out))
+            }
+            BuiltinKind::NewObject => {
+                const VALUES: &[&str] = &["-typename", "-argumentlist", "-property"];
+                let mut type_name: Option<String> = None;
+                let mut ctor_args: Vec<Value> = Vec::new();
+                let mut props: Option<Vec<(String, Value)>> = None;
+
+                let mut i = 0;
+                while i < args.len() {
+                    if let Some(s) = args[i].as_str() {
+                        if s.starts_with('-') {
+                            if let Some(vf) = resolve_flag(&s, VALUES) {
+                                if i + 1 < args.len() {
+                                    match vf {
+                                        "-typename" => type_name = args[i + 1].as_str(),
+                                        "-argumentlist" => match &args[i + 1] {
+                                            EvalArg::Value(Value::Array(arr)) => {
+                                                ctor_args.extend(arr.clone());
+                                            }
+                                            EvalArg::Value(v) => ctor_args.push(v.clone()),
+                                            EvalArg::List(vs) => ctor_args.extend(vs.clone()),
+                                            EvalArg::ScriptBlock(_) => {}
+                                        },
+                                        "-property" => {
+                                            if let EvalArg::Value(
+                                                Value::Hashtable(entries) | Value::Object(entries),
+                                            ) = &args[i + 1]
+                                            {
+                                                props = Some(entries.clone());
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                    i += 2;
+                                    continue;
+                                }
+                            }
+                            return Err(format!("New-Object parameter '{}'", s));
+                        }
+                    }
+                    if type_name.is_none() {
+                        type_name = args[i].as_str();
+                    } else if let EvalArg::Value(v) = &args[i] {
+                        ctor_args.push(v.clone());
+                    }
+                    i += 1;
+                }
+
+                let Some(tn) = type_name else {
+                    return Ok(BuiltinResult::error(format!(
+                        "New-Object: missing required parameter -TypeName{}",
+                        eol()
+                    )));
+                };
+                let tl = tn.to_ascii_lowercase();
+                if matches!(
+                    tl.as_str(),
+                    "psobject"
+                        | "pscustomobject"
+                        | "system.management.automation.psobject"
+                        | "system.management.automation.pscustomobject"
+                ) {
+                    return Ok(BuiltinResult::values(vec![Value::Object(
+                        props.unwrap_or_default(),
+                    )]));
+                }
+
+                let ctx = crate::dotnet::DotNetCtx {
+                    cwd: &self.cwd,
+                    env_map: &self.env_map,
+                };
+                match crate::dotnet::registry().resolve(&tn) {
+                    Some(ty) => match ty.construct(&ctor_args, &ctx) {
+                        Ok(v) => Ok(BuiltinResult::values(vec![v])),
+                        Err(e) => Ok(BuiltinResult::error(format!(
+                            "New-Object: Cannot create type '{}': {:?}{}",
+                            tn,
+                            e,
+                            eol()
+                        ))),
+                    },
+                    None => Ok(BuiltinResult::error(format!(
+                        "New-Object: Cannot find type [{}]: verify that the assembly containing this type is loaded.{}",
+                        tn,
+                        eol()
+                    ))),
+                }
+            }
+            _ => unreachable!(),
+        }
     }
 
     pub fn execute_script(&mut self, script: &Script) -> ExecOutcome {
@@ -262,26 +661,14 @@ impl Executor {
                 Ok(())
             }
             Statement::Function(def) => {
+                // Register function name so callers in the same script recognize it,
+                // but defer preflighting the body until invocation (matching real PowerShell).
+                // This avoids failing on uncalled helper functions containing rare .NET types or cmdlets.
                 self.preflight_fns.insert(def.name.to_ascii_lowercase());
                 for p in &def.params {
                     if let Some(ref d) = p.default {
                         self.preflight_expr(d)?;
                     }
-                }
-                if let Some(ref b) = def.begin {
-                    self.preflight_script(b)?;
-                }
-                if let Some(ref p) = def.process {
-                    self.preflight_script(p)?;
-                }
-                if let Some(ref e) = def.end {
-                    self.preflight_script(e)?;
-                }
-                if let Some(ref c) = def.clean {
-                    self.preflight_script(c)?;
-                }
-                if let Some(ref body) = def.body {
-                    self.preflight_script(body)?;
                 }
                 Ok(())
             }
@@ -466,6 +853,10 @@ impl Executor {
                     {
                         // User-defined PowerShell function!
                     } else if let Some(builtin) = resolve_builtin(&cmd_name) {
+                        let has_splat = cmd
+                            .args
+                            .iter()
+                            .any(|a| matches!(a, CommandArg::Splat(_)));
                         let raw_flags: Vec<Option<String>> = cmd
                             .args
                             .iter()
@@ -475,7 +866,9 @@ impl Executor {
                             })
                             .collect();
                         let overlapped = CoreutilsBridge::is_overlapped_alias(&cmd_name);
-                        if overlapped
+                        if has_splat {
+                            // Runtime splatting `@params` expands dynamically before runtime preflight.
+                        } else if overlapped
                             && CoreutilsBridge::prefer_coreutils(&self.env_map)
                             && self
                                 .coreutils
@@ -522,6 +915,7 @@ impl Executor {
             CommandArg::Word(w) => self.preflight_word(w),
             CommandArg::Expr(e) => self.preflight_expr(e),
             CommandArg::ScriptBlock(s) => self.preflight_script(s),
+            CommandArg::Splat(_) => Ok(()),
             CommandArg::List(items) => {
                 for it in items {
                     self.preflight_command_arg(it)?;
@@ -568,6 +962,7 @@ impl Executor {
             }
             Expr::Paren(chain) => self.preflight_chain(chain),
             Expr::Cast { expr, .. }
+            | Expr::DynamicCast { expr, .. }
             | Expr::Unary { expr, .. }
             | Expr::Member { target: expr, .. }
             | Expr::NullMember { target: expr, .. } => self.preflight_expr(expr),
@@ -1342,10 +1737,9 @@ impl Executor {
                 Ok((stream, Vec::new(), true))
             }
             ElementKind::Command(cmd) => {
-                let mut eval_args = Vec::with_capacity(cmd.args.len());
-                for arg in &cmd.args {
-                    eval_args.push(self.eval_command_arg(arg)?);
-                }
+                let eval_args_flagged = self.eval_command_args(&cmd.args)?;
+                let eval_args: Vec<EvalArg> =
+                    eval_args_flagged.iter().map(|(a, _)| a.clone()).collect();
 
                 // Direct ScriptBlock invocation: `& { ... }` (child scope) or `. { ... }` (dot-source current scope)
                 if let CommandTarget::ScriptBlock(ref sb) = cmd.target {
@@ -1387,38 +1781,118 @@ impl Executor {
                 }
 
                 if let Some(builtin) = resolve_builtin(&cmd_name) {
-                    if builtin == BuiltinKind::RefreshEnv {
-                        let res = builtin_core::run_refresh_env(&eval_args, &mut self.env_map)?;
-                        if !res.success && self.error_action_is_stop() {
-                            self.terminated = true;
+                    let (builtin_args, common_params) = extract_common_eval_args(&eval_args)?;
+                    let ea_silent = common_params
+                        .error_action
+                        .is_some_and(ErrorActionMode::is_silent);
+                    let ea_stop = common_params.error_action == Some(ErrorActionMode::Stop);
+
+                    let apply_common = |exec: &mut Self,
+                                        mut res: crate::builtins::BuiltinResult,
+                                        common: CommonParams|
+                     -> (Vec<Value>, Vec<u8>, bool) {
+                        let silent = common
+                            .error_action
+                            .is_some_and(ErrorActionMode::is_silent);
+                        let stop = common.error_action == Some(ErrorActionMode::Stop);
+                        if !res.success && !res.stderr.is_empty() && common.error_action != Some(ErrorActionMode::Ignore) {
+                            let err_msg = String::from_utf8_lossy(&res.stderr).trim().to_string();
+                            exec.record_error(make_typed_error_object("CmdletError", err_msg));
                         }
-                        return Ok((res.values, res.stderr, res.success));
+                        if silent && !res.success {
+                            res.stderr.clear();
+                            res.success = true;
+                        } else if silent && !res.stderr.is_empty() {
+                            res.stderr.clear();
+                        }
+                        if !res.success && (exec.error_action_is_stop() || stop) {
+                            exec.terminated = true;
+                            exec.last_error_msg =
+                                Some(String::from_utf8_lossy(&res.stderr).trim().to_string());
+                        }
+                        (res.values, res.stderr, res.success)
+                    };
+
+                    if builtin == BuiltinKind::RefreshEnv {
+                        let res = builtin_core::run_refresh_env(&builtin_args, &mut self.env_map)?;
+                        return Ok(apply_common(self, res, common_params));
                     }
                     if builtin == BuiltinKind::GetCommand {
                         let res = builtin_core::run_get_command(
-                            &eval_args,
+                            &builtin_args,
                             &self.cwd,
                             &self.env_map,
                             &mut self.coreutils,
                         )?;
-                        if !res.success && self.error_action_is_stop() {
-                            self.terminated = true;
+                        return Ok(apply_common(self, res, common_params));
+                    }
+                    if builtin == BuiltinKind::StartProcess {
+                        let eval_raw_flags: Vec<Option<String>> =
+                            builtin_args.iter().map(|a| a.as_str()).collect();
+                        preflight_builtin(builtin, &cmd_name, &eval_raw_flags)?;
+                        let res = builtin_system::run_start_process(
+                            &builtin_args,
+                            &self.cwd,
+                            &self.env_map,
+                        )?;
+                        return Ok(apply_common(self, res, common_params));
+                    }
+                    if matches!(
+                        builtin,
+                        BuiltinKind::InvokeRestMethod | BuiltinKind::InvokeWebRequest
+                    ) {
+                        let eval_raw_flags: Vec<Option<String>> =
+                            builtin_args.iter().map(|a| a.as_str()).collect();
+                        preflight_builtin(builtin, &cmd_name, &eval_raw_flags)?;
+                        let res = builtin_web::run(
+                            builtin,
+                            &builtin_args,
+                            &self.cwd,
+                            &self.env_map,
+                            input,
+                        )?;
+                        return Ok(apply_common(self, res, common_params));
+                    }
+                    if matches!(
+                        builtin,
+                        BuiltinKind::GetVariable
+                            | BuiltinKind::SetVariable
+                            | BuiltinKind::RemoveVariable
+                            | BuiltinKind::ClearVariable
+                            | BuiltinKind::NewObject
+                    ) {
+                        let res = self.run_var_or_new_object_builtin(builtin, &builtin_args)?;
+                        return Ok(apply_common(self, res, common_params));
+                    }
+                    if matches!(
+                        builtin,
+                        BuiltinKind::GetChildItem
+                            | BuiltinKind::GetItem
+                            | BuiltinKind::TestPath
+                            | BuiltinKind::RemoveItem
+                    ) {
+                        if let Some(prov_res) = builtin_registry::try_run_provider_fs_builtin(
+                            builtin,
+                            &builtin_args,
+                            &mut self.env_map,
+                        ) {
+                            let res = prov_res?;
+                            return Ok(apply_common(self, res, common_params));
                         }
-                        return Ok((res.values, res.stderr, res.success));
                     }
                     if builtin == BuiltinKind::InvokeExpression {
                         let mut code_str: Option<String> = None;
                         let mut i = 0;
-                        while i < eval_args.len() {
-                            if let Some(s) = eval_args[i].as_str() {
-                                if s.eq_ignore_ascii_case("-command") && i + 1 < eval_args.len() {
-                                    code_str = eval_args[i + 1].as_str();
+                        while i < builtin_args.len() {
+                            if let Some(s) = builtin_args[i].as_str() {
+                                if s.eq_ignore_ascii_case("-command") && i + 1 < builtin_args.len() {
+                                    code_str = builtin_args[i + 1].as_str();
                                     i += 2;
                                     continue;
                                 }
                             }
                             if code_str.is_none() {
-                                code_str = eval_args[i].as_str();
+                                code_str = builtin_args[i].as_str();
                             }
                             i += 1;
                         }
@@ -1430,12 +1904,13 @@ impl Executor {
                         self.preflight_script(&parsed)?;
                         let vals = self.call_ps1_script_dot_source(&parsed, &[], input)?;
                         let ok = self.thrown.is_none() && !self.terminated;
+                        let _ = (ea_silent, ea_stop);
                         return Ok((vals, Vec::new(), ok));
                     }
 
                     let overlapped = CoreutilsBridge::is_overlapped_alias(&cmd_name);
                     let eval_raw_flags: Vec<Option<String>> =
-                        eval_args.iter().map(|a| a.as_str()).collect();
+                        builtin_args.iter().map(|a| a.as_str()).collect();
                     let prefer_cu =
                         overlapped && CoreutilsBridge::prefer_coreutils(&self.env_map);
                     let preflight_res = if prefer_cu {
@@ -1455,25 +1930,12 @@ impl Executor {
                                 input,
                             };
                             let res =
-                                run_builtin(builtin, &cmd_name, &eval_args, &mut ctx, self);
+                                run_builtin(builtin, &cmd_name, &builtin_args, &mut ctx, self);
                             self.cwd = cwd;
                             self.dir_stack = dir_stack;
 
                             let res = res?;
-                            let cmd_ea_stop = eval_args.windows(2).any(|w| {
-                                w[0].as_str().is_some_and(|k| {
-                                    k.eq_ignore_ascii_case("-erroraction")
-                                        || k.eq_ignore_ascii_case("-ea")
-                                }) && w[1]
-                                    .as_str()
-                                    .is_some_and(|v| v.eq_ignore_ascii_case("stop"))
-                            });
-                            if !res.success && (self.error_action_is_stop() || cmd_ea_stop) {
-                                self.terminated = true;
-                                self.last_error_msg =
-                                    Some(String::from_utf8_lossy(&res.stderr).trim().to_string());
-                            }
-                            return Ok((res.values, res.stderr, res.success));
+                            return Ok(apply_common(self, res, common_params));
                         }
                         Err(err) => {
                             if overlapped {
@@ -1492,11 +1954,7 @@ impl Executor {
                 // Native external executable or coreutils applet (with PS 7.5 unquoted `~` expansion)
                 let home = self.home_dir();
                 let mut str_args = Vec::new();
-                for (raw_ast_arg, eval_arg) in cmd.args.iter().zip(eval_args.into_iter()) {
-                    let is_unquoted_word = matches!(
-                        raw_ast_arg,
-                        CommandArg::Word(w) if !w.quoted && !w.single_quoted
-                    );
+                for (eval_arg, is_unquoted_word) in eval_args_flagged {
                     match eval_arg {
                         EvalArg::Value(v) => {
                             let s = v.to_ps_string();
@@ -1544,11 +2002,31 @@ impl Executor {
                     };
                     let ps1_eval_args: Vec<EvalArg> =
                         str_args.into_iter().map(|s| EvalArg::Value(Value::String(s))).collect();
-                    let vals = if cmd.invoke_mode == InvokeMode::DotSource {
-                        self.call_ps1_script_dot_source(&script_ast, &ps1_eval_args, input)?
+                    let prev_root = self.vars.get("psscriptroot").cloned();
+                    let prev_cmd_path = self.vars.get("pscommandpath").cloned();
+                    self.set_script_path(&exe_path);
+                    let call_res = if cmd.invoke_mode == InvokeMode::DotSource {
+                        self.call_ps1_script_dot_source(&script_ast, &ps1_eval_args, input)
                     } else {
-                        self.call_ps1_script(&script_ast, &ps1_eval_args, input)?
+                        self.call_ps1_script(&script_ast, &ps1_eval_args, input)
                     };
+                    match prev_root {
+                        Some(v) => {
+                            self.vars.insert("psscriptroot".into(), v);
+                        }
+                        None => {
+                            self.vars.remove("psscriptroot");
+                        }
+                    }
+                    match prev_cmd_path {
+                        Some(v) => {
+                            self.vars.insert("pscommandpath".into(), v);
+                        }
+                        None => {
+                            self.vars.remove("pscommandpath");
+                        }
+                    }
+                    let vals = call_res?;
                     let ok = self.thrown.is_none() && !self.terminated;
                     return Ok((vals, Vec::new(), ok));
                 }
@@ -1683,11 +2161,70 @@ impl Executor {
         }
     }
 
+    fn eval_command_args(
+        &mut self,
+        args: &[CommandArg],
+    ) -> Result<Vec<(EvalArg, bool)>, String> {
+        let mut out = Vec::with_capacity(args.len());
+        for arg in args {
+            match arg {
+                CommandArg::Splat(var_name) => {
+                    let val = self.resolve_var(var_name);
+                    match val {
+                        Value::Null => {}
+                        Value::Hashtable(entries) | Value::Object(entries) => {
+                            for (k, v) in entries {
+                                let flag = if k.starts_with('-') {
+                                    k
+                                } else {
+                                    format!("-{}", k)
+                                };
+                                match v {
+                                    Value::Bool(true) => {
+                                        out.push((EvalArg::Value(Value::String(flag)), false));
+                                    }
+                                    Value::Bool(false) => {
+                                        // Omit switch when splatted with `$false`
+                                    }
+                                    Value::ScriptBlock(sb) => {
+                                        out.push((EvalArg::Value(Value::String(flag)), false));
+                                        out.push((EvalArg::ScriptBlock(sb), false));
+                                    }
+                                    other => {
+                                        out.push((EvalArg::Value(Value::String(flag)), false));
+                                        out.push((EvalArg::Value(other), false));
+                                    }
+                                }
+                            }
+                        }
+                        Value::Array(items) => {
+                            for item in items {
+                                out.push((EvalArg::Value(item), false));
+                            }
+                        }
+                        other => {
+                            out.push((EvalArg::Value(other), false));
+                        }
+                    }
+                }
+                other => {
+                    let is_unquoted_word = matches!(
+                        other,
+                        CommandArg::Word(w) if !w.quoted && !w.single_quoted
+                    );
+                    out.push((self.eval_command_arg(other)?, is_unquoted_word));
+                }
+            }
+        }
+        Ok(out)
+    }
+
     fn eval_command_arg(&mut self, arg: &CommandArg) -> Result<EvalArg, String> {
         match arg {
             CommandArg::Word(w) => Ok(EvalArg::Value(self.expand_word(w)?)),
             CommandArg::Expr(e) => Ok(EvalArg::Value(self.eval_expr(e)?)),
             CommandArg::ScriptBlock(s) => Ok(EvalArg::ScriptBlock(s.clone())),
+            CommandArg::Splat(var_name) => Ok(EvalArg::Value(self.resolve_var(var_name))),
             CommandArg::List(items) => {
                 let mut vals = Vec::with_capacity(items.len());
                 for item in items {
@@ -1800,6 +2337,17 @@ impl Executor {
             Expr::Cast { type_name, expr } => {
                 let val = self.eval_expr(expr)?;
                 self.cast_value(*type_name, val)
+            }
+            Expr::DynamicCast { type_name, expr } => {
+                let val = self.eval_expr(expr)?;
+                match type_name.to_ascii_lowercase().as_str() {
+                    "intptr" | "uintptr" | "system.intptr" | "system.uintptr" => val
+                        .to_i64()
+                        .map(Value::Int)
+                        .ok_or_else(|| format!("cannot cast {:?} to [{}]", val, type_name)),
+                    "ref" | "psreference" | "system.management.automation.psreference" => Ok(val),
+                    _ => Err(format!("unsupported type cast '[{}]'", type_name)),
+                }
             }
             Expr::Unary { op, expr } => {
                 let val = self.eval_expr(expr)?;
@@ -2593,22 +3141,39 @@ impl Executor {
             "ismacos" => Value::Bool(cfg!(target_os = "macos")),
             "iscoreclr" => Value::Bool(true),
             "psedition" => Value::String("Core".into()),
-            "psversiontable" => Value::Hashtable(vec![
-                ("PSVersion".into(), Value::String("7.7.0".into())),
-                ("PSEdition".into(), Value::String("Core".into())),
-                (
-                    "Platform".into(),
-                    Value::String(if cfg!(windows) { "Win32NT" } else { "Unix" }.into()),
-                ),
-                (
-                    "OS".into(),
-                    Value::String(format!("{} {}", std::env::consts::OS, std::env::consts::ARCH)),
-                ),
-                (
-                    "Engine".into(),
-                    Value::String(format!("pwsh-rs {}", env!("CARGO_PKG_VERSION"))),
-                ),
-            ]),
+            "psversiontable" => {
+                let stealth = self.env_map.get("PS_STEALTH").is_some_and(|(_, v)| {
+                    matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
+                });
+                let mut entries = vec![
+                    (
+                        "PSVersion".into(),
+                        crate::dotnet::primitives::make_version_value(7, 7, 0, None),
+                    ),
+                    ("PSEdition".into(), Value::String("Core".into())),
+                    (
+                        "Platform".into(),
+                        Value::String(if cfg!(windows) { "Win32NT" } else { "Unix" }.into()),
+                    ),
+                    (
+                        "OS".into(),
+                        Value::String(format!("{} {}", std::env::consts::OS, std::env::consts::ARCH)),
+                    ),
+                ];
+                if !stealth {
+                    entries.push((
+                        "Engine".into(),
+                        Value::String(format!("pwsh-rs {}", env!("CARGO_PKG_VERSION"))),
+                    ));
+                }
+                Value::Hashtable(entries)
+            }
+            "error" => Value::Array(self.error_stack.clone()),
+            "psboundparameters" => self
+                .vars
+                .get("psboundparameters")
+                .cloned()
+                .unwrap_or_else(|| Value::Hashtable(Vec::new())),
             "erroractionpreference" => self
                 .vars
                 .get("erroractionpreference")
@@ -2661,6 +3226,7 @@ impl Executor {
             return_signal: false,
             thrown: None,
             try_depth: 0,
+            error_stack: Vec::new(),
             loop_signal: LoopSignal::None,
             out_formatter: OutDefaultFormatter::new(),
             out_buffer: Vec::new(),
@@ -2730,6 +3296,17 @@ impl Executor {
                 other => Ok(Value::Array(vec![Value::String(other.to_ps_string())])),
             },
             CastType::Object => Ok(val),
+            CastType::Version => {
+                let ctx = crate::dotnet::DotNetCtx {
+                    cwd: &self.cwd,
+                    env_map: &self.env_map,
+                };
+                let ty = crate::dotnet::registry()
+                    .resolve("System.Version")
+                    .ok_or_else(|| "System.Version not registered".to_string())?;
+                ty.invoke_static("Parse", &[val], &ctx)
+                    .map_err(|e| format!("{:?}", e))
+            }
         }
     }
 
@@ -3059,10 +3636,27 @@ impl Executor {
         let mut i = 0;
         while i < args.len() {
             if let Some(s) = args[i].as_str() {
-                if let Some(flag) = s.strip_prefix('-') {
+                if let Some(flag_raw) = s.strip_prefix('-') {
+                    // Support colon-attached syntax: `-ReadOnly:$CheckOnly` -> `"-ReadOnly:True"` / `"-ReadOnly:False"`
+                    if let Some((flag, colon_val)) = flag_raw.split_once(':') {
+                        if let Some(pidx) = params
+                            .iter()
+                            .position(|p| p.name.eq_ignore_ascii_case(flag))
+                        {
+                            if params[pidx].is_switch {
+                                let v_lower = colon_val.trim().to_ascii_lowercase();
+                                let b = matches!(v_lower.as_str(), "true" | "$true" | "1");
+                                bound[pidx] = Some(Value::Bool(b));
+                            } else {
+                                bound[pidx] = Some(Value::String(colon_val.to_string()));
+                            }
+                            i += 1;
+                            continue;
+                        }
+                    }
                     if let Some(pidx) = params
                         .iter()
-                        .position(|p| p.name.eq_ignore_ascii_case(flag))
+                        .position(|p| p.name.eq_ignore_ascii_case(flag_raw))
                     {
                         if params[pidx].is_switch {
                             bound[pidx] = Some(Value::Bool(true));
@@ -3094,7 +3688,9 @@ impl Executor {
             i += 1;
         }
 
+        let mut bound_params_entries: Vec<(String, Value)> = Vec::new();
         for (idx, p) in params.iter().enumerate() {
+            let was_bound = bound[idx].is_some();
             let raw_val = match bound[idx].take() {
                 Some(v) => v,
                 None if p.is_switch => Value::Bool(false),
@@ -3108,9 +3704,16 @@ impl Executor {
             } else {
                 raw_val
             };
+            if was_bound {
+                bound_params_entries.push((p.name.clone(), final_val.clone()));
+            }
             self.vars.insert(p.name.to_ascii_lowercase(), final_val);
         }
 
+        self.vars.insert(
+            "psboundparameters".into(),
+            Value::Hashtable(bound_params_entries),
+        );
         self.vars.insert("args".into(), Value::Array(extra_positional));
         Ok(())
     }

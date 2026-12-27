@@ -62,6 +62,52 @@ pub fn paint(text: &str, code: &str, enabled: bool) -> String {
     }
 }
 
+/// Map PowerShell `[ConsoleColor]` names to ANSI foreground SGR parameter numbers.
+pub fn console_fg_sgr(name: &str) -> Option<&'static str> {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "black" => Some("30"),
+        "darkblue" => Some("34"),
+        "darkgreen" => Some("32"),
+        "darkcyan" => Some("36"),
+        "darkred" => Some("31"),
+        "darkmagenta" => Some("35"),
+        "darkyellow" => Some("33"),
+        "gray" | "grey" => Some("37"),
+        "darkgray" | "darkgrey" => Some("90"),
+        "blue" => Some("94"),
+        "green" => Some("92"),
+        "cyan" => Some("96"),
+        "red" => Some("91"),
+        "magenta" => Some("95"),
+        "yellow" => Some("93"),
+        "white" => Some("97"),
+        _ => None,
+    }
+}
+
+/// Map PowerShell `[ConsoleColor]` names to ANSI background SGR parameter numbers.
+pub fn console_bg_sgr(name: &str) -> Option<&'static str> {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "black" => Some("40"),
+        "darkblue" => Some("44"),
+        "darkgreen" => Some("42"),
+        "darkcyan" => Some("46"),
+        "darkred" => Some("41"),
+        "darkmagenta" => Some("45"),
+        "darkyellow" => Some("43"),
+        "gray" | "grey" => Some("47"),
+        "darkgray" | "darkgrey" => Some("100"),
+        "blue" => Some("104"),
+        "green" => Some("102"),
+        "cyan" => Some("106"),
+        "red" => Some("101"),
+        "magenta" => Some("105"),
+        "yellow" => Some("103"),
+        "white" => Some("107"),
+        _ => None,
+    }
+}
+
 /// Pick the official `$PSStyle.FileInfo` ANSI prefix for a filesystem entry.
 pub fn fs_entry_color(path: &Path, is_dir: bool) -> Option<&'static str> {
     let mode = platform::format_pwsh_mode(path);

@@ -170,7 +170,7 @@ pub fn run(
     match kind {
         BuiltinKind::WhereObject => run_where(args, ctx, runner),
         BuiltinKind::ForEachObject => run_foreach(args, ctx, runner),
-        BuiltinKind::SelectObject => run_select(args, ctx),
+        BuiltinKind::SelectObject => run_select(args, ctx, runner),
         BuiltinKind::SortObject => run_sort(args, ctx),
         BuiltinKind::MeasureObject => run_measure(args, ctx),
         _ => unreachable!(),
@@ -444,24 +444,122 @@ fn run_foreach(
     Ok(BuiltinResult::values(out))
 }
 
-fn run_select(args: &[EvalArg], ctx: &mut BuiltinContext<'_>) -> Result<BuiltinResult, String> {
+enum SelectProp {
+    Name(String),
+    Aliased {
+        name: String,
+        source: String,
+    },
+    Calculated {
+        name: String,
+        expr: crate::ast::Script,
+    },
+}
+
+fn push_select_prop_value(val: &Value, out: &mut Vec<SelectProp>) -> Result<(), String> {
+    match val {
+        Value::Array(items) => {
+            for item in items {
+                push_select_prop_value(item, out)?;
+            }
+            Ok(())
+        }
+        Value::Hashtable(entries) | Value::Object(entries) => {
+            let mut label: Option<String> = None;
+            let mut expr_val: Option<&Value> = None;
+            for (k, v) in entries {
+                let kl = k.to_ascii_lowercase();
+                if matches!(kl.as_str(), "name" | "n" | "label" | "l")
+                    || ("name".starts_with(&kl) && !kl.is_empty())
+                    || ("label".starts_with(&kl) && !kl.is_empty())
+                {
+                    label = Some(v.to_ps_string());
+                } else if matches!(kl.as_str(), "expression" | "e")
+                    || ("expression".starts_with(&kl) && !kl.is_empty())
+                {
+                    expr_val = Some(v);
+                }
+            }
+            let Some(name) = label.filter(|s| !s.is_empty()) else {
+                return Err("Select-Object calculated property missing Name/Label".into());
+            };
+            let Some(ev) = expr_val else {
+                return Err("Select-Object calculated property missing Expression".into());
+            };
+            match ev {
+                Value::ScriptBlock(script) => {
+                    out.push(SelectProp::Calculated {
+                        name,
+                        expr: script.clone(),
+                    });
+                    Ok(())
+                }
+                Value::String(src) => {
+                    out.push(SelectProp::Aliased {
+                        name,
+                        source: src.clone(),
+                    });
+                    Ok(())
+                }
+                other => {
+                    out.push(SelectProp::Aliased {
+                        name,
+                        source: other.to_ps_string(),
+                    });
+                    Ok(())
+                }
+            }
+        }
+        Value::String(s) => {
+            out.push(SelectProp::Name(s.clone()));
+            Ok(())
+        }
+        other => {
+            out.push(SelectProp::Name(other.to_ps_string()));
+            Ok(())
+        }
+    }
+}
+
+fn collect_select_props(arg: &EvalArg, out: &mut Vec<SelectProp>) -> Result<(), String> {
+    match arg {
+        EvalArg::Value(v) => push_select_prop_value(v, out),
+        EvalArg::List(vals) => {
+            for v in vals {
+                push_select_prop_value(v, out)?;
+            }
+            Ok(())
+        }
+        EvalArg::ScriptBlock(_) => Err("Select-Object unexpected bare script block".into()),
+    }
+}
+
+fn run_select(
+    args: &[EvalArg],
+    ctx: &mut BuiltinContext<'_>,
+    runner: &mut dyn ScriptBlockRunner,
+) -> Result<BuiltinResult, String> {
     let mut first: Option<usize> = None;
     let mut last: Option<usize> = None;
     let mut skip: usize = 0;
     let mut skip_last: usize = 0;
     let mut unique = false;
-    let mut properties: Vec<String> = Vec::new();
+    let mut properties: Vec<SelectProp> = Vec::new();
     let mut expand_prop: Option<String> = None;
 
     let mut i = 0;
     while i < args.len() {
-        if let Some(s) = args[i].as_str() {
-            if is_param(&s, &["-unique"]) {
+        let is_flag_str = match &args[i] {
+            EvalArg::Value(Value::String(s)) => Some(s.as_str()),
+            _ => None,
+        };
+        if let Some(s) = is_flag_str {
+            if is_param(s, &["-unique"]) {
                 unique = true;
                 i += 1;
                 continue;
             }
-            if is_param(&s, &["-first"]) && i + 1 < args.len() {
+            if is_param(s, &["-first"]) && i + 1 < args.len() {
                 first = Some(
                     args[i + 1]
                         .as_str()
@@ -471,7 +569,7 @@ fn run_select(args: &[EvalArg], ctx: &mut BuiltinContext<'_>) -> Result<BuiltinR
                 i += 2;
                 continue;
             }
-            if is_param(&s, &["-last"]) && i + 1 < args.len() {
+            if is_param(s, &["-last"]) && i + 1 < args.len() {
                 last = Some(
                     args[i + 1]
                         .as_str()
@@ -481,7 +579,7 @@ fn run_select(args: &[EvalArg], ctx: &mut BuiltinContext<'_>) -> Result<BuiltinR
                 i += 2;
                 continue;
             }
-            if is_param(&s, &["-skip"]) && i + 1 < args.len() {
+            if is_param(s, &["-skip"]) && i + 1 < args.len() {
                 skip = args[i + 1]
                     .as_str()
                     .and_then(|x| x.parse().ok())
@@ -489,7 +587,7 @@ fn run_select(args: &[EvalArg], ctx: &mut BuiltinContext<'_>) -> Result<BuiltinR
                 i += 2;
                 continue;
             }
-            if is_param(&s, &["-skiplast"]) && i + 1 < args.len() {
+            if is_param(s, &["-skiplast"]) && i + 1 < args.len() {
                 skip_last = args[i + 1]
                     .as_str()
                     .and_then(|x| x.parse().ok())
@@ -497,30 +595,23 @@ fn run_select(args: &[EvalArg], ctx: &mut BuiltinContext<'_>) -> Result<BuiltinR
                 i += 2;
                 continue;
             }
-            if is_param(&s, &["-expandproperty"]) && i + 1 < args.len() {
+            if is_param(s, &["-expandproperty"]) && i + 1 < args.len() {
                 expand_prop = args[i + 1].as_str();
                 i += 2;
                 continue;
             }
-            if is_param(&s, &["-property"]) && i + 1 < args.len() {
-                if let Some(list) = args[i + 1].as_str_list() {
-                    properties.extend(list);
-                    i += 2;
-                    continue;
-                }
-                return Err("Select-Object -Property calculated properties not supported".into());
+            if is_param(s, &["-property"]) && i + 1 < args.len() {
+                collect_select_props(&args[i + 1], &mut properties)?;
+                i += 2;
+                continue;
             }
             if s.starts_with('-') {
                 return Err(format!("Select-Object unsupported arg '{}'", s));
             }
         }
-        // Positional -Property list
-        if let Some(list) = args[i].as_str_list() {
-            properties.extend(list);
-            i += 1;
-        } else {
-            return Err("Select-Object calculated property expression".into());
-        }
+        // Positional -Property list (strings and/or calculated property hashtables)
+        collect_select_props(&args[i], &mut properties)?;
+        i += 1;
     }
 
     let mut items = normalize_pipeline_input(ctx.input);
@@ -551,16 +642,38 @@ fn run_select(args: &[EvalArg], ctx: &mut BuiltinContext<'_>) -> Result<BuiltinR
         }
         out
     } else if !properties.is_empty() {
-        items
-            .into_iter()
-            .map(|item| {
-                let mut pairs = Vec::with_capacity(properties.len());
-                for p in &properties {
-                    pairs.push((p.clone(), item.get_property(p)));
+        let mut out = Vec::with_capacity(items.len());
+        for item in items {
+            let mut pairs = Vec::with_capacity(properties.len());
+            for prop in &properties {
+                match prop {
+                    SelectProp::Name(p) if p == "*" => {
+                        if let Value::Object(entries) | Value::Hashtable(entries) = &item {
+                            for (k, v) in entries {
+                                pairs.push((k.clone(), v.clone()));
+                            }
+                        }
+                    }
+                    SelectProp::Name(p) => {
+                        pairs.push((p.clone(), item.get_property(p)));
+                    }
+                    SelectProp::Aliased { name, source } => {
+                        pairs.push((name.clone(), item.get_property(source)));
+                    }
+                    SelectProp::Calculated { name, expr } => {
+                        let vals = runner.eval_block_with_item(expr, &item)?;
+                        let computed = match vals.len() {
+                            0 => Value::Null,
+                            1 => vals.into_iter().next().unwrap(),
+                            _ => Value::Array(vals),
+                        };
+                        pairs.push((name.clone(), computed));
+                    }
                 }
-                Value::Object(pairs)
-            })
-            .collect()
+            }
+            out.push(Value::Object(pairs));
+        }
+        out
     } else {
         items
     };

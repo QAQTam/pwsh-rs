@@ -21,14 +21,41 @@ pub struct MatchInfo {
     pub path: Option<String>,
     pub line_number: usize,
     pub line: String,
+    pub pre_context: Vec<String>,
+    pub post_context: Vec<String>,
+    pub has_context: bool,
 }
 
 impl MatchInfo {
     pub fn display_line(&self) -> String {
-        match &self.path {
-            Some(p) => format!("{}:{}:{}", p, self.line_number, self.line),
-            None => self.line.clone(),
+        if !self.has_context {
+            return match &self.path {
+                Some(p) => format!("{}:{}:{}", p, self.line_number, self.line),
+                None => self.line.clone(),
+            };
         }
+        let eol = if cfg!(windows) { "\r\n" } else { "\n" };
+        let mut out = Vec::new();
+        let pre_start = self.line_number.saturating_sub(self.pre_context.len());
+        for (idx, text) in self.pre_context.iter().enumerate() {
+            let ln = pre_start + idx;
+            match &self.path {
+                Some(p) => out.push(format!("  {}:{}:{}", p, ln, text)),
+                None => out.push(format!("  {}", text)),
+            }
+        }
+        match &self.path {
+            Some(p) => out.push(format!("> {}:{}:{}", p, self.line_number, self.line)),
+            None => out.push(format!("> {}", self.line)),
+        }
+        for (idx, text) in self.post_context.iter().enumerate() {
+            let ln = self.line_number + 1 + idx;
+            match &self.path {
+                Some(p) => out.push(format!("  {}:{}:{}", p, ln, text)),
+                None => out.push(format!("  {}", text)),
+            }
+        }
+        out.join(eol)
     }
 }
 
@@ -270,7 +297,19 @@ impl Value {
                     }
                 }
             },
-            Value::Object(entries) | Value::Hashtable(entries) => {
+            Value::Object(entries) => {
+                if let Some((_, v)) = entries
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(prop))
+                {
+                    return v.clone();
+                }
+                if lower == "count" {
+                    return Value::Int(1);
+                }
+                Value::Null
+            }
+            Value::Hashtable(entries) => {
                 if let Some((_, v)) = entries
                     .iter()
                     .find(|(k, _)| k.eq_ignore_ascii_case(prop))
@@ -336,6 +375,34 @@ impl Value {
                         .map(|n| n.to_string_lossy().into_owned())
                         .unwrap_or_else(|| "InputStream".into());
                     Value::String(fname)
+                }
+                "context" => {
+                    if m.has_context {
+                        Value::Object(vec![
+                            (
+                                "PreContext".into(),
+                                Value::Array(
+                                    m.pre_context
+                                        .iter()
+                                        .cloned()
+                                        .map(Value::String)
+                                        .collect(),
+                                ),
+                            ),
+                            (
+                                "PostContext".into(),
+                                Value::Array(
+                                    m.post_context
+                                        .iter()
+                                        .cloned()
+                                        .map(Value::String)
+                                        .collect(),
+                                ),
+                            ),
+                        ])
+                    } else {
+                        Value::Null
+                    }
                 }
                 _ => Value::Null,
             },
@@ -526,6 +593,20 @@ pub fn format_ps_float(f: f64) -> String {
 
 /// Compare two Values following PowerShell rules (LHS drives coercion; strings case-insensitive by default).
 pub fn ps_compare(lhs: &Value, rhs: &Value, case_sensitive: bool) -> Option<Ordering> {
+    if let Value::DotNetObj(a) = lhs {
+        if let Ok(guard) = a.try_lock() {
+            if let Some(ord) = guard.ps_compare(rhs) {
+                return Some(ord);
+            }
+        }
+    }
+    if let Value::DotNetObj(b) = rhs {
+        if let Ok(guard) = b.try_lock() {
+            if let Some(ord) = guard.ps_compare(lhs) {
+                return Some(ord.reverse());
+            }
+        }
+    }
     match (lhs, rhs) {
         (Value::Null, Value::Null) => Some(Ordering::Equal),
         (Value::Null, _) => Some(Ordering::Less),

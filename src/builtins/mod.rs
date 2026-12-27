@@ -1,10 +1,16 @@
+pub mod archive;
+pub mod clipboard;
 pub mod content;
 pub mod core;
+pub mod format;
 pub mod fs;
 pub mod json;
 pub mod pipeline;
+pub mod registry;
 pub mod search;
+pub mod system;
 pub mod utility;
+pub mod web;
 
 use std::path::{Path, PathBuf};
 
@@ -97,6 +103,12 @@ impl BuiltinResult {
 pub enum BuiltinKind {
     // Core
     WriteOutput,
+    WriteHost,
+    WriteWarning,
+    WriteError,
+    WriteVerbose,
+    WriteDebug,
+    WriteInformation,
     OutNull,
     OutString,
     JoinString,
@@ -110,6 +122,7 @@ pub enum BuiltinKind {
     SetContent,
     AddContent,
     ClearContent,
+    OutFile,
     // Filesystem & Location
     GetLocation,
     SetLocation,
@@ -146,6 +159,37 @@ pub enum BuiltinKind {
     ConvertToCsv,
     GroupObject,
     TeeObject,
+    // System & Network (Batch 1)
+    GetProcess,
+    StopProcess,
+    GetNetTcpConnection,
+    StartProcess,
+    // Web, Clipboard & Archive (Batch 3)
+    InvokeRestMethod,
+    InvokeWebRequest,
+    GetClipboard,
+    SetClipboard,
+    CompressArchive,
+    ExpandArchive,
+    // Format, Reflection, Variables, Registry & Net Diagnostics (Batch 4)
+    FormatTable,
+    FormatList,
+    GetMember,
+    CompareObject,
+    GetUnique,
+    GetVariable,
+    SetVariable,
+    RemoveVariable,
+    ClearVariable,
+    NewObject,
+    TestNetConnection,
+    ResolveDnsName,
+    GetItemProperty,
+    GetItemPropertyValue,
+    // QAQHarness compatibility (Batch 5)
+    SetStrictMode,
+    GetPSDrive,
+    GetCimInstance,
 }
 
 /// Resolve built-in name or standard PowerShell alias (case-insensitive).
@@ -153,6 +197,12 @@ pub fn resolve_builtin(name: &str) -> Option<BuiltinKind> {
     match name.to_ascii_lowercase().as_str() {
         // Core
         "write-output" | "echo" | "write" => Some(BuiltinKind::WriteOutput),
+        "write-host" => Some(BuiltinKind::WriteHost),
+        "write-warning" => Some(BuiltinKind::WriteWarning),
+        "write-error" => Some(BuiltinKind::WriteError),
+        "write-verbose" => Some(BuiltinKind::WriteVerbose),
+        "write-debug" => Some(BuiltinKind::WriteDebug),
+        "write-information" => Some(BuiltinKind::WriteInformation),
         "out-null" => Some(BuiltinKind::OutNull),
         "out-string" => Some(BuiltinKind::OutString),
         "join-string" => Some(BuiltinKind::JoinString),
@@ -166,6 +216,7 @@ pub fn resolve_builtin(name: &str) -> Option<BuiltinKind> {
         "set-content" | "sc" => Some(BuiltinKind::SetContent),
         "add-content" | "ac" => Some(BuiltinKind::AddContent),
         "clear-content" | "clc" => Some(BuiltinKind::ClearContent),
+        "out-file" => Some(BuiltinKind::OutFile),
         // Location
         "get-location" | "pwd" | "gl" => Some(BuiltinKind::GetLocation),
         "set-location" | "cd" | "chdir" | "sl" => Some(BuiltinKind::SetLocation),
@@ -206,8 +257,165 @@ pub fn resolve_builtin(name: &str) -> Option<BuiltinKind> {
         "convertto-csv" => Some(BuiltinKind::ConvertToCsv),
         "group-object" | "group" => Some(BuiltinKind::GroupObject),
         "tee-object" | "tee" => Some(BuiltinKind::TeeObject),
+        // System & Network (Batch 1)
+        "get-process" | "ps" | "gps" => Some(BuiltinKind::GetProcess),
+        "stop-process" | "kill" | "spps" => Some(BuiltinKind::StopProcess),
+        "get-nettcpconnection" => Some(BuiltinKind::GetNetTcpConnection),
+        "start-process" | "start" | "saps" => Some(BuiltinKind::StartProcess),
+        // Web, Clipboard & Archive (Batch 3 — no curl/wget aliases per PS 7 rules)
+        "invoke-restmethod" | "irm" => Some(BuiltinKind::InvokeRestMethod),
+        "invoke-webrequest" | "iwr" => Some(BuiltinKind::InvokeWebRequest),
+        "get-clipboard" | "gcb" => Some(BuiltinKind::GetClipboard),
+        "set-clipboard" | "scb" => Some(BuiltinKind::SetClipboard),
+        "compress-archive" => Some(BuiltinKind::CompressArchive),
+        "expand-archive" => Some(BuiltinKind::ExpandArchive),
+        // Format, Reflection, Variables, Registry & Net Diagnostics (Batch 4)
+        "format-table" | "ft" => Some(BuiltinKind::FormatTable),
+        "format-list" | "fl" => Some(BuiltinKind::FormatList),
+        "get-member" | "gm" => Some(BuiltinKind::GetMember),
+        "compare-object" | "diff" | "compare" => Some(BuiltinKind::CompareObject),
+        "get-unique" | "gu" => Some(BuiltinKind::GetUnique),
+        "get-variable" | "gv" => Some(BuiltinKind::GetVariable),
+        "set-variable" | "sv" => Some(BuiltinKind::SetVariable),
+        "remove-variable" | "rv" => Some(BuiltinKind::RemoveVariable),
+        "clear-variable" | "clv" => Some(BuiltinKind::ClearVariable),
+        "new-object" => Some(BuiltinKind::NewObject),
+        "test-netconnection" | "tnc" => Some(BuiltinKind::TestNetConnection),
+        "resolve-dnsname" => Some(BuiltinKind::ResolveDnsName),
+        "get-itemproperty" | "gp" => Some(BuiltinKind::GetItemProperty),
+        "get-itempropertyvalue" | "gpv" => Some(BuiltinKind::GetItemPropertyValue),
+        // QAQHarness compatibility (Batch 5)
+        "set-strictmode" => Some(BuiltinKind::SetStrictMode),
+        "get-psdrive" | "gdr" => Some(BuiltinKind::GetPSDrive),
+        "get-ciminstance" | "gcim" => Some(BuiltinKind::GetCimInstance),
         _ => None,
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ErrorActionMode {
+    Continue,
+    SilentlyContinue,
+    Ignore,
+    Stop,
+    Inquire,
+}
+
+impl ErrorActionMode {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "continue" => Some(Self::Continue),
+            "silentlycontinue" => Some(Self::SilentlyContinue),
+            "ignore" => Some(Self::Ignore),
+            "stop" => Some(Self::Stop),
+            "inquire" => Some(Self::Inquire),
+            _ => None,
+        }
+    }
+
+    pub fn is_silent(self) -> bool {
+        matches!(self, Self::SilentlyContinue | Self::Ignore)
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CommonParams {
+    pub error_action: Option<ErrorActionMode>,
+}
+
+fn is_common_value_flag(lower: &str) -> bool {
+    matches!(
+        lower,
+        "-erroraction"
+            | "-ea"
+            | "-warningaction"
+            | "-wa"
+            | "-informationaction"
+            | "-ia"
+            | "-progressaction"
+    )
+}
+
+fn is_common_switch_flag(lower: &str) -> bool {
+    matches!(lower, "-verbose" | "-vb" | "-debug" | "-db")
+}
+
+fn parse_colon_common_flag(arg: &str) -> Option<(&str, &str)> {
+    let (flag, val) = arg.split_once(':')?;
+    let lower = flag.to_ascii_lowercase();
+    if is_common_value_flag(&lower) || is_common_switch_flag(&lower) {
+        Some((flag, val))
+    } else {
+        None
+    }
+}
+
+/// Strip PowerShell universal common parameters (`-ErrorAction`/`-ea`, `-WarningAction`/`-wa`,
+/// `-InformationAction`/`-ia`, `-Verbose`, `-Debug`, plus `:Value` forms) before cmdlet preflight.
+pub fn strip_common_raw_flags(raw_args: &[Option<String>]) -> Vec<Option<String>> {
+    let mut out = Vec::with_capacity(raw_args.len());
+    let mut i = 0;
+    while i < raw_args.len() {
+        if let Some(a) = &raw_args[i] {
+            if a.starts_with('-') {
+                let lower = a.to_ascii_lowercase();
+                if parse_colon_common_flag(a).is_some() || is_common_switch_flag(&lower) {
+                    i += 1;
+                    continue;
+                }
+                if is_common_value_flag(&lower) {
+                    i += 2;
+                    continue;
+                }
+            }
+        }
+        out.push(raw_args[i].clone());
+        i += 1;
+    }
+    out
+}
+
+/// Strip universal common parameters from evaluated args and return parsed `CommonParams`.
+pub fn extract_common_eval_args(args: &[EvalArg]) -> Result<(Vec<EvalArg>, CommonParams), String> {
+    let mut cleaned = Vec::with_capacity(args.len());
+    let mut common = CommonParams::default();
+    let mut i = 0;
+    while i < args.len() {
+        if let Some(a) = args[i].as_str() {
+            if a.starts_with('-') {
+                if let Some((flag, val)) = parse_colon_common_flag(&a) {
+                    let fl = flag.to_ascii_lowercase();
+                    if matches!(fl.as_str(), "-erroraction" | "-ea") {
+                        common.error_action = Some(
+                            ErrorActionMode::parse(val)
+                                .ok_or_else(|| format!("invalid -ErrorAction '{}'", val))?,
+                        );
+                    }
+                    i += 1;
+                    continue;
+                }
+                let lower = a.to_ascii_lowercase();
+                if is_common_switch_flag(&lower) {
+                    i += 1;
+                    continue;
+                }
+                if is_common_value_flag(&lower) && i + 1 < args.len() {
+                    if matches!(lower.as_str(), "-erroraction" | "-ea") {
+                        let val = args[i + 1].as_str().unwrap_or_default();
+                        common.error_action = Some(
+                            ErrorActionMode::parse(&val)
+                                .ok_or_else(|| format!("invalid -ErrorAction '{}'", val))?,
+                        );
+                    }
+                    i += 2;
+                    continue;
+                }
+            }
+        }
+        cleaned.push(args[i].clone());
+        i += 1;
+    }
+    Ok((cleaned, common))
 }
 
 /// Static preflight check using raw flag names extracted from AST arguments.
@@ -216,8 +424,16 @@ pub fn preflight_builtin(
     invoker_name: &str,
     raw_args: &[Option<String>],
 ) -> Result<(), String> {
+    let stripped = strip_common_raw_flags(raw_args);
+    let raw_args = stripped.as_slice();
     match kind {
         BuiltinKind::WriteOutput
+        | BuiltinKind::WriteHost
+        | BuiltinKind::WriteWarning
+        | BuiltinKind::WriteError
+        | BuiltinKind::WriteVerbose
+        | BuiltinKind::WriteDebug
+        | BuiltinKind::WriteInformation
         | BuiltinKind::OutNull
         | BuiltinKind::OutString
         | BuiltinKind::JoinString
@@ -225,11 +441,13 @@ pub fn preflight_builtin(
         | BuiltinKind::GetCommand
         | BuiltinKind::GetAlias
         | BuiltinKind::NewGuid
-        | BuiltinKind::InvokeExpression => core::preflight(kind, raw_args),
+        | BuiltinKind::InvokeExpression
+        | BuiltinKind::SetStrictMode => core::preflight(kind, raw_args),
         BuiltinKind::GetContent
         | BuiltinKind::SetContent
         | BuiltinKind::AddContent
-        | BuiltinKind::ClearContent => content::preflight(kind, raw_args),
+        | BuiltinKind::ClearContent
+        | BuiltinKind::OutFile => content::preflight(kind, raw_args),
         BuiltinKind::GetLocation
         | BuiltinKind::SetLocation
         | BuiltinKind::PushLocation
@@ -260,6 +478,36 @@ pub fn preflight_builtin(
         | BuiltinKind::ConvertToCsv
         | BuiltinKind::GroupObject
         | BuiltinKind::TeeObject => utility::preflight(kind, raw_args),
+        BuiltinKind::GetProcess
+        | BuiltinKind::StopProcess
+        | BuiltinKind::GetNetTcpConnection
+        | BuiltinKind::TestNetConnection
+        | BuiltinKind::ResolveDnsName
+        | BuiltinKind::StartProcess
+        | BuiltinKind::GetPSDrive
+        | BuiltinKind::GetCimInstance => system::preflight(kind, raw_args),
+        BuiltinKind::InvokeRestMethod | BuiltinKind::InvokeWebRequest => {
+            web::preflight(kind, raw_args)
+        }
+        BuiltinKind::GetClipboard | BuiltinKind::SetClipboard => {
+            clipboard::preflight(kind, raw_args)
+        }
+        BuiltinKind::CompressArchive | BuiltinKind::ExpandArchive => {
+            archive::preflight(kind, raw_args)
+        }
+        BuiltinKind::FormatTable
+        | BuiltinKind::FormatList
+        | BuiltinKind::GetMember
+        | BuiltinKind::CompareObject
+        | BuiltinKind::GetUnique => format::preflight(kind, raw_args),
+        BuiltinKind::GetItemProperty | BuiltinKind::GetItemPropertyValue => {
+            registry::preflight(kind, raw_args)
+        }
+        BuiltinKind::GetVariable
+        | BuiltinKind::SetVariable
+        | BuiltinKind::RemoveVariable
+        | BuiltinKind::ClearVariable
+        | BuiltinKind::NewObject => Ok(()),
     }
 }
 
@@ -272,18 +520,36 @@ pub fn run_builtin(
 ) -> Result<BuiltinResult, String> {
     match kind {
         BuiltinKind::WriteOutput
+        | BuiltinKind::WriteHost
+        | BuiltinKind::WriteWarning
+        | BuiltinKind::WriteError
+        | BuiltinKind::WriteVerbose
+        | BuiltinKind::WriteDebug
+        | BuiltinKind::WriteInformation
         | BuiltinKind::OutNull
         | BuiltinKind::OutString
         | BuiltinKind::JoinString
         | BuiltinKind::GetAlias
-        | BuiltinKind::NewGuid => core::run(kind, args, ctx),
-        BuiltinKind::RefreshEnv | BuiltinKind::GetCommand | BuiltinKind::InvokeExpression => {
+        | BuiltinKind::NewGuid
+        | BuiltinKind::SetStrictMode => core::run(kind, args, ctx),
+        BuiltinKind::RefreshEnv
+        | BuiltinKind::GetCommand
+        | BuiltinKind::InvokeExpression
+        | BuiltinKind::StartProcess
+        | BuiltinKind::InvokeRestMethod
+        | BuiltinKind::InvokeWebRequest
+        | BuiltinKind::GetVariable
+        | BuiltinKind::SetVariable
+        | BuiltinKind::RemoveVariable
+        | BuiltinKind::ClearVariable
+        | BuiltinKind::NewObject => {
             unreachable!("handled directly by Executor")
         }
         BuiltinKind::GetContent
         | BuiltinKind::SetContent
         | BuiltinKind::AddContent
-        | BuiltinKind::ClearContent => content::run(kind, args, ctx),
+        | BuiltinKind::ClearContent
+        | BuiltinKind::OutFile => content::run(kind, args, ctx),
         BuiltinKind::GetLocation
         | BuiltinKind::SetLocation
         | BuiltinKind::PushLocation
@@ -314,6 +580,23 @@ pub fn run_builtin(
         | BuiltinKind::ConvertToCsv
         | BuiltinKind::GroupObject
         | BuiltinKind::TeeObject => utility::run(kind, args, ctx, runner),
+        BuiltinKind::GetProcess
+        | BuiltinKind::StopProcess
+        | BuiltinKind::GetNetTcpConnection
+        | BuiltinKind::TestNetConnection
+        | BuiltinKind::ResolveDnsName
+        | BuiltinKind::GetPSDrive
+        | BuiltinKind::GetCimInstance => system::run(kind, args, ctx),
+        BuiltinKind::GetClipboard | BuiltinKind::SetClipboard => clipboard::run(kind, args, ctx),
+        BuiltinKind::CompressArchive | BuiltinKind::ExpandArchive => archive::run(kind, args, ctx),
+        BuiltinKind::FormatTable
+        | BuiltinKind::FormatList
+        | BuiltinKind::GetMember
+        | BuiltinKind::CompareObject
+        | BuiltinKind::GetUnique => format::run(kind, args, ctx, runner),
+        BuiltinKind::GetItemProperty | BuiltinKind::GetItemPropertyValue => {
+            registry::run_item_property(kind, args, ctx.cwd)
+        }
     }
 }
 
@@ -469,6 +752,33 @@ pub fn is_param(arg: &str, names: &[&str]) -> bool {
     }
     let lower = arg.to_ascii_lowercase();
     names.iter().any(|n| lower == *n)
+}
+
+/// PowerShell parameter prefix disambiguation:
+/// 1. Exact case-insensitive match always wins.
+/// 2. Otherwise, if `arg` starts with `-` and has length >= 3 (e.g. `-rec`, `-enc`, `-auto`),
+///    returns the unique candidate starting with `arg` (case-insensitive).
+pub fn resolve_flag<'a>(arg: &str, candidates: &[&'a str]) -> Option<&'a str> {
+    if !arg.starts_with('-') {
+        return None;
+    }
+    let lower = arg.to_ascii_lowercase();
+    if let Some(&exact) = candidates.iter().find(|c| c.eq_ignore_ascii_case(&lower)) {
+        return Some(exact);
+    }
+    if lower.len() < 3 {
+        return None;
+    }
+    let mut matched: Option<&'a str> = None;
+    for &c in candidates {
+        if c.to_ascii_lowercase().starts_with(&lower) {
+            if matched.is_some() {
+                return None; // ambiguous prefix
+            }
+            matched = Some(c);
+        }
+    }
+    matched
 }
 
 pub fn flatten_eval_strings(args: &[EvalArg]) -> Result<Vec<String>, String> {

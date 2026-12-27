@@ -93,6 +93,11 @@ impl Parser {
     }
 
     fn parse_statement(&mut self) -> Result<Statement, String> {
+        // Support script-level attributes before `param(...)`, e.g. `[CmdletBinding()] param(...)`
+        if self.try_skip_param_attributes() {
+            return Ok(Statement::Param(self.parse_param_block()?));
+        }
+
         if let Some(Token::Word(w)) = self.peek() {
             if !w.quoted {
                 if let Some(lit) = w.as_simple_literal() {
@@ -481,6 +486,55 @@ impl Parser {
         }
     }
 
+    /// If the upcoming tokens are one or more PowerShell attribute blocks (`[CmdletBinding()]`,
+    /// `[OutputType([string])]`, etc.) followed immediately by `param(...)`, skip the attribute
+    /// blocks so the parser is positioned right on `param` and return `true`. Otherwise restore
+    /// `self.pos` and return `false`.
+    fn try_skip_param_attributes(&mut self) -> bool {
+        if !matches!(self.peek(), Some(Token::LBracket)) {
+            return false;
+        }
+        let saved = self.pos;
+        let mut skipped_any = false;
+        while matches!(self.peek(), Some(Token::LBracket)) {
+            self.pos += 1; // consume `[`
+            let mut bracket_depth = 1usize;
+            let mut saw_paren = false;
+            while let Some(tok) = self.next() {
+                match tok.kind {
+                    Token::LBracket => bracket_depth += 1,
+                    Token::RBracket => {
+                        bracket_depth -= 1;
+                        if bracket_depth == 0 {
+                            break;
+                        }
+                    }
+                    Token::LParen => saw_paren = true,
+                    _ => {}
+                }
+            }
+            if bracket_depth != 0 || !saw_paren {
+                self.pos = saved;
+                return false;
+            }
+            skipped_any = true;
+            self.skip_newlines();
+        }
+
+        if skipped_any {
+            if let Some(Token::Word(w)) = self.peek() {
+                if !w.quoted
+                    && w.as_simple_literal()
+                        .is_some_and(|s| s.eq_ignore_ascii_case("param"))
+                {
+                    return true;
+                }
+            }
+        }
+        self.pos = saved;
+        false
+    }
+
     fn parse_param_block(&mut self) -> Result<Vec<ParamDef>, String> {
         self.pos += 1; // consume 'param'
         self.skip_newlines();
@@ -607,8 +661,11 @@ impl Parser {
         self.expect(Token::LBrace)?;
         self.skip_separators();
 
-        // Optional inner `param(...)` block
-        if let Some(Token::Word(w)) = self.peek() {
+        // Optional inner `[CmdletBinding()] param(...)` block
+        if self.try_skip_param_attributes() {
+            params = self.parse_param_block()?;
+            self.skip_separators();
+        } else if let Some(Token::Word(w)) = self.peek() {
             if !w.quoted && w.as_simple_literal().is_some_and(|s| s.eq_ignore_ascii_case("param")) {
                 params = self.parse_param_block()?;
                 self.skip_separators();
@@ -693,12 +750,12 @@ impl Parser {
         self.skip_newlines();
         let prev = self.allow_comma;
         self.allow_comma = true;
-        let e = self.parse_expr();
+        let chain = self.parse_chain();
         self.allow_comma = prev;
-        let e = e?;
+        let chain = chain?;
         self.skip_newlines();
         self.expect(Token::RParen)?;
-        Ok(e)
+        Ok(Expr::Paren(Box::new(chain)))
     }
 
     fn parse_braced_script(&mut self) -> Result<Script, String> {
@@ -957,6 +1014,21 @@ impl Parser {
                     ..
                 }) = self.next()
                 {
+                    if !w.quoted && !w.single_quoted {
+                        if let Some(lit) = w.as_simple_literal() {
+                            if let Some(var) = lit.strip_prefix('@') {
+                                if !var.is_empty()
+                                    && var
+                                        .chars()
+                                        .next()
+                                        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+                                    && var.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                                {
+                                    return Ok(CommandArg::Splat(var.to_string()));
+                                }
+                            }
+                        }
+                    }
                     Ok(CommandArg::Word(w))
                 } else {
                     unreachable!()
@@ -1346,11 +1418,15 @@ impl Parser {
                 // type metadata (`[int].FullName`), or type cast (`[int]$x`, `[object[]](1,2)`)
                 let type_word = self.parse_type_name()?;
                 if self.starts_cast_operand() {
-                    let cast = resolve_cast_type(&type_word)
-                        .ok_or_else(|| format!("unsupported type cast '[{}]'", type_word))?;
                     let e = self.parse_unary()?;
-                    return Ok(Expr::Cast {
-                        type_name: cast,
+                    if let Some(cast) = resolve_cast_type(&type_word) {
+                        return Ok(Expr::Cast {
+                            type_name: cast,
+                            expr: Box::new(e),
+                        });
+                    }
+                    return Ok(Expr::DynamicCast {
+                        type_name: type_word,
                         expr: Box::new(e),
                     });
                 }
@@ -1959,6 +2035,8 @@ fn resolve_cast_type(name: &str) -> Option<CastType> {
         "int[]" | "int32[]" | "int64[]" | "system.int32[]" => Some(CastType::IntArray),
         "string[]" | "system.string[]" => Some(CastType::StringArray),
         "object" | "system.object" => Some(CastType::Object),
+        "version" | "system.version" | "semver"
+        | "system.management.automation.semanticversion" => Some(CastType::Version),
         _ => None,
     }
 }

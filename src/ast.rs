@@ -180,6 +180,8 @@ pub enum CommandArg {
     Word(Word),
     Expr(Expr),
     ScriptBlock(Script),
+    /// Parameter splatting: `@params` (expands Hashtable into `-Key Val` pairs or Array into positional args)
+    Splat(String),
     /// Comma-separated argument list such as `Select-Object Name, Length`
     List(Vec<CommandArg>),
 }
@@ -223,6 +225,11 @@ pub enum Expr {
     Paren(Box<Chain>),
     Cast {
         type_name: CastType,
+        expr: Box<Expr>,
+    },
+    /// Deferred/dynamic cast (e.g. `[IntPtr]`, `[UIntPtr]`, `[ref]`, or rare types) resolved at runtime.
+    DynamicCast {
+        type_name: String,
         expr: Box<Expr>,
     },
     Unary {
@@ -308,6 +315,7 @@ pub enum CastType {
     IntArray,
     StringArray,
     Object,
+    Version,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

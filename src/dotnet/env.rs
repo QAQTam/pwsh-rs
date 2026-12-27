@@ -115,6 +115,23 @@ impl DotNetType for EnvironmentType {
                     .first()
                     .map(|v| v.to_ps_string())
                     .ok_or_else(|| DotNetError::arg("GetEnvironmentVariable requires variable name"))?;
+                if let Some(target_val) = args.get(1) {
+                    let target = target_val.to_ps_string().to_ascii_lowercase();
+                    match target.as_str() {
+                        "process" => {}
+                        "user" | "machine" => {
+                            return Ok(read_registry_env_var(&name, target == "machine")
+                                .map(Value::String)
+                                .unwrap_or(Value::Null));
+                        }
+                        _ => {
+                            return Err(DotNetError::arg(format!(
+                                "Unknown EnvironmentVariableTarget '{}'",
+                                target_val.to_ps_string()
+                            )));
+                        }
+                    }
+                }
                 Ok(ctx
                     .env_map
                     .get(&name.to_ascii_uppercase())
@@ -233,6 +250,8 @@ impl DotNetType for ConsoleType {
             "isoutputredirected" => Ok(Value::Bool(!std::io::stdout().is_terminal())),
             "isinputredirected" => Ok(Value::Bool(!std::io::stdin().is_terminal())),
             "iserrorredirected" => Ok(Value::Bool(!std::io::stderr().is_terminal())),
+            "error" => Ok(super::wrap_obj(ConsoleWriterObj { is_err: true })),
+            "out" => Ok(super::wrap_obj(ConsoleWriterObj { is_err: false })),
             "title" => Ok(Value::String(String::new())),
             _ => Err(DotNetError::UnknownMember {
                 type_name: self.full_name().into(),
@@ -306,4 +325,137 @@ impl DotNetType for ConsoleType {
             }),
         }
     }
+}
+
+#[derive(Debug)]
+struct ConsoleWriterObj {
+    is_err: bool,
+}
+
+impl super::DotNetObject for ConsoleWriterObj {
+    fn type_name(&self) -> &'static str {
+        "System.IO.TextWriter"
+    }
+
+    fn to_ps_string(&self) -> String {
+        if self.is_err {
+            "System.IO.TextWriter+SyncTextWriter(stderr)".into()
+        } else {
+            "System.IO.TextWriter+SyncTextWriter(stdout)".into()
+        }
+    }
+
+    fn invoke(&mut self, method: &str, args: &[Value]) -> Result<super::InvokeResult, DotNetError> {
+        use std::io::Write;
+        let format_args = |args: &[Value]| -> String {
+            match args {
+                [] => String::new(),
+                [single] => single.to_ps_string(),
+                [fmt, rest @ ..] => crate::methods::format_ps_string(&fmt.to_ps_string(), rest)
+                    .unwrap_or_else(|_| fmt.to_ps_string()),
+            }
+        };
+        match method.to_ascii_lowercase().as_str() {
+            "writeline" => {
+                let text = format_args(args);
+                if self.is_err {
+                    let _ = writeln!(std::io::stderr(), "{}", text);
+                    let _ = std::io::stderr().flush();
+                } else {
+                    let _ = writeln!(std::io::stdout(), "{}", text);
+                    let _ = std::io::stdout().flush();
+                }
+                Ok(super::InvokeResult::Value(Value::Null))
+            }
+            "write" => {
+                let text = format_args(args);
+                if self.is_err {
+                    let _ = write!(std::io::stderr(), "{}", text);
+                    let _ = std::io::stderr().flush();
+                } else {
+                    let _ = write!(std::io::stdout(), "{}", text);
+                    let _ = std::io::stdout().flush();
+                }
+                Ok(super::InvokeResult::Value(Value::Null))
+            }
+            "flush" => {
+                if self.is_err {
+                    let _ = std::io::stderr().flush();
+                } else {
+                    let _ = std::io::stdout().flush();
+                }
+                Ok(super::InvokeResult::Value(Value::Null))
+            }
+            "tostring" => Ok(super::InvokeResult::Value(Value::String(self.to_ps_string()))),
+            _ => Err(DotNetError::UnknownMember {
+                type_name: self.type_name().into(),
+                member: format!("{}()", method),
+            }),
+        }
+    }
+}
+
+#[cfg(windows)]
+fn read_registry_env_var(name: &str, machine: bool) -> Option<String> {
+    use windows_sys::Win32::System::Registry::{
+        HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, REG_EXPAND_SZ, REG_SZ,
+        RegCloseKey, RegOpenKeyExW, RegQueryValueExW,
+    };
+
+    let (root, subkey): (HKEY, &str) = if machine {
+        (
+            HKEY_LOCAL_MACHINE,
+            r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment",
+        )
+    } else {
+        (HKEY_CURRENT_USER, "Environment")
+    };
+
+    let subkey_w: Vec<u16> = subkey.encode_utf16().chain(std::iter::once(0)).collect();
+    let name_w: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+
+    unsafe {
+        let mut hkey: HKEY = std::ptr::null_mut();
+        if RegOpenKeyExW(root, subkey_w.as_ptr(), 0, KEY_READ, &mut hkey) != 0 || hkey.is_null() {
+            return None;
+        }
+        let mut vtype: u32 = 0;
+        let mut size: u32 = 0;
+        let rc = RegQueryValueExW(
+            hkey,
+            name_w.as_ptr(),
+            std::ptr::null_mut(),
+            &mut vtype,
+            std::ptr::null_mut(),
+            &mut size,
+        );
+        if rc != 0 || size == 0 || (vtype != REG_SZ && vtype != REG_EXPAND_SZ) {
+            RegCloseKey(hkey);
+            return None;
+        }
+        let mut buf = vec![0u8; size as usize];
+        let rc2 = RegQueryValueExW(
+            hkey,
+            name_w.as_ptr(),
+            std::ptr::null_mut(),
+            &mut vtype,
+            buf.as_mut_ptr(),
+            &mut size,
+        );
+        RegCloseKey(hkey);
+        if rc2 != 0 {
+            return None;
+        }
+        let u16s: Vec<u16> = buf
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        let end = u16s.iter().position(|&c| c == 0).unwrap_or(u16s.len());
+        Some(String::from_utf16_lossy(&u16s[..end]))
+    }
+}
+
+#[cfg(not(windows))]
+fn read_registry_env_var(_name: &str, _machine: bool) -> Option<String> {
+    None
 }

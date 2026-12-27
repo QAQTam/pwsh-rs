@@ -334,34 +334,7 @@ fn run_get_date(args: &[EvalArg]) -> Result<BuiltinResult, String> {
         return Ok(BuiltinResult::values(vec![Value::String(rendered)]));
     }
 
-    let dow = match dt.weekday() {
-        jiff::civil::Weekday::Sunday => "Sunday",
-        jiff::civil::Weekday::Monday => "Monday",
-        jiff::civil::Weekday::Tuesday => "Tuesday",
-        jiff::civil::Weekday::Wednesday => "Wednesday",
-        jiff::civil::Weekday::Thursday => "Thursday",
-        jiff::civil::Weekday::Friday => "Friday",
-        jiff::civil::Weekday::Saturday => "Saturday",
-    };
-
-    let obj = Value::Object(vec![
-        ("Year".into(), Value::Int(dt.year() as i64)),
-        ("Month".into(), Value::Int(dt.month() as i64)),
-        ("Day".into(), Value::Int(dt.day() as i64)),
-        ("Hour".into(), Value::Int(dt.hour() as i64)),
-        ("Minute".into(), Value::Int(dt.minute() as i64)),
-        ("Second".into(), Value::Int(dt.second() as i64)),
-        (
-            "Millisecond".into(),
-            Value::Int((dt.subsec_nanosecond() / 1_000_000) as i64),
-        ),
-        ("DayOfWeek".into(), Value::String(dow.into())),
-        ("DayOfYear".into(), Value::Int(dt.day_of_year() as i64)),
-        (
-            "DateTime".into(),
-            Value::String(format_dotnet_datetime(&dt, "yyyy-MM-dd HH:mm:ss")),
-        ),
-    ]);
+    let obj = crate::dotnet::datetime::make_datetime_value(dt, as_utc);
     Ok(BuiltinResult::values(vec![obj]))
 }
 

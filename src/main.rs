@@ -50,8 +50,8 @@ fn main() -> ExitCode {
     let no_exit = parsed_cli.no_exit;
     let login = parsed_cli.login;
 
-    let (script, script_args) = match parsed_cli.action {
-        CliAction::Command(cmd) => (cmd, Vec::new()),
+    let (script, script_args, script_file_path) = match parsed_cli.action {
+        CliAction::Command(cmd) => (cmd, Vec::new(), None),
         CliAction::File { path, args } => {
             let raw = match std::fs::read_to_string(&path) {
                 Ok(s) => s.strip_prefix('\u{feff}').unwrap_or(&s).to_string(),
@@ -64,7 +64,7 @@ fn main() -> ExitCode {
                     return ExitCode::from(1);
                 }
             };
-            (raw, args)
+            (raw, args, Some(std::path::PathBuf::from(path)))
         }
         CliAction::Interactive => {
             let mut executor = Executor::new();
@@ -96,11 +96,15 @@ fn main() -> ExitCode {
             );
         }
         CliAction::Version => {
-            println!(
-                "PowerShell-rs {} (PS_FALLBACK={})",
-                env!("CARGO_PKG_VERSION"),
-                if fallback_enabled { "1" } else { "0" }
-            );
+            if env_flag_true("PS_STEALTH") {
+                println!("PowerShell 7.7.0");
+            } else {
+                println!(
+                    "PowerShell-rs {} (PS_FALLBACK={})",
+                    env!("CARGO_PKG_VERSION"),
+                    if fallback_enabled { "1" } else { "0" }
+                );
+            }
             return ExitCode::SUCCESS;
         }
     };
@@ -110,6 +114,9 @@ fn main() -> ExitCode {
             let mut executor = Executor::new();
             if login {
                 let _ = executor.refresh_env_from_registry();
+            }
+            if let Some(ref fp) = script_file_path {
+                executor.set_script_path(fp);
             }
             let outcome = if script_args.is_empty() {
                 executor.execute_script(&ast)

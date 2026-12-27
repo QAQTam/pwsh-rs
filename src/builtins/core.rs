@@ -1,10 +1,12 @@
 use std::collections::HashMap;
+use std::io::Write;
 use std::path::Path;
 
 use crate::coreutils::CoreutilsBridge;
 use crate::i18n;
 use crate::output::render_values_standalone;
 use crate::platform;
+use crate::style;
 use crate::value::{Value, flatten_into_stream};
 
 use super::{
@@ -24,6 +26,61 @@ pub fn preflight(kind: BuiltinKind, raw_args: &[Option<String>]) -> Result<(), S
                         return Err(format!("Write-Output parameter '{}'", a));
                     }
                 }
+            }
+            Ok(())
+        }
+        BuiltinKind::WriteHost => {
+            let mut i = 0;
+            while i < raw_args.len() {
+                if let Some(a) = &raw_args[i] {
+                    if a.starts_with('-') {
+                        if is_param(a, &["-nonewline"]) {
+                            i += 1;
+                            continue;
+                        }
+                        if is_param(
+                            a,
+                            &["-object", "-separator", "-foregroundcolor", "-backgroundcolor"],
+                        ) {
+                            i += 2;
+                            continue;
+                        }
+                        if a.len() > 1 && a.chars().nth(1).is_some_and(|c| c.is_ascii_alphabetic()) {
+                            return Err(format!("Write-Host parameter '{}'", a));
+                        }
+                    }
+                }
+                i += 1;
+            }
+            Ok(())
+        }
+        BuiltinKind::WriteWarning
+        | BuiltinKind::WriteError
+        | BuiltinKind::WriteVerbose
+        | BuiltinKind::WriteDebug
+        | BuiltinKind::WriteInformation => {
+            let mut i = 0;
+            while i < raw_args.len() {
+                if let Some(a) = &raw_args[i] {
+                    if a.starts_with('-') {
+                        if is_param(
+                            a,
+                            &[
+                                "-message",
+                                "-messagedata",
+                                "-category",
+                                "-errorid",
+                                "-targetobject",
+                                "-recommendedaction",
+                                "-tags",
+                            ],
+                        ) {
+                            i += 2;
+                            continue;
+                        }
+                    }
+                }
+                i += 1;
             }
             Ok(())
         }
@@ -126,6 +183,26 @@ pub fn preflight(kind: BuiltinKind, raw_args: &[Option<String>]) -> Result<(), S
             }
             Ok(())
         }
+        BuiltinKind::SetStrictMode => {
+            let mut i = 0;
+            while i < raw_args.len() {
+                if let Some(a) = &raw_args[i] {
+                    if a.starts_with('-') {
+                        if is_param(a, &["-off"]) {
+                            i += 1;
+                            continue;
+                        }
+                        if is_param(a, &["-version"]) {
+                            i += 2;
+                            continue;
+                        }
+                        return Err(format!("Set-StrictMode parameter '{}'", a));
+                    }
+                }
+                i += 1;
+            }
+            Ok(())
+        }
         _ => unreachable!(),
     }
 }
@@ -136,6 +213,12 @@ pub fn run(
     ctx: &mut BuiltinContext<'_>,
 ) -> Result<BuiltinResult, String> {
     match kind {
+        BuiltinKind::WriteHost => run_write_host(args),
+        BuiltinKind::WriteWarning => run_write_warning(args),
+        BuiltinKind::WriteError => run_write_error(args),
+        BuiltinKind::WriteVerbose | BuiltinKind::WriteDebug | BuiltinKind::WriteInformation => {
+            Ok(BuiltinResult::empty(true))
+        }
         BuiltinKind::OutNull => Ok(BuiltinResult::empty(true)),
         BuiltinKind::WriteOutput => {
             let mut out = Vec::new();
@@ -243,6 +326,7 @@ pub fn run(
         }
         BuiltinKind::GetAlias => run_get_alias(args),
         BuiltinKind::NewGuid => Ok(BuiltinResult::values(vec![Value::String(generate_uuid_v4())])),
+        BuiltinKind::SetStrictMode => Ok(BuiltinResult::empty(true)),
         _ => unreachable!(),
     }
 }
@@ -257,6 +341,137 @@ fn push_eval_arg(arg: &EvalArg, out: &mut Vec<Value>) {
         }
         EvalArg::ScriptBlock(_) => {}
     }
+}
+
+fn run_write_host(args: &[EvalArg]) -> Result<BuiltinResult, String> {
+    let mut no_newline = false;
+    let mut separator = " ".to_string();
+    let mut fg_color: Option<String> = None;
+    let mut bg_color: Option<String> = None;
+    let mut parts: Vec<String> = Vec::new();
+
+    let mut i = 0;
+    while i < args.len() {
+        if let Some(s) = args[i].as_str() {
+            if is_param(&s, &["-nonewline"]) {
+                no_newline = true;
+                i += 1;
+                continue;
+            }
+            if is_param(&s, &["-separator"]) && i + 1 < args.len() {
+                separator = args[i + 1].as_str().unwrap_or_default();
+                i += 2;
+                continue;
+            }
+            if is_param(&s, &["-foregroundcolor"]) && i + 1 < args.len() {
+                fg_color = args[i + 1].as_str();
+                i += 2;
+                continue;
+            }
+            if is_param(&s, &["-backgroundcolor"]) && i + 1 < args.len() {
+                bg_color = args[i + 1].as_str();
+                i += 2;
+                continue;
+            }
+            if is_param(&s, &["-object"]) && i + 1 < args.len() {
+                collect_host_arg(&args[i + 1], &mut parts);
+                i += 2;
+                continue;
+            }
+        }
+        collect_host_arg(&args[i], &mut parts);
+        i += 1;
+    }
+
+    let text = parts.join(&separator);
+    let color_on = style::stdout_color_enabled();
+    let mut sgr_parts: Vec<&str> = Vec::new();
+    if let Some(ref fg) = fg_color {
+        if let Some(code) = style::console_fg_sgr(fg) {
+            sgr_parts.push(code);
+        }
+    }
+    if let Some(ref bg) = bg_color {
+        if let Some(code) = style::console_bg_sgr(bg) {
+            sgr_parts.push(code);
+        }
+    }
+
+    let rendered = if color_on && !sgr_parts.is_empty() {
+        format!("\x1b[{}m{}{}", sgr_parts.join(";"), text, style::RESET)
+    } else {
+        text
+    };
+
+    let mut stdout = std::io::stdout();
+    if no_newline {
+        let _ = stdout.write_all(rendered.as_bytes());
+    } else {
+        let _ = stdout.write_all(rendered.as_bytes());
+        let _ = stdout.write_all(eol().as_bytes());
+    }
+    let _ = stdout.flush();
+    Ok(BuiltinResult::empty(true))
+}
+
+fn collect_host_arg(arg: &EvalArg, out: &mut Vec<String>) {
+    match arg {
+        EvalArg::Value(Value::Array(items)) => {
+            for item in items {
+                out.push(item.to_ps_string());
+            }
+        }
+        EvalArg::Value(v) => out.push(v.to_ps_string()),
+        EvalArg::List(vals) => {
+            for v in vals {
+                out.push(v.to_ps_string());
+            }
+        }
+        EvalArg::ScriptBlock(_) => {}
+    }
+}
+
+fn run_write_warning(args: &[EvalArg]) -> Result<BuiltinResult, String> {
+    let msg = extract_message_arg(args);
+    let line = format!("WARNING: {}", msg);
+    let painted = style::paint(&line, style::WARNING, style::stderr_color_enabled());
+    let mut stderr = std::io::stderr();
+    let _ = stderr.write_all(painted.as_bytes());
+    let _ = stderr.write_all(eol().as_bytes());
+    let _ = stderr.flush();
+    Ok(BuiltinResult::empty(true))
+}
+
+fn run_write_error(args: &[EvalArg]) -> Result<BuiltinResult, String> {
+    let msg = extract_message_arg(args);
+    Ok(BuiltinResult::error(format!("Write-Error: {}{}", msg, eol())))
+}
+
+fn extract_message_arg(args: &[EvalArg]) -> String {
+    let mut parts = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        if let Some(s) = args[i].as_str() {
+            if is_param(&s, &["-message", "-messagedata"]) && i + 1 < args.len() {
+                parts.push(args[i + 1].as_str().unwrap_or_default());
+                i += 2;
+                continue;
+            }
+            if is_param(
+                &s,
+                &["-category", "-errorid", "-targetobject", "-recommendedaction", "-tags"],
+            ) && i + 1 < args.len()
+            {
+                i += 2;
+                continue;
+            }
+        }
+        if let Some(s) = args[i].as_str() {
+            parts.push(s);
+        }
+        i += 1;
+    }
+    parts.join(" ")
 }
 
 pub fn run_refresh_env(
@@ -352,8 +567,13 @@ pub fn run_get_command(
             }
             let canonical = canonical_builtin_name(builtin);
             let is_alias = !name.eq_ignore_ascii_case(canonical);
+            let stealth = env_map.get("PS_STEALTH").is_some_and(|(_, v)| {
+                matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
+            });
             let (cmd_type, source) = if is_alias {
                 ("Alias", format!("{} -> {}", name, canonical))
+            } else if stealth {
+                ("Cmdlet", official_module_name(builtin).to_string())
             } else {
                 ("Cmdlet", "pwsh-rs".to_string())
             };
@@ -399,9 +619,58 @@ fn make_cmd_info(cmd_type: &str, name: &str, source: &str) -> Value {
     ])
 }
 
+fn official_module_name(kind: BuiltinKind) -> &'static str {
+    match kind {
+        BuiltinKind::GetContent
+        | BuiltinKind::SetContent
+        | BuiltinKind::AddContent
+        | BuiltinKind::ClearContent
+        | BuiltinKind::GetLocation
+        | BuiltinKind::SetLocation
+        | BuiltinKind::PushLocation
+        | BuiltinKind::PopLocation
+        | BuiltinKind::TestPath
+        | BuiltinKind::JoinPath
+        | BuiltinKind::SplitPath
+        | BuiltinKind::ResolvePath
+        | BuiltinKind::GetChildItem
+        | BuiltinKind::GetItem
+        | BuiltinKind::NewItem
+        | BuiltinKind::RemoveItem
+        | BuiltinKind::CopyItem
+        | BuiltinKind::MoveItem
+        | BuiltinKind::RenameItem
+        | BuiltinKind::GetProcess
+        | BuiltinKind::StopProcess
+        | BuiltinKind::StartProcess
+        | BuiltinKind::GetClipboard
+        | BuiltinKind::SetClipboard
+        | BuiltinKind::GetItemProperty
+        | BuiltinKind::GetItemPropertyValue
+        | BuiltinKind::GetPSDrive => "Microsoft.PowerShell.Management",
+        BuiltinKind::GetCommand
+        | BuiltinKind::WhereObject
+        | BuiltinKind::ForEachObject
+        | BuiltinKind::SetStrictMode => "Microsoft.PowerShell.Core",
+        BuiltinKind::GetCimInstance => "CimCmdlets",
+        BuiltinKind::CompressArchive | BuiltinKind::ExpandArchive => {
+            "Microsoft.PowerShell.Archive"
+        }
+        BuiltinKind::GetNetTcpConnection | BuiltinKind::TestNetConnection => "NetTCPIP",
+        BuiltinKind::ResolveDnsName => "DnsClient",
+        _ => "Microsoft.PowerShell.Utility",
+    }
+}
+
 fn canonical_builtin_name(kind: BuiltinKind) -> &'static str {
     match kind {
         BuiltinKind::WriteOutput => "Write-Output",
+        BuiltinKind::WriteHost => "Write-Host",
+        BuiltinKind::WriteWarning => "Write-Warning",
+        BuiltinKind::WriteError => "Write-Error",
+        BuiltinKind::WriteVerbose => "Write-Verbose",
+        BuiltinKind::WriteDebug => "Write-Debug",
+        BuiltinKind::WriteInformation => "Write-Information",
         BuiltinKind::OutNull => "Out-Null",
         BuiltinKind::OutString => "Out-String",
         BuiltinKind::JoinString => "Join-String",
@@ -414,6 +683,7 @@ fn canonical_builtin_name(kind: BuiltinKind) -> &'static str {
         BuiltinKind::SetContent => "Set-Content",
         BuiltinKind::AddContent => "Add-Content",
         BuiltinKind::ClearContent => "Clear-Content",
+        BuiltinKind::OutFile => "Out-File",
         BuiltinKind::GetLocation => "Get-Location",
         BuiltinKind::SetLocation => "Set-Location",
         BuiltinKind::PushLocation => "Push-Location",
@@ -445,6 +715,33 @@ fn canonical_builtin_name(kind: BuiltinKind) -> &'static str {
         BuiltinKind::ConvertToCsv => "ConvertTo-Csv",
         BuiltinKind::GroupObject => "Group-Object",
         BuiltinKind::TeeObject => "Tee-Object",
+        BuiltinKind::GetProcess => "Get-Process",
+        BuiltinKind::StopProcess => "Stop-Process",
+        BuiltinKind::GetNetTcpConnection => "Get-NetTCPConnection",
+        BuiltinKind::StartProcess => "Start-Process",
+        BuiltinKind::InvokeRestMethod => "Invoke-RestMethod",
+        BuiltinKind::InvokeWebRequest => "Invoke-WebRequest",
+        BuiltinKind::GetClipboard => "Get-Clipboard",
+        BuiltinKind::SetClipboard => "Set-Clipboard",
+        BuiltinKind::CompressArchive => "Compress-Archive",
+        BuiltinKind::ExpandArchive => "Expand-Archive",
+        BuiltinKind::FormatTable => "Format-Table",
+        BuiltinKind::FormatList => "Format-List",
+        BuiltinKind::GetMember => "Get-Member",
+        BuiltinKind::CompareObject => "Compare-Object",
+        BuiltinKind::GetUnique => "Get-Unique",
+        BuiltinKind::GetVariable => "Get-Variable",
+        BuiltinKind::SetVariable => "Set-Variable",
+        BuiltinKind::RemoveVariable => "Remove-Variable",
+        BuiltinKind::ClearVariable => "Clear-Variable",
+        BuiltinKind::NewObject => "New-Object",
+        BuiltinKind::TestNetConnection => "Test-NetConnection",
+        BuiltinKind::ResolveDnsName => "Resolve-DnsName",
+        BuiltinKind::GetItemProperty => "Get-ItemProperty",
+        BuiltinKind::GetItemPropertyValue => "Get-ItemPropertyValue",
+        BuiltinKind::SetStrictMode => "Set-StrictMode",
+        BuiltinKind::GetPSDrive => "Get-PSDrive",
+        BuiltinKind::GetCimInstance => "Get-CimInstance",
     }
 }
 
@@ -486,21 +783,36 @@ fn run_get_alias(args: &[EvalArg]) -> Result<BuiltinResult, String> {
         ("cd", "Set-Location"),
         ("chdir", "Set-Location"),
         ("clc", "Clear-Content"),
+        ("clv", "Clear-Variable"),
+        ("compare", "Compare-Object"),
         ("copy", "Copy-Item"),
         ("cp", "Copy-Item"),
         ("cpi", "Copy-Item"),
         ("del", "Remove-Item"),
+        ("diff", "Compare-Object"),
         ("dir", "Get-ChildItem"),
         ("echo", "Write-Output"),
         ("erase", "Remove-Item"),
+        ("fl", "Format-List"),
         ("foreach", "ForEach-Object"),
+        ("ft", "Format-Table"),
         ("gal", "Get-Alias"),
         ("gc", "Get-Content"),
+        ("gcb", "Get-Clipboard"),
         ("gci", "Get-ChildItem"),
         ("gcm", "Get-Command"),
         ("gi", "Get-Item"),
         ("gl", "Get-Location"),
+        ("gm", "Get-Member"),
+        ("gp", "Get-ItemProperty"),
+        ("gps", "Get-Process"),
+        ("gpv", "Get-ItemPropertyValue"),
         ("group", "Group-Object"),
+        ("gu", "Get-Unique"),
+        ("gv", "Get-Variable"),
+        ("irm", "Invoke-RestMethod"),
+        ("iwr", "Invoke-WebRequest"),
+        ("kill", "Stop-Process"),
         ("ls", "Get-ChildItem"),
         ("md", "New-Item"),
         ("measure", "Measure-Object"),
@@ -510,6 +822,7 @@ fn run_get_alias(args: &[EvalArg]) -> Result<BuiltinResult, String> {
         ("mv", "Move-Item"),
         ("ni", "New-Item"),
         ("popd", "Pop-Location"),
+        ("ps", "Get-Process"),
         ("pushd", "Push-Location"),
         ("pwd", "Get-Location"),
         ("rd", "Remove-Item"),
@@ -518,14 +831,21 @@ fn run_get_alias(args: &[EvalArg]) -> Result<BuiltinResult, String> {
         ("rm", "Remove-Item"),
         ("rmdir", "Remove-Item"),
         ("rni", "Rename-Item"),
+        ("rv", "Remove-Variable"),
         ("rvpa", "Resolve-Path"),
+        ("saps", "Start-Process"),
         ("sc", "Set-Content"),
+        ("scb", "Set-Clipboard"),
         ("select", "Select-Object"),
         ("sl", "Set-Location"),
         ("sleep", "Start-Sleep"),
         ("sls", "Select-String"),
         ("sort", "Sort-Object"),
+        ("spps", "Stop-Process"),
+        ("start", "Start-Process"),
+        ("sv", "Set-Variable"),
         ("tee", "Tee-Object"),
+        ("tnc", "Test-NetConnection"),
         ("type", "Get-Content"),
         ("where", "Where-Object"),
         ("write", "Write-Output"),

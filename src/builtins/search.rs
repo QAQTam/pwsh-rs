@@ -7,8 +7,8 @@ use crate::i18n;
 use crate::value::{MatchInfo, Value};
 
 use super::{
-    BuiltinContext, BuiltinResult, EvalArg, eol, flatten_eval_strings, input_to_lines, is_param,
-    resolve_path, wildcard_match,
+    BuiltinContext, BuiltinResult, EvalArg, eol, input_to_lines, is_param, resolve_path,
+    wildcard_match,
 };
 
 pub fn preflight(raw_args: &[Option<String>]) -> Result<(), String> {
@@ -29,7 +29,7 @@ pub fn preflight(raw_args: &[Option<String>]) -> Result<(), String> {
                     i += 1;
                     continue;
                 }
-                if is_param(a, &["-pattern", "-path", "-literalpath"]) {
+                if is_param(a, &["-pattern", "-path", "-literalpath", "-context"]) {
                     i += 2;
                     continue;
                 }
@@ -43,57 +43,92 @@ pub fn preflight(raw_args: &[Option<String>]) -> Result<(), String> {
 
 pub fn run(eval_args: &[EvalArg], ctx: &mut BuiltinContext<'_>) -> Result<BuiltinResult, String> {
     let eol = eol();
-    let args = flatten_eval_strings(eval_args)?;
 
     let mut pattern: Option<String> = None;
-    let mut path_arg: Option<String> = None;
+    let mut path_args: Vec<String> = Vec::new();
     let mut literal_path = false;
     let mut case_sensitive = false;
     let mut simple_match = false;
     let mut list_only = false;
     let mut quiet = false;
     let mut not_match = false;
+    let mut context: Option<(usize, usize)> = None;
 
     let mut i = 0;
-    while i < args.len() {
-        let a = &args[i];
-        if is_param(a, &["-casesensitive"]) {
-            case_sensitive = true;
-            i += 1;
-        } else if is_param(a, &["-simplematch"]) {
-            simple_match = true;
-            i += 1;
-        } else if is_param(a, &["-list"]) {
-            list_only = true;
-            i += 1;
-        } else if is_param(a, &["-quiet"]) {
-            quiet = true;
-            i += 1;
-        } else if is_param(a, &["-notmatch"]) {
-            not_match = true;
-            i += 1;
-        } else if is_param(a, &["-pattern"]) && i + 1 < args.len() {
-            pattern = Some(args[i + 1].clone());
-            i += 2;
-        } else if is_param(a, &["-path"]) && i + 1 < args.len() {
-            path_arg = Some(args[i + 1].clone());
-            i += 2;
-        } else if is_param(a, &["-literalpath"]) && i + 1 < args.len() {
-            path_arg = Some(args[i + 1].clone());
-            literal_path = true;
-            i += 2;
-        } else if !a.starts_with('-') {
-            if pattern.is_none() {
-                pattern = Some(a.clone());
-            } else if path_arg.is_none() {
-                path_arg = Some(a.clone());
-            } else {
-                return Err("Select-String too many positional args".into());
+    while i < eval_args.len() {
+        if let Some(a) = eval_args[i].as_str() {
+            if is_param(&a, &["-casesensitive"]) {
+                case_sensitive = true;
+                i += 1;
+                continue;
             }
-            i += 1;
-        } else {
-            return Err(format!("Select-String unsupported arg '{}'", a));
+            if is_param(&a, &["-simplematch"]) {
+                simple_match = true;
+                i += 1;
+                continue;
+            }
+            if is_param(&a, &["-list"]) {
+                list_only = true;
+                i += 1;
+                continue;
+            }
+            if is_param(&a, &["-quiet"]) {
+                quiet = true;
+                i += 1;
+                continue;
+            }
+            if is_param(&a, &["-notmatch"]) {
+                not_match = true;
+                i += 1;
+                continue;
+            }
+            if is_param(&a, &["-pattern"]) && i + 1 < eval_args.len() {
+                pattern = eval_args[i + 1].as_str();
+                i += 2;
+                continue;
+            }
+            if is_param(&a, &["-path"]) && i + 1 < eval_args.len() {
+                if let Some(list) = eval_args[i + 1].as_str_list() {
+                    path_args.extend(list);
+                }
+                i += 2;
+                continue;
+            }
+            if is_param(&a, &["-literalpath"]) && i + 1 < eval_args.len() {
+                if let Some(list) = eval_args[i + 1].as_str_list() {
+                    path_args.extend(list);
+                }
+                literal_path = true;
+                i += 2;
+                continue;
+            }
+            if is_param(&a, &["-context"]) && i + 1 < eval_args.len() {
+                let nums = eval_args[i + 1]
+                    .as_str_list()
+                    .ok_or("Select-String invalid -Context")?;
+                let parsed: Result<Vec<usize>, _> =
+                    nums.iter().map(|s| s.trim().parse::<usize>()).collect();
+                let parsed = parsed.map_err(|_| "Select-String invalid -Context number")?;
+                context = match parsed.as_slice() {
+                    [both] => Some((*both, *both)),
+                    [pre, post, ..] => Some((*pre, *post)),
+                    [] => return Err("Select-String missing -Context value".into()),
+                };
+                i += 2;
+                continue;
+            }
+            if a.starts_with('-') {
+                return Err(format!("Select-String unsupported arg '{}'", a));
+            }
         }
+        if pattern.is_none() {
+            pattern = eval_args[i].as_str();
+        } else if let Some(list) = eval_args[i].as_str_list() {
+            path_args.extend(list);
+        } else {
+            return Err("Select-String unsupported positional argument".into());
+        }
+        i += 1;
     }
 
     let Some(pat) = pattern else {
@@ -122,17 +157,34 @@ pub fn run(eval_args: &[EvalArg], ctx: &mut BuiltinContext<'_>) -> Result<Builti
         if not_match { !raw_hit } else { raw_hit }
     };
 
+    let build_match = |path: Option<String>, lines: &[String], idx: usize| -> Value {
+        let (has_context, pre_context, post_context) = match context {
+            Some((pre, post)) => {
+                let pre_start = idx.saturating_sub(pre);
+                let pre_vec = lines[pre_start..idx].to_vec();
+                let post_end = (idx + 1 + post).min(lines.len());
+                let post_vec = lines[idx + 1..post_end].to_vec();
+                (true, pre_vec, post_vec)
+            }
+            None => (false, Vec::new(), Vec::new()),
+        };
+        Value::MatchInfo(MatchInfo {
+            path,
+            line_number: idx + 1,
+            line: lines[idx].clone(),
+            pre_context,
+            post_context,
+            has_context,
+        })
+    };
+
     // Mode 1: Pipe input when no -Path was provided
-    if path_arg.is_none() {
+    if path_args.is_empty() {
         let lines = input_to_lines(ctx.input);
         let mut hits = Vec::new();
-        for (idx, line) in lines.into_iter().enumerate() {
-            if matches_line(&line) {
-                hits.push(Value::MatchInfo(MatchInfo {
-                    path: None,
-                    line_number: idx + 1,
-                    line,
-                }));
+        for idx in 0..lines.len() {
+            if matches_line(&lines[idx]) {
+                hits.push(build_match(None, &lines, idx));
                 if list_only || quiet {
                     break;
                 }
@@ -145,15 +197,18 @@ pub fn run(eval_args: &[EvalArg], ctx: &mut BuiltinContext<'_>) -> Result<Builti
         return Ok(BuiltinResult::values(hits));
     }
 
-    // Mode 2: File path
-    let raw_path = path_arg.unwrap();
-    let files = expand_target_files(ctx.cwd, &raw_path, literal_path)?;
-    if files.is_empty() {
-        let full = resolve_path(ctx.cwd, &raw_path);
-        return Ok(BuiltinResult::error(format!(
-            "{}{eol}",
-            i18n::err_path_not_found("Select-String", &full)
-        )));
+    // Mode 2: File path(s)
+    let mut files = Vec::new();
+    for raw_path in &path_args {
+        let expanded = expand_target_files(ctx.cwd, raw_path, literal_path)?;
+        if expanded.is_empty() {
+            let full = resolve_path(ctx.cwd, raw_path);
+            return Ok(BuiltinResult::error(format!(
+                "{}{eol}",
+                i18n::err_path_not_found("Select-String", &full)
+            )));
+        }
+        files.extend(expanded);
     }
 
     let mut hits: Vec<Value> = Vec::new();
@@ -168,13 +223,10 @@ pub fn run(eval_args: &[EvalArg], ctx: &mut BuiltinContext<'_>) -> Result<Builti
             }
         };
 
-        for (idx, line) in content.lines().enumerate() {
-            if matches_line(line) {
-                hits.push(Value::MatchInfo(MatchInfo {
-                    path: Some(display_path.clone()),
-                    line_number: idx + 1,
-                    line: line.to_string(),
-                }));
+        let lines: Vec<String> = content.lines().map(String::from).collect();
+        for idx in 0..lines.len() {
+            if matches_line(&lines[idx]) {
+                hits.push(build_match(Some(display_path.clone()), &lines, idx));
                 if list_only || quiet {
                     break;
                 }

@@ -7,7 +7,7 @@ use crate::value::{FsEntry, Value, make_fs_entry};
 
 use super::{
     BuiltinContext, BuiltinKind, BuiltinResult, EvalArg, eol, flatten_eval_strings, is_param,
-    resolve_path, strip_verbatim_prefix, wildcard_match,
+    resolve_flag, resolve_path, strip_verbatim_prefix, wildcard_match,
 };
 
 pub fn preflight(
@@ -134,19 +134,33 @@ pub fn preflight(
             Ok(())
         }
         BuiltinKind::GetChildItem => {
+            const GCI_ALL: &[&str] = &[
+                "-name",
+                "-recurse",
+                "-file",
+                "-directory",
+                "-force",
+                "-path",
+                "-literalpath",
+                "-filter",
+                "-include",
+                "-exclude",
+                "-depth",
+                "-erroraction",
+                "-ea",
+            ];
             let mut i = 0;
             while i < args.len() {
                 let a = &args[i];
                 if a.starts_with('-') {
-                    if is_param(a, &["-name", "-recurse", "-file", "-directory", "-force"]) {
-                        i += 1;
-                    } else if is_param(
-                        a,
-                        &["-path", "-literalpath", "-filter", "-depth", "-erroraction", "-ea"],
-                    ) {
-                        i += 2;
-                    } else {
-                        return Err(format!("Get-ChildItem parameter '{}'", a));
+                    match resolve_flag(a, GCI_ALL) {
+                        Some("-name" | "-recurse" | "-file" | "-directory" | "-force") => {
+                            i += 1;
+                        }
+                        Some(_) => {
+                            i += 2;
+                        }
+                        None => return Err(format!("Get-ChildItem parameter '{}'", a)),
                     }
                 } else {
                     i += 1;
@@ -287,7 +301,7 @@ pub fn run(
         BuiltinKind::JoinPath => run_join_path(eval_args),
         BuiltinKind::SplitPath => run_split_path(&args),
         BuiltinKind::ResolvePath => run_resolve_path(&args, ctx.cwd),
-        BuiltinKind::GetChildItem => run_get_child_item(&args, ctx.cwd),
+        BuiltinKind::GetChildItem => run_get_child_item(eval_args, ctx.cwd),
         BuiltinKind::GetItem => run_get_item(&args, ctx.cwd),
         BuiltinKind::NewItem => run_new_item(invoker_name, &args, ctx.cwd),
         BuiltinKind::RemoveItem => run_remove_item(&args, ctx.cwd),
@@ -675,11 +689,13 @@ fn run_get_item(args: &[String], cwd: &Path) -> Result<BuiltinResult, String> {
     Ok(BuiltinResult::values(out))
 }
 
-fn run_get_child_item(args: &[String], cwd: &Path) -> Result<BuiltinResult, String> {
+fn run_get_child_item(eval_args: &[EvalArg], cwd: &Path) -> Result<BuiltinResult, String> {
     let eol = eol();
 
     let mut path_arg: Option<String> = None;
     let mut filter: Option<String> = None;
+    let mut includes: Vec<String> = Vec::new();
+    let mut excludes: Vec<String> = Vec::new();
     let mut name_only = false;
     let mut recurse = false;
     let mut files_only = false;
@@ -688,46 +704,106 @@ fn run_get_child_item(args: &[String], cwd: &Path) -> Result<BuiltinResult, Stri
     let mut max_depth: Option<usize> = None;
     let mut ea_mode = String::new();
 
+    const GCI_ALL: &[&str] = &[
+        "-name",
+        "-recurse",
+        "-file",
+        "-directory",
+        "-force",
+        "-path",
+        "-literalpath",
+        "-filter",
+        "-include",
+        "-exclude",
+        "-depth",
+        "-erroraction",
+        "-ea",
+    ];
     let mut i = 0;
-    while i < args.len() {
-        let a = &args[i];
-        if is_param(a, &["-name"]) {
-            name_only = true;
-            i += 1;
-        } else if is_param(a, &["-recurse"]) {
-            recurse = true;
-            i += 1;
-        } else if is_param(a, &["-file"]) {
-            files_only = true;
-            i += 1;
-        } else if is_param(a, &["-directory"]) {
-            dirs_only = true;
-            i += 1;
-        } else if is_param(a, &["-force"]) {
-            force = true;
-            i += 1;
-        } else if is_param(a, &["-path", "-literalpath"]) && i + 1 < args.len() {
-            path_arg = Some(args[i + 1].clone());
-            i += 2;
-        } else if is_param(a, &["-filter"]) && i + 1 < args.len() {
-            filter = Some(args[i + 1].clone());
-            i += 2;
-        } else if is_param(a, &["-depth"]) && i + 1 < args.len() {
-            let d = args[i + 1]
-                .parse::<usize>()
-                .map_err(|_| format!("invalid -Depth '{}'", args[i + 1]))?;
-            max_depth = Some(d);
-            recurse = true;
-            i += 2;
-        } else if is_param(a, &["-erroraction", "-ea"]) && i + 1 < args.len() {
-            ea_mode = args[i + 1].to_ascii_lowercase();
-            i += 2;
-        } else if !a.starts_with('-') && path_arg.is_none() {
-            path_arg = Some(a.clone());
-            i += 1;
-        } else {
+    while i < eval_args.len() {
+        if let Some(a) = eval_args[i].as_str() {
+            if a.starts_with('-') {
+                if let Some(flag) = resolve_flag(&a, GCI_ALL) {
+                    match flag {
+                        "-name" => {
+                            name_only = true;
+                            i += 1;
+                            continue;
+                        }
+                        "-recurse" => {
+                            recurse = true;
+                            i += 1;
+                            continue;
+                        }
+                        "-file" => {
+                            files_only = true;
+                            i += 1;
+                            continue;
+                        }
+                        "-directory" => {
+                            dirs_only = true;
+                            i += 1;
+                            continue;
+                        }
+                        "-force" => {
+                            force = true;
+                            i += 1;
+                            continue;
+                        }
+                        "-path" | "-literalpath" if i + 1 < eval_args.len() => {
+                            path_arg = eval_args[i + 1].as_str();
+                            i += 2;
+                            continue;
+                        }
+                        "-filter" if i + 1 < eval_args.len() => {
+                            filter = eval_args[i + 1].as_str();
+                            i += 2;
+                            continue;
+                        }
+                        "-include" if i + 1 < eval_args.len() => {
+                            if let Some(list) = eval_args[i + 1].as_str_list() {
+                                includes.extend(list);
+                            }
+                            i += 2;
+                            continue;
+                        }
+                        "-exclude" if i + 1 < eval_args.len() => {
+                            if let Some(list) = eval_args[i + 1].as_str_list() {
+                                excludes.extend(list);
+                            }
+                            i += 2;
+                            continue;
+                        }
+                        "-depth" if i + 1 < eval_args.len() => {
+                            let raw_d = eval_args[i + 1].as_str().unwrap_or_default();
+                            let d = raw_d
+                                .parse::<usize>()
+                                .map_err(|_| format!("invalid -Depth '{}'", raw_d))?;
+                            max_depth = Some(d);
+                            recurse = true;
+                            i += 2;
+                            continue;
+                        }
+                        "-erroraction" | "-ea" if i + 1 < eval_args.len() => {
+                            ea_mode = eval_args[i + 1]
+                                .as_str()
+                                .unwrap_or_default()
+                                .to_ascii_lowercase();
+                            i += 2;
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if !a.starts_with('-') && path_arg.is_none() {
+                path_arg = Some(a);
+                i += 1;
+                continue;
+            }
             return Err(format!("Get-ChildItem unsupported arg '{}'", a));
         }
+        return Err("Get-ChildItem unsupported argument".into());
     }
 
     if let Some(ref p) = path_arg {
@@ -755,7 +831,7 @@ fn run_get_child_item(args: &[String], cwd: &Path) -> Result<BuiltinResult, Stri
 
     if root.is_file() {
         if let Some(entry) = make_fs_entry(&root, root.parent().unwrap_or(&root)) {
-            if !dirs_only {
+            if !dirs_only && matches_gci_filters(&entry.file_name, filter.as_deref(), &includes, &excludes) {
                 collected.push(entry);
             }
         }
@@ -770,6 +846,8 @@ fn run_get_child_item(args: &[String], cwd: &Path) -> Result<BuiltinResult, Stri
             files_only,
             dirs_only,
             filter.as_deref(),
+            &includes,
+            &excludes,
             &mut collected,
         );
     }
@@ -786,6 +864,26 @@ fn run_get_child_item(args: &[String], cwd: &Path) -> Result<BuiltinResult, Stri
     Ok(BuiltinResult::values(vals))
 }
 
+fn matches_gci_filters(
+    name: &str,
+    filter: Option<&str>,
+    includes: &[String],
+    excludes: &[String],
+) -> bool {
+    if let Some(f) = filter {
+        if !wildcard_match(f, name) {
+            return false;
+        }
+    }
+    if !includes.is_empty() && !includes.iter().any(|p| wildcard_match(p, name)) {
+        return false;
+    }
+    if !excludes.is_empty() && excludes.iter().any(|p| wildcard_match(p, name)) {
+        return false;
+    }
+    true
+}
+
 #[allow(clippy::too_many_arguments)]
 fn collect_dir_entries(
     root: &Path,
@@ -797,6 +895,8 @@ fn collect_dir_entries(
     files_only: bool,
     dirs_only: bool,
     filter: Option<&str>,
+    includes: &[String],
+    excludes: &[String],
     out: &mut Vec<FsEntry>,
 ) {
     let Ok(rd) = fs::read_dir(dir) else {
@@ -826,15 +926,18 @@ fn collect_dir_entries(
 
     let mut child_dirs = Vec::new();
     for d in dirs {
-        child_dirs.push(d.path.clone());
-        let name_ok = filter.is_none_or(|f| wildcard_match(f, &d.file_name));
+        let excluded_dir = !excludes.is_empty() && excludes.iter().any(|p| wildcard_match(p, &d.file_name));
+        if !excluded_dir {
+            child_dirs.push(d.path.clone());
+        }
+        let name_ok = matches_gci_filters(&d.file_name, filter, includes, excludes);
         if !files_only && name_ok {
             out.push(d);
         }
     }
 
     for f in files {
-        let name_ok = filter.is_none_or(|pat| wildcard_match(pat, &f.file_name));
+        let name_ok = matches_gci_filters(&f.file_name, filter, includes, excludes);
         if !dirs_only && name_ok {
             out.push(f);
         }
@@ -852,6 +955,8 @@ fn collect_dir_entries(
                 files_only,
                 dirs_only,
                 filter,
+                includes,
+                excludes,
                 out,
             );
         }

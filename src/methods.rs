@@ -145,6 +145,10 @@ pub fn invoke_method(target: &Value, method: &str, args: &[Value]) -> Result<Val
             _ => Err(format!("method invocation '.{}()'", method)),
         },
         Value::String(s) => invoke_string_method(s, &lower, method, args),
+        Value::RawBytes(b) => {
+            let s = String::from_utf8_lossy(b);
+            invoke_string_method(&s, &lower, method, args)
+        }
         _ => Err(format!("method invocation '.{}()'", method)),
     }
 }

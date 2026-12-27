@@ -112,7 +112,7 @@ impl OutDefaultFormatter {
                     out.extend_from_slice(eol.as_bytes());
                     self.active = ActiveGroup::MatchLines;
                 }
-                if self.color {
+                if self.color && !m.has_context {
                     if let Some(ref p) = m.path {
                         let line = format!(
                             "{}:{}:{}",
@@ -136,19 +136,21 @@ impl OutDefaultFormatter {
                 if entries.is_empty() {
                     return;
                 }
-                if entries.len() >= 5 {
+                let projected = project_known_table_view(entries);
+                let display_entries = projected.as_deref().unwrap_or(entries);
+                if projected.is_none() && display_entries.len() >= 5 {
                     self.finish(out);
-                    render_object_list(entries, self.color, out);
+                    render_object_list(display_entries, self.color, out);
                     return;
                 }
-                let keys: Vec<String> = entries.iter().map(|(k, _)| k.clone()).collect();
+                let keys: Vec<String> = display_entries.iter().map(|(k, _)| k.clone()).collect();
                 let same_schema =
                     matches!(&self.active, ActiveGroup::ObjectTable(prev) if *prev == keys);
                 if !same_schema {
                     self.finish(out);
                     self.active = ActiveGroup::ObjectTable(keys);
                 }
-                self.pending_objects.push(entries.clone());
+                self.pending_objects.push(display_entries.to_vec());
             }
         }
     }
@@ -333,4 +335,77 @@ fn render_object_table(
     }
 
     out.extend_from_slice(eol.as_bytes());
+}
+
+/// Provide PowerShell-like compact default table views for well-known multi-column
+/// system objects (`Get-Process`, `Get-NetTCPConnection`, `Start-Process -PassThru`)
+/// while preserving all raw properties on the underlying `Value::Object` for pipelines.
+fn project_known_table_view(entries: &[(String, Value)]) -> Option<Vec<(String, Value)>> {
+    let get = |name: &str| -> Option<&Value> {
+        entries
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v)
+    };
+
+    // Get-Process record
+    if entries.len() == 9
+        && get("Id").is_some()
+        && get("ProcessName").is_some()
+        && get("WS").is_some()
+        && get("CPU").is_some()
+        && get("ParentId").is_some()
+    {
+        let id = get("Id").cloned().unwrap_or(Value::Null);
+        let ws_bytes = get("WS").and_then(|v| v.to_f64()).unwrap_or(0.0);
+        let ws_mb = ((ws_bytes / (1024.0 * 1024.0)) * 10.0).round() / 10.0;
+        let cpu = get("CPU").cloned().unwrap_or(Value::Float(0.0));
+        let threads = get("Threads").cloned().unwrap_or(Value::Int(0));
+        let name = get("ProcessName").cloned().unwrap_or(Value::Null);
+        return Some(vec![
+            ("Id".into(), id),
+            ("Threads".into(), threads),
+            ("WS(MB)".into(), Value::Float(ws_mb)),
+            ("CPU(s)".into(), cpu),
+            ("ProcessName".into(), name),
+        ]);
+    }
+
+    // Get-NetTCPConnection record
+    if entries.len() == 6
+        && get("LocalAddress").is_some()
+        && get("LocalPort").is_some()
+        && get("RemoteAddress").is_some()
+        && get("RemotePort").is_some()
+        && get("State").is_some()
+        && get("OwningProcess").is_some()
+    {
+        return Some(entries.to_vec());
+    }
+
+    // Start-Process -PassThru record
+    if entries.len() == 6
+        && get("Id").is_some()
+        && get("ProcessName").is_some()
+        && get("HasExited").is_some()
+        && get("ExitCode").is_some()
+    {
+        return Some(vec![
+            ("Id".into(), get("Id").cloned().unwrap_or(Value::Null)),
+            (
+                "ProcessName".into(),
+                get("ProcessName").cloned().unwrap_or(Value::Null),
+            ),
+            (
+                "HasExited".into(),
+                get("HasExited").cloned().unwrap_or(Value::Null),
+            ),
+            (
+                "ExitCode".into(),
+                get("ExitCode").cloned().unwrap_or(Value::Null),
+            ),
+        ]);
+    }
+
+    None
 }

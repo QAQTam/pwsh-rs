@@ -211,6 +211,11 @@ pub trait DotNetObject: Send + Sync + fmt::Debug {
         }
     }
 
+    /// Optional ordering comparison against another `Value` (e.g. `System.Version`, `DateTime`).
+    fn ps_compare(&self, _other: &Value) -> Option<std::cmp::Ordering> {
+        None
+    }
+
     /// JSON serialization representation for `ConvertTo-Json`.
     fn to_json_value(&self, _depth: usize) -> serde_json::Value {
         serde_json::Value::String(self.to_ps_string())
@@ -356,6 +361,13 @@ pub fn is_known_dotnet_instance_method(method: &str) -> bool {
             | "negate"
             | "duration"
             | "subtract"
+            // Console TextWriter
+            | "write"
+            | "writeline"
+            // Live Process
+            | "waitforexit"
+            | "kill"
+            | "refresh"
             // Common .NET object methods
             | "equals"
             | "gethashcode"

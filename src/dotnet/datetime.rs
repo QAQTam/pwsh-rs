@@ -14,6 +14,10 @@ pub fn register(reg: &mut DotNetRegistry) {
     reg.register(GuidType);
 }
 
+pub fn make_datetime_value(dt: ZonedDateTime, is_utc: bool) -> Value {
+    wrap_obj(DateTimeObj::from_zdt(dt, is_utc))
+}
+
 // 1 tick = 100 nanoseconds; .NET epoch is 0001-01-01T00:00:00Z
 // Unix epoch (1970-01-01) in .NET ticks = 621_355_968_000_000_000
 const UNIX_EPOCH_TICKS: i64 = 621_355_968_000_000_000;
@@ -100,6 +104,7 @@ impl DotNetObject for DateTimeObj {
             "dayofweek" => Value::String(weekday_name(self.dt.weekday()).into()),
             "dayofyear" => Value::Int(self.dt.day_of_year() as i64),
             "ticks" => Value::Int(self.ticks()),
+            "datetime" => Value::String(self.to_ps_string()),
             "kind" => Value::String(if self.is_utc { "Utc" } else { "Local" }.into()),
             "date" => {
                 let d = self
@@ -182,6 +187,17 @@ impl DotNetObject for DateTimeObj {
             }
         }
         false
+    }
+
+    fn ps_compare(&self, other: &Value) -> Option<std::cmp::Ordering> {
+        if let Value::DotNetObj(o) = other {
+            if let Ok(guard) = o.try_lock() {
+                if guard.type_name() == "System.DateTime" {
+                    return guard.get_prop("Ticks").to_i64().map(|t| self.ticks().cmp(&t));
+                }
+            }
+        }
+        None
     }
 }
 
