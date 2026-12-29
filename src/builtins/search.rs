@@ -1,4 +1,5 @@
 use std::fs;
+use std::io::BufRead;
 use std::path::{Path, PathBuf};
 
 use regex::RegexBuilder;
@@ -183,6 +184,47 @@ pub fn run(eval_args: &[EvalArg], ctx: &mut BuiltinContext<'_>) -> Result<Builti
 
     let mut hits: Vec<Value> = Vec::new();
     for (display_path, full_path) in files {
+        if context.is_none() {
+            let file = match fs::File::open(&full_path) {
+                Ok(f) => f,
+                Err(e) => {
+                    return Ok(BuiltinResult::error(format!(
+                        "{}{eol}",
+                        i18n::err_cannot_read_file("Select-String", &full_path, &e)
+                    )));
+                }
+            };
+            let reader = std::io::BufReader::new(file);
+            for (idx, line_res) in reader.lines().enumerate() {
+                let line = match line_res {
+                    Ok(line) => line,
+                    Err(e) => {
+                        return Ok(BuiltinResult::error(format!(
+                            "{}{eol}",
+                            i18n::err_cannot_read_file("Select-String", &full_path, &e)
+                        )));
+                    }
+                };
+                if matches_line(&line) {
+                    hits.push(Value::MatchInfo(MatchInfo {
+                        path: Some(display_path.clone()),
+                        line_number: idx + 1,
+                        line,
+                        pre_context: Vec::new(),
+                        post_context: Vec::new(),
+                        has_context: false,
+                    }));
+                    if list_only || quiet {
+                        break;
+                    }
+                }
+            }
+            if quiet && !hits.is_empty() {
+                break;
+            }
+            continue;
+        }
+
         let content = match fs::read_to_string(&full_path) {
             Ok(c) => c,
             Err(e) => {

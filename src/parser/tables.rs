@@ -47,15 +47,17 @@ pub(super) fn parse_comparison_op(s: &str) -> Option<BinaryOp> {
 
 pub(super) fn resolve_cast_type(name: &str) -> Option<CastType> {
     match name.to_ascii_lowercase().as_str() {
-        "int" | "int32" | "int64" | "long" | "int16" | "short" | "uint16" | "uint32"
-        | "uint64" | "sbyte" | "system.int32" | "system.int64" => Some(CastType::Int),
+        "int" | "int32" | "int64" | "long" | "int16" | "short" | "uint16" | "uint32" | "uint64"
+        | "sbyte" | "system.int32" | "system.int64" => Some(CastType::Int),
         "byte" | "system.byte" => Some(CastType::Byte),
         "double" | "float" | "single" | "decimal" | "system.double" => Some(CastType::Double),
         "string" | "system.string" => Some(CastType::String),
         "bool" | "boolean" | "system.boolean" => Some(CastType::Bool),
         "char" | "system.char" => Some(CastType::Char),
         "void" | "system.void" => Some(CastType::Void),
-        "pscustomobject" | "psobject" | "system.management.automation.pscustomobject"
+        "pscustomobject"
+        | "psobject"
+        | "system.management.automation.pscustomobject"
         | "system.management.automation.psobject" => Some(CastType::PSCustomObject),
         "ordered" => Some(CastType::Ordered),
         "hashtable" | "system.collections.hashtable" => Some(CastType::Hashtable),
@@ -65,8 +67,11 @@ pub(super) fn resolve_cast_type(name: &str) -> Option<CastType> {
         "string[]" | "system.string[]" => Some(CastType::StringArray),
         "bool[]" | "boolean[]" | "system.boolean[]" => Some(CastType::BoolArray),
         "object" | "system.object" => Some(CastType::Object),
-        "version" | "system.version" | "semver"
+        "version"
+        | "system.version"
+        | "semver"
         | "system.management.automation.semanticversion" => Some(CastType::Version),
+        "xml" | "system.xml.xmldocument" => Some(CastType::Xml),
         _ => None,
     }
 }

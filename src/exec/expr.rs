@@ -1,17 +1,15 @@
-use regex::RegexBuilder;
-
 use crate::ast::*;
 use crate::builtins::ScriptBlockRunner;
 use crate::dotnet::{self, DotNetCtx, DotNetError, InvokeResult};
 use crate::methods;
 use crate::value::{Value, ps_equals};
 
+use super::Executor;
 use super::ops::{
     collapse_values, eval_add, eval_comparison_op, eval_mul, eval_sub, make_error_object,
     make_regex_match_object, make_typed_error_object, ps_is_type, ps_regex_split,
     set_object_property,
 };
-use super::Executor;
 
 impl Executor {
     // --- Expression Evaluator ---
@@ -40,9 +38,18 @@ impl Executor {
                     // PowerShell `@($null)` / `@([object[]]$null)` preserves a single `$null` element,
                     // while `@()` stays empty and `@([void]1)` emits nothing!
                     if let Statement::Chain(c) = stmt {
-                        if c.rest.is_empty() && c.first.elements.len() == 1 && c.first.elements[0].redirections.is_empty() {
+                        if c.rest.is_empty()
+                            && c.first.elements.len() == 1
+                            && c.first.elements[0].redirections.is_empty()
+                        {
                             if let ElementKind::Expr(ref e) = c.first.elements[0].kind {
-                                if !matches!(e, Expr::Cast { type_name: CastType::Void, .. }) {
+                                if !matches!(
+                                    e,
+                                    Expr::Cast {
+                                        type_name: CastType::Void,
+                                        ..
+                                    }
+                                ) {
                                     let v = self.eval_expr(e)?;
                                     match v {
                                         Value::Array(items) => vals.extend(items),
@@ -100,11 +107,11 @@ impl Executor {
                 Ok(collapse_values(vals))
             }
             Expr::Hashtable(pairs) => {
-                let mut entries = Vec::with_capacity(pairs.len());
+                let mut ht = crate::value::PsHashtable::with_capacity(pairs.len());
                 for (k, v_expr) in pairs {
-                    entries.push((k.clone(), self.eval_expr(v_expr)?));
+                    ht.insert(k.clone(), self.eval_expr(v_expr)?);
                 }
-                Ok(Value::Hashtable(entries))
+                Ok(Value::Hashtable(ht))
             }
             Expr::ScriptBlock(s) => Ok(Value::ScriptBlock(s.clone())),
             Expr::TypeLiteral(name) => Ok(Value::Type(name.clone())),
@@ -182,10 +189,30 @@ impl Executor {
                 }
             }
             Expr::Member { target, property } => {
+                if property.eq_ignore_ascii_case("length") {
+                    if let Some(len) = self.try_get_cached_utf16_str_len(target) {
+                        return Ok(Value::Int(len));
+                    }
+                }
+                if let Some(t) = self.try_borrow_var(target) {
+                    return Ok(t.get_property(property));
+                }
                 let t = self.eval_expr(target)?;
                 Ok(t.get_property(property))
             }
             Expr::NullMember { target, property } => {
+                if property.eq_ignore_ascii_case("length") {
+                    if let Some(len) = self.try_get_cached_utf16_str_len(target) {
+                        return Ok(Value::Int(len));
+                    }
+                }
+                if let Some(t) = self.try_borrow_var(target) {
+                    return Ok(if t.is_null() {
+                        Value::Null
+                    } else {
+                        t.get_property(property)
+                    });
+                }
                 let t = self.eval_expr(target)?;
                 if t.is_null() {
                     Ok(Value::Null)
@@ -206,11 +233,37 @@ impl Executor {
                 Ok(t.get_property(&prop_name))
             }
             Expr::Index { target, index } => {
+                if matches!(target.as_ref(), Expr::Var(_) | Expr::ScopedVar(_, _))
+                    && Self::is_pure_var_read_expr(index)
+                {
+                    let i = self.eval_expr(index)?;
+                    if let Some(v) = self.try_get_cached_utf16_str_index(target, &i) {
+                        return Ok(v);
+                    }
+                    if let Some(t) = self.try_borrow_var(target) {
+                        return Ok(t.get_index(&i));
+                    }
+                }
                 let t = self.eval_expr(target)?;
                 let i = self.eval_expr(index)?;
                 Ok(t.get_index(&i))
             }
             Expr::NullIndex { target, index } => {
+                if matches!(target.as_ref(), Expr::Var(_) | Expr::ScopedVar(_, _))
+                    && Self::is_pure_var_read_expr(index)
+                {
+                    let i = self.eval_expr(index)?;
+                    if let Some(v) = self.try_get_cached_utf16_str_index(target, &i) {
+                        return Ok(v);
+                    }
+                    if let Some(t) = self.try_borrow_var(target) {
+                        return Ok(if t.is_null() {
+                            Value::Null
+                        } else {
+                            t.get_index(&i)
+                        });
+                    }
+                }
                 let t = self.eval_expr(target)?;
                 if t.is_null() {
                     Ok(Value::Null)
@@ -254,7 +307,13 @@ impl Executor {
                 for a in args {
                     evaled_args.push(self.eval_expr(a)?);
                 }
-                self.invoke_method_on_target(target, t, &method_name, &evaled_args, *null_conditional)
+                self.invoke_method_on_target(
+                    target,
+                    t,
+                    &method_name,
+                    &evaled_args,
+                    *null_conditional,
+                )
             }
             Expr::StaticMember { target, property } => {
                 let type_name = self.resolve_static_target_type(target)?;
@@ -293,7 +352,12 @@ impl Executor {
                     cwd: &self.cwd,
                     env_map: &self.env_map,
                 };
-                match ty.invoke_static(method, &evaled_args, &ctx) {
+                let result = if method.eq_ignore_ascii_case("new") {
+                    ty.construct_named(&type_name, &evaled_args, &ctx)
+                } else {
+                    ty.invoke_static(method, &evaled_args, &ctx)
+                };
+                match result {
                     Ok(v) => Ok(v),
                     Err(e) => self.handle_dotnet_error(e),
                 }
@@ -371,6 +435,21 @@ impl Executor {
                 }
             }
         }
+        // Borrow fast-path for non-mutating built-in methods on plain variables
+        // (avoids cloning large String/Array/Hashtable values on `$h.ContainsKey(...)`, `$s.EndsWith(...)`).
+        if !methods::is_mutating_hashtable_method(method)
+            && !method.eq_ignore_ascii_case("where")
+            && !method.eq_ignore_ascii_case("foreach")
+        {
+            if let Some(val) = self.try_borrow_var(target) {
+                if null_conditional && val.is_null() {
+                    return Ok(Value::Null);
+                }
+                if !matches!(val, Value::DotNetObj(_)) {
+                    return methods::invoke_method(val, method, evaled_args);
+                }
+            }
+        }
         let t = self.eval_expr(target)?;
         if null_conditional && t.is_null() {
             return Ok(Value::Null);
@@ -445,7 +524,9 @@ impl Executor {
                 .invoke(method, evaled_args);
             return match res {
                 Ok(InvokeResult::Value(v)) => Ok(v),
-                Ok(InvokeResult::ReturnSelf) => Ok(Value::DotNetObj(std::sync::Arc::clone(obj_arc))),
+                Ok(InvokeResult::ReturnSelf) => {
+                    Ok(Value::DotNetObj(std::sync::Arc::clone(obj_arc)))
+                }
                 Err(e) => self.handle_dotnet_error(e),
             };
         }
@@ -476,7 +557,12 @@ impl Executor {
         }
     }
 
-    fn eval_binary(&mut self, op: BinaryOp, lhs_expr: &Expr, rhs_expr: &Expr) -> Result<Value, String> {
+    fn eval_binary(
+        &mut self,
+        op: BinaryOp,
+        lhs_expr: &Expr,
+        rhs_expr: &Expr,
+    ) -> Result<Value, String> {
         // Short-circuiting operators
         match op {
             BinaryOp::And => {
@@ -574,9 +660,19 @@ impl Executor {
                 )?))
             }
             BinaryOp::Range => {
-                let is_explicit_char_range =
-                    matches!(lhs_expr, Expr::Cast { type_name: CastType::Char, .. })
-                        || matches!(rhs_expr, Expr::Cast { type_name: CastType::Char, .. });
+                let is_explicit_char_range = matches!(
+                    lhs_expr,
+                    Expr::Cast {
+                        type_name: CastType::Char,
+                        ..
+                    }
+                ) || matches!(
+                    rhs_expr,
+                    Expr::Cast {
+                        type_name: CastType::Char,
+                        ..
+                    }
+                );
                 let to_range_int = |v: &Value| -> Option<i64> {
                     match v {
                         Value::Null => Some(0),
@@ -753,7 +849,11 @@ impl Executor {
                 let mut simple_match = false;
                 let mut explicit_regex = false;
                 let mut explicit_capture = false;
-                for opt in opts_str.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                for opt in opts_str
+                    .split(',')
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                {
                     match opt.to_ascii_lowercase().as_str() {
                         "simplematch" => simple_match = true,
                         "regexmatch" => explicit_regex = true,
@@ -777,12 +877,8 @@ impl Executor {
                 if simple_match {
                     pat = regex::escape(&pat);
                 }
-                let re = RegexBuilder::new(&pat)
-                    .case_insensitive(case_insensitive)
-                    .ignore_whitespace(ignore_ws)
-                    .multi_line(multiline)
-                    .dot_matches_new_line(singleline)
-                    .build()
+                let re = self
+                    .get_or_compile_regex(&pat, case_insensitive, multiline, singleline, ignore_ws)
                     .map_err(|e| format!("invalid -split regex '{}': {}", pat, e))?;
 
                 let inputs = match lhs {
@@ -806,9 +902,8 @@ impl Executor {
                     ),
                     other => (other.to_ps_string(), Value::String(String::new())),
                 };
-                let re = RegexBuilder::new(&pat)
-                    .case_insensitive(!cs)
-                    .build()
+                let re = self
+                    .get_or_compile_regex(&pat, !cs, false, false, false)
                     .map_err(|e| format!("invalid -replace regex '{}': {}", pat, e))?;
 
                 // PowerShell 7 ScriptBlock / MatchEvaluator substitution callback
@@ -859,15 +954,20 @@ impl Executor {
                         items
                             .iter()
                             .map(|v| {
-                                Value::String(
-                                    re.replace_all(&v.to_ps_string(), repl.as_str()).into_owned(),
-                                )
+                                Value::String(crate::dotnet::regex_type::dotnet_replace_all(
+                                    &re,
+                                    &v.to_ps_string(),
+                                    &repl,
+                                ))
                             })
                             .collect(),
                     )),
                     other => Ok(Value::String(
-                        re.replace_all(&other.to_ps_string(), repl.as_str())
-                            .into_owned(),
+                        crate::dotnet::regex_type::dotnet_replace_all(
+                            &re,
+                            &other.to_ps_string(),
+                            &repl,
+                        ),
                     )),
                 }
             }
@@ -876,9 +976,8 @@ impl Executor {
             BinaryOp::As => Ok(self.ps_as_type(&lhs, &rhs)),
             BinaryOp::Match(cs) | BinaryOp::NotMatch(cs) if !matches!(lhs, Value::Array(_)) => {
                 let pat = rhs.to_ps_string();
-                let re = RegexBuilder::new(&pat)
-                    .case_insensitive(!cs)
-                    .build()
+                let re = self
+                    .get_or_compile_regex(&pat, !cs, false, false, false)
                     .map_err(|e| format!("invalid regex '{}': {}", pat, e))?;
                 let text = lhs.to_ps_string();
                 let hit = if let Some(caps) = re.captures(&text) {
@@ -892,6 +991,26 @@ impl Executor {
                 } else {
                     hit
                 }))
+            }
+            BinaryOp::Match(cs) | BinaryOp::NotMatch(cs) => {
+                let pat = rhs.to_ps_string();
+                let re = self
+                    .get_or_compile_regex(&pat, !cs, false, false, false)
+                    .map_err(|e| format!("invalid regex '{}': {}", pat, e))?;
+                let negate = matches!(op, BinaryOp::NotMatch(_));
+                if let Value::Array(items) = lhs {
+                    let mut kept = Vec::new();
+                    for item in items {
+                        let hit = re.is_match(&item.to_ps_string());
+                        if if negate { !hit } else { hit } {
+                            kept.push(item);
+                        }
+                    }
+                    Ok(Value::Array(kept))
+                } else {
+                    let hit = re.is_match(&lhs.to_ps_string());
+                    Ok(Value::Bool(if negate { !hit } else { hit }))
+                }
             }
             BinaryOp::Contains(cs) | BinaryOp::NotContains(cs) => {
                 let hit = match &lhs {
@@ -921,5 +1040,4 @@ impl Executor {
             cmp_op => eval_comparison_op(cmp_op, &lhs, &rhs),
         }
     }
-
 }

@@ -68,8 +68,9 @@ fn unicode_smart_quotes_and_dashes_match_upstream() {
 
 #[test]
 fn stop_parsing_marker_expands_env_and_preserves_quotes() {
-    let (code, stdout, stderr) =
-        run_ps(r#"$env:PWSH_VERBATIM_TEST = '中文值'; Write-Output --% "a | b" %PWSH_VERBATIM_TEST% && Write-Output DONE"#);
+    let (code, stdout, stderr) = run_ps(
+        r#"$env:PWSH_VERBATIM_TEST = '中文值'; Write-Output --% "a | b" %PWSH_VERBATIM_TEST% && Write-Output DONE"#,
+    );
     assert_eq!(code, 0, "stderr: {stderr}");
     let lines: Vec<&str> = stdout.lines().collect();
     assert_eq!(lines, vec![r#""a | b" 中文值"#, "DONE"]);
@@ -84,10 +85,7 @@ fn legacy_batch_path_with_spaces_and_quotes_runs_cleanly() {
     let bat = spaced_dir.join("echo args.cmd");
     fs::write(&bat, "@echo off\r\necho ARG1=%~1\r\necho ARG2=%~2\r\n").unwrap();
 
-    let script = format!(
-        "& '{}' 'hello world' 'second'",
-        bat.to_string_lossy()
-    );
+    let script = format!("& '{}' 'hello world' 'second'", bat.to_string_lossy());
     let (code, stdout, stderr) = run_ps(&script);
     assert_eq!(code, 0, "stderr: {stderr}");
     assert!(stdout.contains("ARG1=hello world"), "stdout: {stdout}");

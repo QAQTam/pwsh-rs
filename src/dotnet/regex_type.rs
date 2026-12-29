@@ -109,6 +109,159 @@ fn compile_regex(pattern: &str, opts: i64) -> Result<Regex, DotNetError> {
         .map_err(|e| DotNetError::arg(format!("Invalid regular expression '{}': {}", pattern, e)))
 }
 
+/// .NET `Regex.Replace` substitution.
+///
+/// Rust `regex` turns a missing `$n` / `$name` into an empty string. .NET keeps the
+/// original token when that group was never defined (`$5`, `$env`, `${bar}`, `$12`
+/// when group 12 does not exist). Defined groups that simply did not participate
+/// still expand to empty, and `$$` is a literal `$`.
+pub fn dotnet_replace_all(re: &Regex, input: &str, replacement: &str) -> String {
+    let mut out = String::with_capacity(input.len().saturating_add(replacement.len()));
+    let mut last = 0usize;
+    for caps in re.captures_iter(input) {
+        let Some(m) = caps.get(0) else {
+            continue;
+        };
+        out.push_str(input.get(last..m.start()).unwrap_or_default());
+        expand_dotnet_replacement(&mut out, input, &caps, re, replacement);
+        last = m.end();
+    }
+    out.push_str(input.get(last..).unwrap_or_default());
+    out
+}
+
+fn expand_dotnet_replacement(
+    out: &mut String,
+    input: &str,
+    caps: &regex::Captures<'_>,
+    re: &Regex,
+    repl: &str,
+) {
+    let bytes = repl.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] != b'$' {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && bytes[i] != b'$' {
+                i += 1;
+            }
+            out.push_str(repl.get(start..i).unwrap_or_default());
+            continue;
+        }
+        if i + 1 >= bytes.len() {
+            out.push('$');
+            break;
+        }
+        match bytes[i + 1] {
+            b'$' => {
+                out.push('$');
+                i += 2;
+            }
+            b'&' => {
+                push_group(out, caps, 0);
+                i += 2;
+            }
+            b'`' => {
+                if let Some(m) = caps.get(0) {
+                    out.push_str(input.get(..m.start()).unwrap_or_default());
+                }
+                i += 2;
+            }
+            b'\'' => {
+                if let Some(m) = caps.get(0) {
+                    out.push_str(input.get(m.end()..).unwrap_or_default());
+                }
+                i += 2;
+            }
+            b'_' => {
+                out.push_str(input);
+                i += 2;
+            }
+            b'+' => {
+                push_last_capture(out, caps, re);
+                i += 2;
+            }
+            b'{' => {
+                if let Some(rel) = repl.get(i + 2..).unwrap_or_default().find('}') {
+                    let inner_end = i + 2 + rel;
+                    let token_end = inner_end + 1;
+                    let inner = repl.get(i + 2..inner_end).unwrap_or_default();
+                    if let Some(n) = parse_group_index(inner) {
+                        if n < re.captures_len() {
+                            push_group(out, caps, n);
+                        } else {
+                            out.push_str(repl.get(i..token_end).unwrap_or_default());
+                        }
+                    } else if named_group_defined(re, inner) {
+                        if let Some(m) = caps.name(inner) {
+                            out.push_str(m.as_str());
+                        }
+                    } else {
+                        out.push_str(repl.get(i..token_end).unwrap_or_default());
+                    }
+                    i = token_end;
+                } else {
+                    out.push('$');
+                    i += 1;
+                }
+            }
+            b'0'..=b'9' => {
+                let start_digits = i + 1;
+                let mut j = start_digits;
+                while j < bytes.len() && bytes[j].is_ascii_digit() {
+                    j += 1;
+                }
+                let digits = repl.get(start_digits..j).unwrap_or_default();
+                if let Some(n) = parse_group_index(digits) {
+                    if n < re.captures_len() {
+                        push_group(out, caps, n);
+                        i = j;
+                        continue;
+                    }
+                }
+                out.push('$');
+                out.push_str(digits);
+                i = j;
+            }
+            _ => {
+                out.push('$');
+                i += 1;
+            }
+        }
+    }
+}
+
+fn push_group(out: &mut String, caps: &regex::Captures<'_>, index: usize) {
+    if let Some(m) = caps.get(index) {
+        out.push_str(m.as_str());
+    }
+}
+
+fn push_last_capture(out: &mut String, caps: &regex::Captures<'_>, re: &Regex) {
+    if re.captures_len() <= 1 {
+        push_group(out, caps, 0);
+        return;
+    }
+    for idx in (1..re.captures_len()).rev() {
+        if caps.get(idx).is_some() {
+            push_group(out, caps, idx);
+            return;
+        }
+    }
+}
+
+fn named_group_defined(re: &Regex, name: &str) -> bool {
+    re.capture_names().any(|n| n == Some(name))
+}
+
+fn parse_group_index(digits: &str) -> Option<usize> {
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok()
+}
+
 fn build_match_value(text: &str, caps: Option<regex::Captures<'_>>) -> Value {
     let Some(caps) = caps else {
         return Value::Object(vec![
@@ -202,7 +355,7 @@ impl DotNetObject for RegexObj {
             }
             "replace" => {
                 let repl = args.get(1).map(|v| v.to_ps_string()).unwrap_or_default();
-                let res = self.re.replace_all(&input, repl.as_str()).into_owned();
+                let res = dotnet_replace_all(&self.re, &input, &repl);
                 Ok(InvokeResult::Value(Value::String(res)))
             }
             "split" => {
@@ -218,7 +371,9 @@ impl DotNetObject for RegexObj {
                     .re
                     .capture_names()
                     .enumerate()
-                    .map(|(i, n)| Value::String(n.map(str::to_string).unwrap_or_else(|| i.to_string())))
+                    .map(|(i, n)| {
+                        Value::String(n.map(str::to_string).unwrap_or_else(|| i.to_string()))
+                    })
                     .collect();
                 Ok(InvokeResult::Value(Value::Array(names)))
             }
@@ -306,7 +461,7 @@ impl DotNetType for RegexType {
                 let repl = args.get(2).map(|v| v.to_ps_string()).unwrap_or_default();
                 let opts = parse_regex_options(args.get(3));
                 let re = compile_regex(&pat, opts)?;
-                Ok(Value::String(re.replace_all(&input, repl.as_str()).into_owned()))
+                Ok(Value::String(dotnet_replace_all(&re, &input, &repl)))
             }
             "split" => {
                 let input = args.first().map(|v| v.to_ps_string()).unwrap_or_default();

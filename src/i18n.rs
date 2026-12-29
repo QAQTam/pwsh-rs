@@ -187,13 +187,19 @@ pub fn format_unsupported_in(reason: &str, lang: Lang) -> String {
     if reason.starts_with("expected ") {
         return match lang {
             Lang::ZhCn => format!("ParserError: 表达式或语句中存在意外的标记。({})", reason),
-            Lang::En => format!("ParserError: Unexpected token in expression or statement. ({})", reason),
+            Lang::En => format!(
+                "ParserError: Unexpected token in expression or statement. ({})",
+                reason
+            ),
         };
     }
     if reason.starts_with("unexpected trailing token") || reason.starts_with("unexpected token") {
         return match lang {
             Lang::ZhCn => format!("ParserError: 表达式或语句中存在意外的标记。({})", reason),
-            Lang::En => format!("ParserError: Unexpected token in expression or statement. ({})", reason),
+            Lang::En => format!(
+                "ParserError: Unexpected token in expression or statement. ({})",
+                reason
+            ),
         };
     }
 
@@ -238,7 +244,10 @@ pub fn format_unsupported_in(reason: &str, lang: Lang) -> String {
         if let Some((ty, _member)) = target.split_once("::") {
             let clean = ty.trim_matches(|c| c == '[' || c == ']');
             return match lang {
-                Lang::ZhCn => format!("InvalidOperation: 找不到类型或成员 [{}]::... ('{}')。", clean, target),
+                Lang::ZhCn => format!(
+                    "InvalidOperation: 找不到类型或成员 [{}]::... ('{}')。",
+                    clean, target
+                ),
                 Lang::En => format!(
                     "InvalidOperation: Unable to find type [{}] or static member '{}'.",
                     clean, target
@@ -247,7 +256,10 @@ pub fn format_unsupported_in(reason: &str, lang: Lang) -> String {
         }
         return match lang {
             Lang::ZhCn => format!("InvalidOperation: 无法解析静态成员 '{}'", target),
-            Lang::En => format!("InvalidOperation: Unable to resolve static member '{}'.", target),
+            Lang::En => format!(
+                "InvalidOperation: Unable to resolve static member '{}'.",
+                target
+            ),
         };
     }
     if reason.contains(".NET static member access") {
@@ -262,7 +274,10 @@ pub fn format_unsupported_in(reason: &str, lang: Lang) -> String {
         let path = rest.split('\'').next().unwrap_or(rest);
         return match lang {
             Lang::ZhCn => format!("NotSupportedException: 无法直接运行脚本文件 '{}'。", path),
-            Lang::En => format!("NotSupportedException: Running script '{}' is not supported.", path),
+            Lang::En => format!(
+                "NotSupportedException: Running script '{}' is not supported.",
+                path
+            ),
         };
     }
 
@@ -302,10 +317,19 @@ pub fn err_path_not_found(cmd: &str, path: &std::path::Path) -> String {
     }
 }
 
-pub fn err_cannot_read_file(cmd: &str, path: &std::path::Path, err: &dyn std::fmt::Display) -> String {
+pub fn err_cannot_read_file(
+    cmd: &str,
+    path: &std::path::Path,
+    err: &dyn std::fmt::Display,
+) -> String {
     match current_lang() {
         Lang::ZhCn => format!("{}: 无法读取文件 '{}'（{}）。", cmd, path.display(), err),
-        Lang::En => format!("{}: The file '{}' cannot be read: {}", cmd, path.display(), err),
+        Lang::En => format!(
+            "{}: The file '{}' cannot be read: {}",
+            cmd,
+            path.display(),
+            err
+        ),
     }
 }
 
@@ -323,14 +347,20 @@ pub fn err_item_exists(cmd: &str, path: &std::path::Path) -> String {
 pub fn err_json_parse(err: &dyn std::fmt::Display) -> String {
     match current_lang() {
         Lang::ZhCn => format!("ConvertFrom-Json: JSON 格式解析失败: {}", err),
-        Lang::En => format!("ConvertFrom-Json: Conversion from JSON failed with error: {}", err),
+        Lang::En => format!(
+            "ConvertFrom-Json: Conversion from JSON failed with error: {}",
+            err
+        ),
     }
 }
 
 pub fn err_workdir(wd: &str, err: &dyn std::fmt::Display) -> String {
     match current_lang() {
         Lang::ZhCn => format!("Set-Location: 无法切换到工作目录 '{}': {}", wd, err),
-        Lang::En => format!("Set-Location: Failed to set working directory '{}': {}", wd, err),
+        Lang::En => format!(
+            "Set-Location: Failed to set working directory '{}': {}",
+            wd, err
+        ),
     }
 }
 
@@ -519,9 +549,7 @@ fn edit_distance(a: &str, b: &str) -> usize {
         curr[0] = i + 1;
         for (j, &cb) in b.iter().enumerate() {
             let cost = usize::from(ca != cb);
-            curr[j + 1] = (prev[j + 1] + 1)
-                .min(curr[j] + 1)
-                .min(prev[j] + cost);
+            curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
         }
         std::mem::swap(&mut prev, &mut curr);
     }
@@ -534,25 +562,38 @@ mod tests {
 
     #[test]
     fn formats_zh_and_en_without_fallback_hint() {
-        let zh = format_unsupported_in("unknown command 'lss' (may be cmdlet/alias/function)", Lang::ZhCn);
+        let zh = format_unsupported_in(
+            "unknown command 'lss' (may be cmdlet/alias/function)",
+            Lang::ZhCn,
+        );
         assert!(zh.contains("无法将“lss”项识别为 cmdlet"), "zh:\n{}", zh);
         assert!(zh.contains("你是不是想输入 'ls'"), "zh:\n{}", zh);
         assert!(!zh.contains("pwsh-rs:"));
         assert!(!zh.contains("PS_FALLBACK=1"));
 
         let zh_param = format_unsupported_in("Get-ChildItem parameter '-la'", Lang::ZhCn);
-        assert!(zh_param.contains("找不到与参数名称“la”匹配的参数"), "zh:\n{}", zh_param);
+        assert!(
+            zh_param.contains("找不到与参数名称“la”匹配的参数"),
+            "zh:\n{}",
+            zh_param
+        );
         assert!(zh_param.contains("ls -la"), "zh:\n{}", zh_param);
         assert!(!zh_param.contains("pwsh-rs:"));
 
-        let en = format_unsupported_in("unknown command 'cd..' (may be cmdlet/alias/function)", Lang::En);
+        let en = format_unsupported_in(
+            "unknown command 'cd..' (may be cmdlet/alias/function)",
+            Lang::En,
+        );
         assert!(en.contains("The term 'cd..' is not recognized"));
         assert!(en.contains("Did you mean 'cd ..'"));
         assert!(!en.contains("pwsh-rs:"));
         assert!(!en.contains("PS_FALLBACK=1"));
 
         let parse_en = format_unsupported_in("unterminated double-quoted string", Lang::En);
-        assert_eq!(parse_en, "ParserError: The string is missing the terminator: \".");
+        assert_eq!(
+            parse_en,
+            "ParserError: The string is missing the terminator: \"."
+        );
         assert!(!parse_en.contains("pwsh-rs:"));
     }
 }

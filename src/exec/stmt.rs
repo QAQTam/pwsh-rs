@@ -1,5 +1,3 @@
-use regex::RegexBuilder;
-
 use crate::ast::*;
 use crate::builtins::{resolve_path, wildcard_match_case};
 use crate::proc_guard;
@@ -20,6 +18,27 @@ impl Executor {
         mut capture: Option<&mut Vec<Value>>,
         top_level: bool,
     ) -> Result<(), String> {
+        // Most blocks, including `foreach` bodies, have no `trap`. Skip the allocation.
+        if !stmts.iter().any(|s| matches!(s, Statement::Trap { .. })) {
+            for stmt in stmts {
+                if proc_guard::is_interrupted() {
+                    self.terminated = true;
+                    self.last_success = false;
+                    break;
+                }
+                self.exec_statement(stmt, capture.as_deref_mut(), top_level)?;
+                if self.explicit_exit.is_some()
+                    || self.terminated
+                    || self.return_signal
+                    || self.thrown.is_some()
+                    || self.loop_signal != LoopSignal::None
+                {
+                    break;
+                }
+            }
+            return Ok(());
+        }
+
         // Collect `trap` handlers active in this script block scope
         let traps: Vec<(&[String], &Script)> = stmts
             .iter()
@@ -101,8 +120,10 @@ impl Executor {
         match stmt {
             Statement::Param(params) => self.bind_params(params, &[], &[], false, false, None),
             Statement::Function(def) => {
-                self.functions
-                    .insert(def.name.to_ascii_lowercase(), def.clone());
+                self.functions.insert(
+                    def.name.to_ascii_lowercase(),
+                    std::sync::Arc::new(def.clone()),
+                );
                 Ok(())
             }
             Statement::Chain(chain) => {
@@ -310,205 +331,22 @@ impl Executor {
                 file,
                 expr,
                 clauses,
-            } => {
-                let items = if *file {
-                    let raw_path = self.eval_expr(expr)?.to_ps_string();
-                    let full = resolve_path(&self.cwd, &raw_path);
-                    let content = std::fs::read_to_string(&full).map_err(|e| {
-                        format!("switch -File failed reading '{}': {}", full.display(), e)
-                    })?;
-                    content
-                        .lines()
-                        .map(|l| Value::String(l.to_string()))
-                        .collect()
-                } else {
-                    match self.eval_expr(expr)? {
-                        Value::Array(arr) => arr,
-                        other => vec![other],
-                    }
-                };
-                let prev_under = self.get_top_raw("_");
-                for item in items {
-                    self.insert_top_raw("_", item.clone());
-                    let mut matched_any = false;
-                    let mut default_body: Option<&Script> = None;
-
-                    for (pat, body) in clauses {
-                        match pat {
-                            SwitchPattern::Default => {
-                                default_body = Some(body);
-                            }
-                            SwitchPattern::Value(pat_expr) => {
-                                let pval = self.eval_expr(pat_expr)?;
-                                let is_match = if *regex {
-                                    let re = match RegexBuilder::new(&pval.to_ps_string())
-                                        .case_insensitive(!*case_sensitive)
-                                        .build()
-                                    {
-                                        Ok(r) => r,
-                                        Err(e) => {
-                                            self.thrown = Some(make_typed_error_object(
-                                                "InvalidRegularExpression",
-                                                format!("Invalid regular expression: {}", e),
-                                            ));
-                                            self.last_success = false;
-                                            break;
-                                        }
-                                    };
-                                    let text = item.to_ps_string();
-                                    if let Some(caps) = re.captures(&text) {
-                                        self.populate_regex_matches(&re, &caps);
-                                        true
-                                    } else {
-                                        false
-                                    }
-                                } else if *wildcard {
-                                    wildcard_match_case(
-                                        &pval.to_ps_string(),
-                                        &item.to_ps_string(),
-                                        *case_sensitive,
-                                    )
-                                } else {
-                                    ps_equals(&item, &pval, *case_sensitive)
-                                };
-
-                                if is_match {
-                                    matched_any = true;
-                                    self.exec_statements(
-                                        &body.statements,
-                                        capture.as_deref_mut(),
-                                        top_level,
-                                    )?;
-                                    if matches!(
-                                        self.loop_signal,
-                                        LoopSignal::Break | LoopSignal::Continue
-                                    ) {
-                                        let was_break = self.loop_signal == LoopSignal::Break;
-                                        self.loop_signal = LoopSignal::None;
-                                        if was_break {
-                                            break;
-                                        }
-                                        // `continue` in switch moves to the next input item
-                                        break;
-                                    }
-                                    if self.explicit_exit.is_some()
-                                        || self.terminated
-                                        || self.return_signal
-                                        || self.thrown.is_some()
-                                    {
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    if !matched_any {
-                        if let Some(db) = default_body {
-                            self.exec_statements(&db.statements, capture.as_deref_mut(), top_level)?;
-                            if self.loop_signal == LoopSignal::Break {
-                                self.loop_signal = LoopSignal::None;
-                            }
-                        }
-                    }
-
-                    if self.explicit_exit.is_some()
-                        || self.terminated
-                        || self.return_signal
-                        || self.thrown.is_some()
-                    {
-                        break;
-                    }
-                }
-                self.restore_top_raw("_", prev_under);
-                Ok(())
-            }
+            } => self.exec_switch(
+                *regex,
+                *wildcard,
+                *case_sensitive,
+                *file,
+                expr,
+                clauses,
+                capture,
+                top_level,
+            ),
             Statement::Trap { .. } => Ok(()),
             Statement::Try {
                 try_body,
                 catches,
                 finally_body,
-            } => {
-                let has_catches = !catches.is_empty();
-                if has_catches {
-                    self.try_depth += 1;
-                }
-                let try_res =
-                    self.exec_statements(&try_body.statements, capture.as_deref_mut(), top_level);
-                if has_catches {
-                    self.try_depth = self.try_depth.saturating_sub(1);
-                }
-                try_res?;
-
-                // Catch both explicit `throw` and `$ErrorActionPreference = 'Stop'` terminating errors!
-                let err_to_catch = if let Some(err) = self.thrown.take() {
-                    Some(err)
-                } else if self.terminated {
-                    self.terminated = false;
-                    let msg = self
-                        .last_error_msg
-                        .take()
-                        .unwrap_or_else(|| "TerminatingError".into());
-                    let inner_type = if msg.contains("Cannot find path")
-                        || msg.contains("找不到路径")
-                    {
-                        "System.Management.Automation.ItemNotFoundException"
-                    } else if msg.contains("is not recognized as a name of a cmdlet") {
-                        "System.Management.Automation.CommandNotFoundException"
-                    } else if msg.contains("Missing an argument for parameter") {
-                        "System.Management.Automation.ParameterBindingException"
-                    } else {
-                        "System.Management.Automation.RuntimeException"
-                    };
-                    Some(make_action_pref_stop_error(inner_type, msg))
-                } else {
-                    None
-                };
-
-                if let Some(err_val) = err_to_catch {
-                    let matched_catch = catches.iter().find(|c| {
-                        c.types.is_empty() || error_matches_catch_types(&err_val, &c.types)
-                    });
-                    if let Some(cb) = matched_catch {
-                        let prev_under = self.insert_top_raw("_", err_val.clone());
-                        self.catch_error_stack.push(err_val);
-                        let res = self.exec_statements(
-                            &cb.body.statements,
-                            capture.as_deref_mut(),
-                            top_level,
-                        );
-                        self.catch_error_stack.pop();
-                        self.restore_top_raw("_", prev_under);
-                        res?;
-                    } else {
-                        // No matching catch block: re-arm the error so it propagates after `finally`
-                        self.thrown = Some(err_val);
-                    }
-                }
-
-                if let Some(fb) = finally_body {
-                    let saved_thrown = self.thrown.take();
-                    let saved_terminated = std::mem::replace(&mut self.terminated, false);
-                    let saved_return = std::mem::replace(&mut self.return_signal, false);
-                    let saved_loop = std::mem::replace(&mut self.loop_signal, LoopSignal::None);
-
-                    self.exec_statements(&fb.statements, capture.as_deref_mut(), top_level)?;
-
-                    if self.thrown.is_none() {
-                        self.thrown = saved_thrown;
-                    }
-                    if !self.terminated {
-                        self.terminated = saved_terminated;
-                    }
-                    if !self.return_signal {
-                        self.return_signal = saved_return;
-                    }
-                    if self.loop_signal == LoopSignal::None {
-                        self.loop_signal = saved_loop;
-                    }
-                }
-                Ok(())
-            }
+            } => self.exec_try(try_body, catches, finally_body.as_ref(), capture, top_level),
             Statement::Throw(expr) => {
                 let err_obj = match expr {
                     Some(e) => {
@@ -563,5 +401,214 @@ impl Executor {
             }
             Statement::NamedBlocks { .. } => Ok(()),
         }
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn exec_switch(
+        &mut self,
+        regex: bool,
+        wildcard: bool,
+        case_sensitive: bool,
+        file: bool,
+        expr: &Expr,
+        clauses: &[(SwitchPattern, Script)],
+        mut capture: Option<&mut Vec<Value>>,
+        top_level: bool,
+    ) -> Result<(), String> {
+        let items = if file {
+            let raw_path = self.eval_expr(expr)?.to_ps_string();
+            let full = resolve_path(&self.cwd, &raw_path);
+            let content = std::fs::read_to_string(&full)
+                .map_err(|e| format!("switch -File failed reading '{}': {}", full.display(), e))?;
+            content
+                .lines()
+                .map(|l| Value::String(l.to_string()))
+                .collect()
+        } else {
+            match self.eval_expr(expr)? {
+                Value::Array(arr) => arr,
+                other => vec![other],
+            }
+        };
+        let prev_under = self.get_top_raw("_");
+        for item in items {
+            self.insert_top_raw("_", item.clone());
+            let mut matched_any = false;
+            let mut default_body: Option<&Script> = None;
+
+            for (pat, body) in clauses {
+                match pat {
+                    SwitchPattern::Default => {
+                        default_body = Some(body);
+                    }
+                    SwitchPattern::Value(pat_expr) => {
+                        let pval = self.eval_expr(pat_expr)?;
+                        let is_match = if regex {
+                            let pat = pval.to_ps_string();
+                            let re = match self.get_or_compile_regex(
+                                &pat,
+                                !case_sensitive,
+                                false,
+                                false,
+                                false,
+                            ) {
+                                Ok(r) => r,
+                                Err(e) => {
+                                    self.thrown = Some(make_typed_error_object(
+                                        "InvalidRegularExpression",
+                                        format!("Invalid regular expression: {}", e),
+                                    ));
+                                    self.last_success = false;
+                                    break;
+                                }
+                            };
+                            let text = item.to_ps_string();
+                            if let Some(caps) = re.captures(&text) {
+                                self.populate_regex_matches(&re, &caps);
+                                true
+                            } else {
+                                false
+                            }
+                        } else if wildcard {
+                            wildcard_match_case(
+                                &pval.to_ps_string(),
+                                &item.to_ps_string(),
+                                case_sensitive,
+                            )
+                        } else {
+                            ps_equals(&item, &pval, case_sensitive)
+                        };
+
+                        if is_match {
+                            matched_any = true;
+                            self.exec_statements(
+                                &body.statements,
+                                capture.as_deref_mut(),
+                                top_level,
+                            )?;
+                            if matches!(self.loop_signal, LoopSignal::Break | LoopSignal::Continue)
+                            {
+                                let was_break = self.loop_signal == LoopSignal::Break;
+                                self.loop_signal = LoopSignal::None;
+                                if was_break {
+                                    break;
+                                }
+                                break;
+                            }
+                            if self.explicit_exit.is_some()
+                                || self.terminated
+                                || self.return_signal
+                                || self.thrown.is_some()
+                            {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if !matched_any {
+                if let Some(db) = default_body {
+                    self.exec_statements(&db.statements, capture.as_deref_mut(), top_level)?;
+                    if self.loop_signal == LoopSignal::Break {
+                        self.loop_signal = LoopSignal::None;
+                    }
+                }
+            }
+
+            if self.explicit_exit.is_some()
+                || self.terminated
+                || self.return_signal
+                || self.thrown.is_some()
+            {
+                break;
+            }
+        }
+        self.restore_top_raw("_", prev_under);
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn exec_try(
+        &mut self,
+        try_body: &Script,
+        catches: &[CatchClause],
+        finally_body: Option<&Script>,
+        mut capture: Option<&mut Vec<Value>>,
+        top_level: bool,
+    ) -> Result<(), String> {
+        let has_catches = !catches.is_empty();
+        if has_catches {
+            self.try_depth += 1;
+        }
+        let try_res = self.exec_statements(&try_body.statements, capture.as_deref_mut(), top_level);
+        if has_catches {
+            self.try_depth = self.try_depth.saturating_sub(1);
+        }
+        try_res?;
+
+        let err_to_catch = if let Some(err) = self.thrown.take() {
+            Some(err)
+        } else if self.terminated {
+            self.terminated = false;
+            let msg = self
+                .last_error_msg
+                .take()
+                .unwrap_or_else(|| "TerminatingError".into());
+            let inner_type = if msg.contains("Cannot find path") || msg.contains("找不到路径")
+            {
+                "System.Management.Automation.ItemNotFoundException"
+            } else if msg.contains("is not recognized as a name of a cmdlet") {
+                "System.Management.Automation.CommandNotFoundException"
+            } else if msg.contains("Missing an argument for parameter") {
+                "System.Management.Automation.ParameterBindingException"
+            } else {
+                "System.Management.Automation.RuntimeException"
+            };
+            Some(make_action_pref_stop_error(inner_type, msg))
+        } else {
+            None
+        };
+
+        if let Some(err_val) = err_to_catch {
+            let matched_catch = catches
+                .iter()
+                .find(|c| c.types.is_empty() || error_matches_catch_types(&err_val, &c.types));
+            if let Some(cb) = matched_catch {
+                let prev_under = self.insert_top_raw("_", err_val.clone());
+                self.catch_error_stack.push(err_val);
+                let res =
+                    self.exec_statements(&cb.body.statements, capture.as_deref_mut(), top_level);
+                self.catch_error_stack.pop();
+                self.restore_top_raw("_", prev_under);
+                res?;
+            } else {
+                self.thrown = Some(err_val);
+            }
+        }
+
+        if let Some(fb) = finally_body {
+            let saved_thrown = self.thrown.take();
+            let saved_terminated = std::mem::replace(&mut self.terminated, false);
+            let saved_return = std::mem::replace(&mut self.return_signal, false);
+            let saved_loop = std::mem::replace(&mut self.loop_signal, LoopSignal::None);
+
+            self.exec_statements(&fb.statements, capture.as_deref_mut(), top_level)?;
+
+            if self.thrown.is_none() {
+                self.thrown = saved_thrown;
+            }
+            if !self.terminated {
+                self.terminated = saved_terminated;
+            }
+            if !self.return_signal {
+                self.return_signal = saved_return;
+            }
+            if self.loop_signal == LoopSignal::None {
+                self.loop_signal = saved_loop;
+            }
+        }
+        Ok(())
     }
 }

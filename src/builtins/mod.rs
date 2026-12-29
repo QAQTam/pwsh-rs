@@ -1,5 +1,6 @@
 pub mod archive;
 pub mod clipboard;
+pub mod compat;
 pub mod content;
 pub mod core;
 pub mod format;
@@ -189,10 +190,30 @@ pub enum BuiltinKind {
     ResolveDnsName,
     GetItemProperty,
     GetItemPropertyValue,
+    SetItem,
+    SetItemProperty,
+    NewItemProperty,
+    RemoveItemProperty,
+    GetService,
+    StartService,
+    StopService,
+    RestartService,
     // QAQHarness compatibility (Batch 5)
     SetStrictMode,
     GetPSDrive,
     GetCimInstance,
+    // Everyday script cmdlets (Batch 7)
+    ImportCsv,
+    ExportCsv,
+    GetRandom,
+    TestJson,
+    NewTemporaryFile,
+    NewTimeSpan,
+    ConvertPath,
+    WaitProcess,
+    SetAlias,
+    NewAlias,
+    RemoveAlias,
 }
 
 /// Resolve built-in name or standard PowerShell alias (case-insensitive)
@@ -441,6 +462,26 @@ pub fn run_builtin(
         BuiltinKind::GetItemProperty | BuiltinKind::GetItemPropertyValue => {
             registry::run_item_property(kind, args, ctx.cwd)
         }
+        BuiltinKind::SetItem
+        | BuiltinKind::SetItemProperty
+        | BuiltinKind::NewItemProperty
+        | BuiltinKind::RemoveItemProperty => {
+            unreachable!("item property writers are dispatched by Executor")
+        }
+        BuiltinKind::GetService
+        | BuiltinKind::StartService
+        | BuiltinKind::StopService
+        | BuiltinKind::RestartService => system::run(kind, args, ctx),
+        BuiltinKind::ImportCsv | BuiltinKind::ExportCsv => utility::run(kind, args, ctx, runner),
+        BuiltinKind::GetRandom => compat::run_get_random(args, ctx),
+        BuiltinKind::TestJson => compat::run_test_json(args, ctx),
+        BuiltinKind::NewTemporaryFile => compat::run_new_temporary_file(),
+        BuiltinKind::NewTimeSpan => compat::run_new_timespan(args),
+        BuiltinKind::ConvertPath => compat::run_convert_path(args, ctx),
+        BuiltinKind::WaitProcess => system::run(kind, args, ctx),
+        BuiltinKind::SetAlias | BuiltinKind::NewAlias | BuiltinKind::RemoveAlias => {
+            unreachable!("alias cmdlets are dispatched by Executor")
+        }
     }
 }
 
@@ -634,6 +675,49 @@ pub fn wildcard_match(pattern: &str, text: &str) -> bool {
 }
 
 pub fn wildcard_match_case(pattern: &str, text: &str, case_sensitive: bool) -> bool {
+    if pattern.is_ascii() && text.is_ascii() {
+        return wildcard_match_bytes(pattern.as_bytes(), text.as_bytes(), case_sensitive);
+    }
+    wildcard_match_unicode(pattern, text, case_sensitive)
+}
+
+fn wildcard_match_bytes(pattern: &[u8], text: &[u8], case_sensitive: bool) -> bool {
+    let eq = |a: u8, b: u8| {
+        if case_sensitive {
+            a == b
+        } else {
+            a.to_ascii_lowercase() == b.to_ascii_lowercase()
+        }
+    };
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_idx: Option<usize> = None;
+    let mut match_idx: usize = 0;
+
+    while ti < text.len() {
+        if pi < pattern.len() && (pattern[pi] == b'?' || eq(pattern[pi], text[ti])) {
+            pi += 1;
+            ti += 1;
+        } else if pi < pattern.len() && pattern[pi] == b'*' {
+            star_idx = Some(pi);
+            match_idx = ti;
+            pi += 1;
+        } else if let Some(s) = star_idx {
+            pi = s + 1;
+            match_idx += 1;
+            ti = match_idx;
+        } else {
+            return false;
+        }
+    }
+
+    while pi < pattern.len() && pattern[pi] == b'*' {
+        pi += 1;
+    }
+
+    pi == pattern.len()
+}
+
+fn wildcard_match_unicode(pattern: &str, text: &str, case_sensitive: bool) -> bool {
     let p: Vec<char> = if case_sensitive {
         pattern.chars().collect()
     } else {

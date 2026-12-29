@@ -81,7 +81,8 @@ pub fn run(
                     }
                 }
             }
-            let rendered = String::from_utf8_lossy(&render_values_standalone(ctx.input)).into_owned();
+            let rendered =
+                String::from_utf8_lossy(&render_values_standalone(ctx.input)).into_owned();
             if stream {
                 let lines = rendered
                     .lines()
@@ -157,8 +158,10 @@ pub fn run(
             let joined = format!("{}{}{}", prefix, pieces.join(&sep), suffix);
             Ok(BuiltinResult::values(vec![Value::String(joined)]))
         }
-        BuiltinKind::GetAlias => run_get_alias(args),
-        BuiltinKind::NewGuid => Ok(BuiltinResult::values(vec![Value::String(generate_uuid_v4())])),
+        BuiltinKind::GetAlias => run_get_alias(args, &SessionAliasMap::new()),
+        BuiltinKind::NewGuid => Ok(BuiltinResult::values(vec![Value::String(
+            generate_uuid_v4(),
+        )])),
         BuiltinKind::SetStrictMode => Ok(BuiltinResult::empty(true)),
         _ => unreachable!(),
     }
@@ -277,7 +280,11 @@ fn run_write_warning(args: &[EvalArg]) -> Result<BuiltinResult, String> {
 
 fn run_write_error(args: &[EvalArg]) -> Result<BuiltinResult, String> {
     let msg = extract_message_arg(args);
-    Ok(BuiltinResult::error(format!("Write-Error: {}{}", msg, eol())))
+    Ok(BuiltinResult::error(format!(
+        "Write-Error: {}{}",
+        msg,
+        eol()
+    )))
 }
 
 fn extract_message_arg(args: &[EvalArg]) -> String {
@@ -292,7 +299,13 @@ fn extract_message_arg(args: &[EvalArg]) -> String {
             }
             if is_param(
                 &s,
-                &["-category", "-errorid", "-targetobject", "-recommendedaction", "-tags"],
+                &[
+                    "-category",
+                    "-errorid",
+                    "-targetobject",
+                    "-recommendedaction",
+                    "-tags",
+                ],
             ) && i + 1 < args.len()
             {
                 i += 2;
@@ -465,7 +478,15 @@ fn canonical_builtin_name(kind: BuiltinKind) -> &'static str {
     super::metadata::spec_for(kind).name
 }
 
-fn run_get_alias(args: &[EvalArg]) -> Result<BuiltinResult, String> {
+#[derive(Debug, Clone)]
+pub struct SessionAlias {
+    pub name: String,
+    pub definition: Option<String>,
+}
+
+pub type SessionAliasMap = HashMap<String, SessionAlias>;
+
+pub fn run_get_alias(args: &[EvalArg], session: &SessionAliasMap) -> Result<BuiltinResult, String> {
     let eol = eol();
     let mut names: Vec<String> = Vec::new();
     let mut silent = false;
@@ -501,22 +522,10 @@ fn run_get_alias(args: &[EvalArg]) -> Result<BuiltinResult, String> {
         i += 1;
     }
 
-    let builtin_aliases = super::metadata::all_aliases();
-
-    let make_alias_obj = |alias: &str, def: &str| {
-        Value::Object(vec![
-            ("CommandType".into(), Value::String("Alias".into())),
-            ("Name".into(), Value::String(alias.into())),
-            ("Definition".into(), Value::String(def.into())),
-            ("ResolvedCommandName".into(), Value::String(def.into())),
-        ])
-    };
+    let merged = merged_aliases(session);
 
     if names.is_empty() {
-        let all = builtin_aliases
-            .iter()
-            .map(|(a, d)| make_alias_obj(a, d))
-            .collect();
+        let all = merged.iter().map(|(a, d)| make_alias_obj(a, d)).collect();
         return Ok(BuiltinResult::values(all));
     }
 
@@ -525,7 +534,7 @@ fn run_get_alias(args: &[EvalArg]) -> Result<BuiltinResult, String> {
     let mut all_ok = true;
     for q in names {
         let mut matched = false;
-        for (a, d) in &builtin_aliases {
+        for (a, d) in &merged {
             if super::wildcard_match(&q, a) {
                 out.push(make_alias_obj(a, d));
                 matched = true;
@@ -547,6 +556,160 @@ fn run_get_alias(args: &[EvalArg]) -> Result<BuiltinResult, String> {
         stderr: err.into_bytes(),
         success: all_ok || silent,
     })
+}
+
+fn make_alias_obj(alias: &str, def: &str) -> Value {
+    Value::Object(vec![
+        ("CommandType".into(), Value::String("Alias".into())),
+        ("Name".into(), Value::String(alias.into())),
+        ("Definition".into(), Value::String(def.into())),
+        ("ResolvedCommandName".into(), Value::String(def.into())),
+    ])
+}
+
+fn merged_aliases(session: &SessionAliasMap) -> Vec<(String, String)> {
+    let mut map: HashMap<String, (String, String)> = HashMap::new();
+    for (alias, def) in super::metadata::all_aliases() {
+        map.insert(
+            (*alias).to_ascii_lowercase(),
+            ((*alias).to_string(), (*def).to_string()),
+        );
+    }
+    for (key, entry) in session {
+        match &entry.definition {
+            Some(def) => {
+                map.insert(key.clone(), (entry.name.clone(), def.clone()));
+            }
+            None => {
+                map.remove(key);
+            }
+        }
+    }
+    let mut all: Vec<(String, String)> = map.into_values().collect();
+    all.sort_by(|a, b| a.0.to_ascii_lowercase().cmp(&b.0.to_ascii_lowercase()));
+    all
+}
+
+pub fn builtin_alias_only(name: &str) -> bool {
+    super::metadata::resolve_spec(name).is_some_and(|spec| !spec.name.eq_ignore_ascii_case(name))
+}
+
+pub fn run_alias_mutation(
+    kind: BuiltinKind,
+    args: &[EvalArg],
+    session: &mut SessionAliasMap,
+) -> Result<BuiltinResult, String> {
+    let removing = matches!(kind, BuiltinKind::RemoveAlias);
+    let creating = matches!(kind, BuiltinKind::NewAlias);
+    let cmd = if removing {
+        "Remove-Alias"
+    } else if creating {
+        "New-Alias"
+    } else {
+        "Set-Alias"
+    };
+    let eol = eol();
+    let mut name: Option<String> = None;
+    let mut value: Option<String> = None;
+    let mut force = false;
+    let mut pass_thru = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        if let Some(s) = args[i].as_str() {
+            let lower = s.to_ascii_lowercase();
+            if matches!(lower.as_str(), "-force") {
+                force = true;
+                i += 1;
+                continue;
+            }
+            if matches!(lower.as_str(), "-passthru") {
+                pass_thru = true;
+                i += 1;
+                continue;
+            }
+            if matches!(
+                lower.as_str(),
+                "-name" | "-value" | "-scope" | "-option" | "-description"
+            ) && i + 1 < args.len()
+            {
+                let next = args[i + 1].as_str();
+                match lower.as_str() {
+                    "-name" => name = next,
+                    "-value" => value = next,
+                    _ => {}
+                }
+                i += 2;
+                continue;
+            }
+            if s.starts_with('-') {
+                i += 1;
+                continue;
+            }
+            if name.is_none() {
+                name = Some(s);
+            } else if value.is_none() && !removing {
+                value = Some(s);
+            }
+        }
+        i += 1;
+    }
+
+    let Some(name) = name.filter(|n| !n.is_empty()) else {
+        return Ok(BuiltinResult::error(format!(
+            "{cmd}: Missing an argument for parameter 'Name'.{eol}"
+        )));
+    };
+    let key = name.to_ascii_lowercase();
+    if removing {
+        let exists = session.get(&key).is_some_and(|a| a.definition.is_some())
+            || (session.get(&key).is_none() && builtin_alias_only(&name));
+        if !exists {
+            if session.get(&key).is_some_and(|a| a.definition.is_none()) {
+                return Ok(BuiltinResult::error(format!(
+                    "{cmd}: Cannot find alias '{name}' because it does not exist.{eol}"
+                )));
+            }
+            return Ok(BuiltinResult::error(format!(
+                "{cmd}: Cannot find alias '{name}' because it does not exist.{eol}"
+            )));
+        }
+        session.insert(
+            key,
+            SessionAlias {
+                name: name.clone(),
+                definition: None,
+            },
+        );
+        return Ok(BuiltinResult::empty(true));
+    }
+
+    let Some(value) = value.filter(|v| !v.is_empty()) else {
+        return Ok(BuiltinResult::error(format!(
+            "{cmd}: Missing an argument for parameter 'Value'.{eol}"
+        )));
+    };
+    let already = session
+        .get(&key)
+        .map(|a| a.definition.is_some())
+        .unwrap_or_else(|| builtin_alias_only(&name));
+    if creating && already && !force {
+        return Ok(BuiltinResult::error(format!(
+            "{cmd}: The alias is not allowed because an alias with the name '{name}' already exists.{eol}"
+        )));
+    }
+    session.insert(
+        key,
+        SessionAlias {
+            name: name.clone(),
+            definition: Some(value.clone()),
+        },
+    );
+    if pass_thru {
+        Ok(BuiltinResult::values(vec![make_alias_obj(&name, &value)]))
+    } else {
+        Ok(BuiltinResult::empty(true))
+    }
 }
 
 fn generate_uuid_v4() -> String {
@@ -581,6 +744,21 @@ fn generate_uuid_v4() -> String {
 
     format!(
         "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
-        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]
+        b[0],
+        b[1],
+        b[2],
+        b[3],
+        b[4],
+        b[5],
+        b[6],
+        b[7],
+        b[8],
+        b[9],
+        b[10],
+        b[11],
+        b[12],
+        b[13],
+        b[14],
+        b[15]
     )
 }

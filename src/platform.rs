@@ -94,9 +94,7 @@ pub fn resolve_executable(name: &str, cwd: &Path, path_env: Option<&str>) -> Opt
             .chain(std::iter::once(0))
             .collect()
     });
-    let search_path_ptr = path_wide
-        .as_ref()
-        .map_or(std::ptr::null(), |v| v.as_ptr());
+    let search_path_ptr = path_wide.as_ref().map_or(std::ptr::null(), |v| v.as_ptr());
 
     for ext in exts {
         let ext_wide: Option<Vec<u16>> = ext.as_ref().map(|e| {
@@ -105,9 +103,7 @@ pub fn resolve_executable(name: &str, cwd: &Path, path_env: Option<&str>) -> Opt
                 .chain(std::iter::once(0))
                 .collect()
         });
-        let ext_ptr = ext_wide
-            .as_ref()
-            .map_or(std::ptr::null(), |v| v.as_ptr());
+        let ext_ptr = ext_wide.as_ref().map_or(std::ptr::null(), |v| v.as_ptr());
 
         let mut buf = vec![0u16; 32768];
         let len = unsafe {
@@ -179,9 +175,7 @@ pub fn is_ps1_script(path: &Path) -> bool {
 #[cfg(windows)]
 pub fn is_hidden_or_system(path: &Path) -> bool {
     use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Storage::FileSystem::{
-        FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_SYSTEM, GetFileAttributesW, INVALID_FILE_ATTRIBUTES,
-    };
+    use windows_sys::Win32::Storage::FileSystem::{GetFileAttributesW, INVALID_FILE_ATTRIBUTES};
 
     let wide: Vec<u16> = path
         .as_os_str()
@@ -192,6 +186,12 @@ pub fn is_hidden_or_system(path: &Path) -> bool {
     if attrs == INVALID_FILE_ATTRIBUTES {
         return false;
     }
+    is_hidden_or_system_attrs(attrs)
+}
+
+#[cfg(windows)]
+pub fn is_hidden_or_system_attrs(attrs: u32) -> bool {
+    use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_SYSTEM};
     (attrs & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM)) != 0
 }
 
@@ -206,11 +206,7 @@ pub fn is_hidden_or_system(path: &Path) -> bool {
 #[cfg(windows)]
 pub fn format_pwsh_mode(path: &Path) -> String {
     use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Storage::FileSystem::{
-        FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN,
-        FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_SYSTEM,
-        GetFileAttributesW, INVALID_FILE_ATTRIBUTES,
-    };
+    use windows_sys::Win32::Storage::FileSystem::{GetFileAttributesW, INVALID_FILE_ATTRIBUTES};
 
     let wide: Vec<u16> = path
         .as_os_str()
@@ -219,6 +215,18 @@ pub fn format_pwsh_mode(path: &Path) -> String {
         .collect();
     let attrs = unsafe { GetFileAttributesW(wide.as_ptr()) };
     if attrs == INVALID_FILE_ATTRIBUTES {
+        return "-----".into();
+    }
+    format_pwsh_mode_from_attrs(attrs)
+}
+
+#[cfg(windows)]
+pub fn format_pwsh_mode_from_attrs(attrs: u32) -> String {
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN,
+        FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_SYSTEM,
+    };
+    if attrs == 0 {
         return "-----".into();
     }
 
@@ -262,20 +270,29 @@ pub fn format_pwsh_mode(path: &Path) -> String {
     }
 }
 
+#[cfg(not(windows))]
+pub fn format_pwsh_mode_from_attrs(attrs: u32) -> String {
+    if attrs & 0x10 != 0 {
+        "d----".into()
+    } else {
+        "-a---".into()
+    }
+}
+
 /// Format `LastWriteTimeString` matching PowerShell 7 on Windows: `"{0,10} {1,8}"`
-/// using the current Windows user locale short date & short time via Win32 APIs.
+/// using the current Windows user locale short date & short time.
+///
+/// The display drops seconds, so identical local minutes share one formatted string.
+/// The locale pictures are loaded once; `GetDateFormatEx` is only a fallback for
+/// pictures that need month/day names.
 #[cfg(windows)]
 pub fn format_pwsh_last_write_time(mtime: SystemTime) -> String {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
     use std::time::UNIX_EPOCH;
-    use windows_sys::Win32::Foundation::{FILETIME, SYSTEMTIME};
-    use windows_sys::Win32::Globalization::{
-        DATE_SHORTDATE, GetDateFormatEx, GetTimeFormatEx, TIME_NOSECONDS,
-    };
-    use windows_sys::Win32::System::Time::{
-        FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime,
-    };
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
 
-    // Windows FILETIME epoch is 1601-01-01; offset from Unix epoch (1970-01-01) in 100ns ticks:
     const EPOCH_DIFF_TICKS: u64 = 116_444_736_000_000_000;
 
     let ticks: u64 = match mtime.duration_since(UNIX_EPOCH) {
@@ -284,13 +301,48 @@ pub fn format_pwsh_last_write_time(mtime: SystemTime) -> String {
             .saturating_add((d.subsec_nanos() / 100) as u64),
         Err(_) => EPOCH_DIFF_TICKS,
     };
-
     let ft = FILETIME {
         dwLowDateTime: (ticks & 0xFFFF_FFFF) as u32,
         dwHighDateTime: (ticks >> 32) as u32,
     };
 
-    let mut utc_st = SYSTEMTIME {
+    let mut utc_st = zero_systemtime();
+    let mut st = utc_st;
+    unsafe {
+        if FileTimeToSystemTime(&ft, &mut utc_st) == 0 {
+            return String::new();
+        }
+        if SystemTimeToTzSpecificLocalTime(std::ptr::null(), &utc_st, &mut st) == 0 {
+            st = utc_st;
+        }
+    }
+
+    let key = ((st.wYear as u64) << 32)
+        | ((st.wMonth as u64) << 24)
+        | ((st.wDay as u64) << 16)
+        | ((st.wHour as u64) << 8)
+        | (st.wMinute as u64);
+    static CACHE: OnceLock<Mutex<HashMap<u64, String>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some(hit) = guard.get(&key) {
+            return hit.clone();
+        }
+    }
+
+    let formatted = format_local_systemtime(&st);
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() > 8192 {
+            guard.clear();
+        }
+        guard.insert(key, formatted.clone());
+    }
+    formatted
+}
+
+#[cfg(windows)]
+fn zero_systemtime() -> windows_sys::Win32::Foundation::SYSTEMTIME {
+    windows_sys::Win32::Foundation::SYSTEMTIME {
         wYear: 0,
         wMonth: 0,
         wDayOfWeek: 0,
@@ -299,22 +351,184 @@ pub fn format_pwsh_last_write_time(mtime: SystemTime) -> String {
         wMinute: 0,
         wSecond: 0,
         wMilliseconds: 0,
+    }
+}
+
+#[cfg(windows)]
+struct LocalePictures {
+    date: String,
+    time: String,
+    am: String,
+    pm: String,
+}
+
+#[cfg(windows)]
+fn locale_pictures() -> Option<&'static LocalePictures> {
+    use std::sync::OnceLock;
+    static PICS: OnceLock<Option<LocalePictures>> = OnceLock::new();
+    PICS.get_or_init(|| {
+        // LOCALE_SSHORTDATE, LOCALE_SSHORTTIME, LOCALE_S1159, LOCALE_S2359
+        let date = locale_info(0x1F)?;
+        let time = locale_info(0x79)?;
+        if !picture_is_numeric(&date) || !picture_is_numeric(&time) {
+            return None;
+        }
+        Some(LocalePictures {
+            date,
+            time,
+            am: locale_info(0x28).unwrap_or_else(|| "AM".into()),
+            pm: locale_info(0x29).unwrap_or_else(|| "PM".into()),
+        })
+    })
+    .as_ref()
+}
+
+#[cfg(windows)]
+fn locale_info(lc_type: u32) -> Option<String> {
+    use windows_sys::Win32::Globalization::GetLocaleInfoEx;
+    unsafe {
+        let n = GetLocaleInfoEx(std::ptr::null(), lc_type, std::ptr::null_mut(), 0);
+        if n <= 1 {
+            return None;
+        }
+        let mut buf = vec![0u16; n as usize];
+        let n2 = GetLocaleInfoEx(std::ptr::null(), lc_type, buf.as_mut_ptr(), n);
+        if n2 <= 1 {
+            return None;
+        }
+        Some(String::from_utf16_lossy(&buf[..(n2 as usize - 1)]))
+    }
+}
+
+/// Short date/time pictures we can apply without month or weekday names.
+#[cfg(windows)]
+fn picture_is_numeric(picture: &str) -> bool {
+    let chars: Vec<char> = picture.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '\'' {
+            i += 1;
+            while i < chars.len() && chars[i] != '\'' {
+                i += 1;
+            }
+            i += 1;
+            continue;
+        }
+        let c = chars[i];
+        let mut j = i + 1;
+        while j < chars.len() && chars[j] == c {
+            j += 1;
+        }
+        let n = j - i;
+        match c {
+            'y' if n <= 4 => {}
+            'M' | 'd' if n <= 2 => {}
+            'H' | 'h' | 'm' | 's' | 't' if n <= 2 => {}
+            'y' | 'M' | 'd' | 'H' | 'h' | 'm' | 's' | 't' | 'g' => return false,
+            _ => {}
+        }
+        i = j;
+    }
+    true
+}
+
+#[cfg(windows)]
+fn format_picture(
+    picture: &str,
+    st: &windows_sys::Win32::Foundation::SYSTEMTIME,
+    am: &str,
+    pm: &str,
+) -> String {
+    let chars: Vec<char> = picture.chars().collect();
+    let mut out = String::with_capacity(picture.len() + 4);
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '\'' {
+            i += 1;
+            while i < chars.len() && chars[i] != '\'' {
+                out.push(chars[i]);
+                i += 1;
+            }
+            if i < chars.len() {
+                i += 1;
+            }
+            continue;
+        }
+        let c = chars[i];
+        let mut j = i + 1;
+        while j < chars.len() && chars[j] == c {
+            j += 1;
+        }
+        let n = j - i;
+        match c {
+            'y' => {
+                let y = st.wYear as u32;
+                if n >= 3 {
+                    out.push_str(&format!("{y:04}"));
+                } else if n == 2 {
+                    out.push_str(&format!("{:02}", y % 100));
+                } else {
+                    out.push_str(&format!("{}", y % 100));
+                }
+            }
+            'M' => push_num(&mut out, st.wMonth, n),
+            'd' => push_num(&mut out, st.wDay, n),
+            'H' => push_num(&mut out, st.wHour, n),
+            'h' => {
+                let mut h = st.wHour % 12;
+                if h == 0 {
+                    h = 12;
+                }
+                push_num(&mut out, h, n);
+            }
+            'm' => push_num(&mut out, st.wMinute, n),
+            's' => push_num(&mut out, st.wSecond, n),
+            't' => {
+                let marker = if st.wHour < 12 { am } else { pm };
+                if n == 1 {
+                    out.extend(marker.chars().take(1));
+                } else {
+                    out.push_str(marker);
+                }
+            }
+            _ => {
+                for _ in 0..n {
+                    out.push(c);
+                }
+            }
+        }
+        i = j;
+    }
+    out
+}
+
+#[cfg(windows)]
+fn push_num(out: &mut String, value: u16, width: usize) {
+    if width <= 1 {
+        out.push_str(&value.to_string());
+    } else {
+        out.push_str(&format!("{value:02}"));
+    }
+}
+
+#[cfg(windows)]
+fn format_local_systemtime(st: &windows_sys::Win32::Foundation::SYSTEMTIME) -> String {
+    use windows_sys::Win32::Globalization::{
+        DATE_SHORTDATE, GetDateFormatEx, GetTimeFormatEx, TIME_NOSECONDS,
     };
-    let mut st = utc_st;
+
+    if let Some(pics) = locale_pictures() {
+        let date_str = format_picture(&pics.date, st, &pics.am, &pics.pm);
+        let time_str = format_picture(&pics.time, st, &pics.am, &pics.pm);
+        return format!("{:>10} {:>8}", date_str, time_str);
+    }
 
     unsafe {
-        if FileTimeToSystemTime(&ft, &mut utc_st) == 0 {
-            return String::new();
-        }
-        if SystemTimeToTzSpecificLocalTime(std::ptr::null(), &utc_st, &mut st) == 0 {
-            st = utc_st;
-        }
-
         let mut date_buf = [0u16; 64];
         let date_len = GetDateFormatEx(
             std::ptr::null(),
             DATE_SHORTDATE,
-            &st,
+            st,
             std::ptr::null(),
             date_buf.as_mut_ptr(),
             date_buf.len() as i32,
@@ -325,12 +539,11 @@ pub fn format_pwsh_last_write_time(mtime: SystemTime) -> String {
         } else {
             format!("{:04}/{:02}/{:02}", st.wYear, st.wMonth, st.wDay)
         };
-
         let mut time_buf = [0u16; 64];
         let time_len = GetTimeFormatEx(
             std::ptr::null(),
             TIME_NOSECONDS,
-            &st,
+            st,
             std::ptr::null(),
             time_buf.as_mut_ptr(),
             time_buf.len() as i32,
@@ -340,7 +553,6 @@ pub fn format_pwsh_last_write_time(mtime: SystemTime) -> String {
         } else {
             format!("{:02}:{:02}", st.wHour, st.wMinute)
         };
-
         format!("{:>10} {:>8}", date_str, time_str)
     }
 }

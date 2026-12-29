@@ -78,7 +78,10 @@ fn job_object_terminates_both_child_and_grandchild_on_ctrl_c_interrupt() {
         .unwrap();
 
     let job = ChildJobGuard::attach(&child);
-    assert!(job.is_attached(), "expected ChildJobGuard to attach to Win32 Job Object");
+    assert!(
+        job.is_attached(),
+        "expected ChildJobGuard to attach to Win32 Job Object"
+    );
 
     let child_pid = wait_for_pid_file(&child_pid_file, Duration::from_secs(10));
     let grandchild_pid = wait_for_pid_file(&grandchild_pid_file, Duration::from_secs(10));

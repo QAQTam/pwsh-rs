@@ -40,7 +40,14 @@ pub fn run(
 
     let opts = match parse_args(cmd_name, args) {
         Ok(o) => o,
-        Err(msg) => return Ok(BuiltinResult::error(format!("{}: {}{}", cmd_name, msg, eol()))),
+        Err(msg) => {
+            return Ok(BuiltinResult::error(format!(
+                "{}: {}{}",
+                cmd_name,
+                msg,
+                eol()
+            )));
+        }
     };
 
     let mut uri = opts.uri.clone();
@@ -76,7 +83,13 @@ pub fn run(
             }
         }
     } else if let Some(ref body_val) = opts.body {
-        encode_body(body_val, &opts.method, &mut uri, &mut content_type, &headers)
+        encode_body(
+            body_val,
+            &opts.method,
+            &mut uri,
+            &mut content_type,
+            &headers,
+        )
     } else {
         Vec::new()
     };
@@ -194,7 +207,10 @@ pub fn run(
                     "RawContentLength".into(),
                     Value::Int(response.body.len() as i64),
                 ),
-                ("Headers".into(), Value::Hashtable(header_entries)),
+                (
+                    "Headers".into(),
+                    Value::Hashtable(crate::value::PsHashtable::from_entries(header_entries)),
+                ),
             ]);
             Ok(BuiltinResult::values(vec![obj]))
         }
@@ -285,7 +301,12 @@ fn parse_args(cmd_name: &str, args: &[EvalArg]) -> Result<WebRequestOptions, Str
             if is_param(&s, &["-headers"]) && i + 1 < args.len() {
                 if let EvalArg::Value(v) = &args[i + 1] {
                     match v {
-                        Value::Hashtable(entries) | Value::Object(entries) => {
+                        Value::Hashtable(ht) => {
+                            for (k, val) in ht.iter() {
+                                set_or_replace_header(&mut headers, k, &val.to_ps_string());
+                            }
+                        }
+                        Value::Object(entries) => {
                             for (k, val) in entries {
                                 set_or_replace_header(&mut headers, k, &val.to_ps_string());
                             }
@@ -412,7 +433,16 @@ fn encode_body(
     match val {
         Value::RawBytes(b) => b.clone(),
         Value::String(s) => s.as_bytes().to_vec(),
-        Value::Hashtable(entries) | Value::Object(entries) => {
+        Value::Hashtable(_) | Value::Object(_) => {
+            let entries_owned;
+            let entries: &[(String, Value)] = match val {
+                Value::Hashtable(ht) => {
+                    entries_owned = ht.to_entries_vec();
+                    &entries_owned
+                }
+                Value::Object(e) => e.as_slice(),
+                _ => unreachable!(),
+            };
             if matches!(method, "GET" | "HEAD") {
                 let qs = encode_form_urlencoded(entries);
                 if !qs.is_empty() {
@@ -601,7 +631,12 @@ fn execute_http(
     let is_https = match comps.nScheme {
         WINHTTP_INTERNET_SCHEME_HTTPS => true,
         WINHTTP_INTERNET_SCHEME_HTTP => false,
-        _ => return Err(format!("unsupported URI scheme in '{}' (only http/https supported)", uri)),
+        _ => {
+            return Err(format!(
+                "unsupported URI scheme in '{}' (only http/https supported)",
+                uri
+            ));
+        }
     };
 
     let host = if !comps.lpszHostName.is_null() && comps.dwHostNameLength > 0 {
@@ -643,7 +678,15 @@ fn execute_http(
     };
 
     let session_ptr = if no_proxy || (explicit_proxy.is_none() && is_loopback_host(&host)) {
-        unsafe { WinHttpOpen(ua_w.as_ptr(), WINHTTP_ACCESS_TYPE_NO_PROXY, null(), null(), 0) }
+        unsafe {
+            WinHttpOpen(
+                ua_w.as_ptr(),
+                WINHTTP_ACCESS_TYPE_NO_PROXY,
+                null(),
+                null(),
+                0,
+            )
+        }
     } else if let Some(p) = explicit_proxy {
         let proxy_w = to_wide(&normalize_winhttp_proxy(p));
         unsafe {
@@ -713,7 +756,10 @@ fn execute_http(
     let conn_ptr = unsafe { WinHttpConnect(session.0, host_w.as_ptr(), port, 0) };
     if conn_ptr.is_null() {
         let err = unsafe { GetLastError() };
-        return Err(format!("WinHttpConnect to '{}:{}' failed (error {})", host, port, err));
+        return Err(format!(
+            "WinHttpConnect to '{}:{}' failed (error {})",
+            host, port, err
+        ));
     }
     let conn = WinHttpHandle(conn_ptr);
 
@@ -804,25 +850,30 @@ fn execute_http(
     }
 
     // 8. Send request
-    let body_len = u32::try_from(body.len()).map_err(|_| "request body too large (>4GB)".to_string())?;
+    let body_len =
+        u32::try_from(body.len()).map_err(|_| "request body too large (>4GB)".to_string())?;
     let body_ptr = if body.is_empty() {
         null()
     } else {
         body.as_ptr().cast()
     };
-    let sent = unsafe {
-        WinHttpSendRequest(req.0, null(), 0, body_ptr, body_len, body_len, 0)
-    };
+    let sent = unsafe { WinHttpSendRequest(req.0, null(), 0, body_ptr, body_len, body_len, 0) };
     if sent == 0 {
         let err = unsafe { GetLastError() };
-        return Err(format!("HTTP request to '{}' failed (WinHTTP error {})", uri, err));
+        return Err(format!(
+            "HTTP request to '{}' failed (WinHTTP error {})",
+            uri, err
+        ));
     }
 
     // 9. Receive response
     let recv = unsafe { WinHttpReceiveResponse(req.0, null_mut()) };
     if recv == 0 {
         let err = unsafe { GetLastError() };
-        return Err(format!("failed receiving response from '{}' (WinHTTP error {})", uri, err));
+        return Err(format!(
+            "failed receiving response from '{}' (WinHTTP error {})",
+            uri, err
+        ));
     }
 
     // 10. Query status code, status text, and raw headers

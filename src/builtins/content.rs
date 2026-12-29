@@ -60,7 +60,8 @@ pub fn run(
                         i += 2;
                         continue;
                     }
-                    if is_param(&a, &["-totalcount", "-head", "-first"]) && i + 1 < eval_args.len() {
+                    if is_param(&a, &["-totalcount", "-head", "-first"]) && i + 1 < eval_args.len()
+                    {
                         let raw_n = eval_args[i + 1].as_str().unwrap_or_default();
                         let n = raw_n
                             .parse::<isize>()
@@ -238,8 +239,8 @@ pub fn run(
                 return Err("Content cmdlet missing path".into());
             };
             let full = resolve_path(ctx.cwd, &p);
-            let existing_nonempty = append
-                && fs::metadata(&full).map(|m| m.len() > 0).unwrap_or(false);
+            let existing_nonempty =
+                append && fs::metadata(&full).map(|m| m.len() > 0).unwrap_or(false);
             let mut file = OpenOptions::new()
                 .create(true)
                 .write(true)
@@ -386,7 +387,10 @@ pub fn run(
             let values = explicit_input.unwrap_or_else(|| ctx.input.to_vec());
             let mut text = String::from_utf8_lossy(&render_values_standalone(&values)).into_owned();
             if no_newline {
-                if let Some(stripped) = text.strip_suffix("\r\n").or_else(|| text.strip_suffix('\n')) {
+                if let Some(stripped) = text
+                    .strip_suffix("\r\n")
+                    .or_else(|| text.strip_suffix('\n'))
+                {
                     text = stripped.to_string();
                 }
             }
@@ -423,7 +427,12 @@ enum TextEncoding {
 
 impl TextEncoding {
     fn parse(raw: &str) -> Result<Self, String> {
-        match raw.trim().to_ascii_lowercase().replace(['-', '_'], "").as_str() {
+        match raw
+            .trim()
+            .to_ascii_lowercase()
+            .replace(['-', '_'], "")
+            .as_str()
+        {
             "utf8" | "utf8nobom" | "default" | "oem" => Ok(Self::Utf8),
             "utf8bom" => Ok(Self::Utf8Bom),
             "ascii" => Ok(Self::Ascii),

@@ -25,12 +25,21 @@ struct TcpConnectionRecord {
 impl TcpConnectionRecord {
     fn to_value(&self) -> Value {
         Value::Object(vec![
-            ("LocalAddress".into(), Value::String(self.local_addr.clone())),
+            (
+                "LocalAddress".into(),
+                Value::String(self.local_addr.clone()),
+            ),
             ("LocalPort".into(), Value::Int(self.local_port as i64)),
-            ("RemoteAddress".into(), Value::String(self.remote_addr.clone())),
+            (
+                "RemoteAddress".into(),
+                Value::String(self.remote_addr.clone()),
+            ),
             ("RemotePort".into(), Value::Int(self.remote_port as i64)),
             ("State".into(), Value::String(self.state.into())),
-            ("OwningProcess".into(), Value::Int(self.owning_process as i64)),
+            (
+                "OwningProcess".into(),
+                Value::Int(self.owning_process as i64),
+            ),
         ])
     }
 }
@@ -112,14 +121,21 @@ fn enumerate_tcp_v4() -> Result<Vec<TcpConnectionRecord>, String> {
                 buf.resize(cur_size as usize + 1024, 0);
                 continue;
             }
-            return Err(format!("GetExtendedTcpTable(IPv4) failed with error {}", ret));
+            return Err(format!(
+                "GetExtendedTcpTable(IPv4) failed with error {}",
+                ret
+            ));
         }
         if ret != NO_ERROR {
-            return Err(format!("GetExtendedTcpTable(IPv4) failed with error {}", ret));
+            return Err(format!(
+                "GetExtendedTcpTable(IPv4) failed with error {}",
+                ret
+            ));
         }
 
         let table_ptr = buf.as_ptr() as *const MIB_TCPTABLE_OWNER_PID;
-        let count = std::ptr::read_unaligned(std::ptr::addr_of!((*table_ptr).dwNumEntries)) as usize;
+        let count =
+            std::ptr::read_unaligned(std::ptr::addr_of!((*table_ptr).dwNumEntries)) as usize;
         let rows_offset = std::mem::offset_of!(MIB_TCPTABLE_OWNER_PID, table);
         let row_size = std::mem::size_of::<MIB_TCPROW_OWNER_PID>();
         let max_rows = buf.len().saturating_sub(rows_offset) / row_size;
@@ -194,14 +210,21 @@ fn enumerate_tcp_v6() -> Result<Vec<TcpConnectionRecord>, String> {
                 buf.resize(cur_size as usize + 1024, 0);
                 continue;
             }
-            return Err(format!("GetExtendedTcpTable(IPv6) failed with error {}", ret));
+            return Err(format!(
+                "GetExtendedTcpTable(IPv6) failed with error {}",
+                ret
+            ));
         }
         if ret != NO_ERROR {
-            return Err(format!("GetExtendedTcpTable(IPv6) failed with error {}", ret));
+            return Err(format!(
+                "GetExtendedTcpTable(IPv6) failed with error {}",
+                ret
+            ));
         }
 
         let table_ptr = buf.as_ptr() as *const MIB_TCP6TABLE_OWNER_PID;
-        let count = std::ptr::read_unaligned(std::ptr::addr_of!((*table_ptr).dwNumEntries)) as usize;
+        let count =
+            std::ptr::read_unaligned(std::ptr::addr_of!((*table_ptr).dwNumEntries)) as usize;
         let rows_offset = std::mem::offset_of!(MIB_TCP6TABLE_OWNER_PID, table);
         let row_size = std::mem::size_of::<MIB_TCP6ROW_OWNER_PID>();
         let max_rows = buf.len().saturating_sub(rows_offset) / row_size;
@@ -368,7 +391,6 @@ pub(super) fn run_get_net_tcp_connection(args: &[EvalArg]) -> Result<BuiltinResu
 
     Ok(BuiltinResult::values(filtered))
 }
-
 
 // =============================================================================
 // Test-NetConnection (`tnc`) & Resolve-DnsName (pure std::net, zero COM/WMI)
@@ -546,4 +568,3 @@ pub(super) fn run_resolve_dns_name(args: &[EvalArg]) -> Result<BuiltinResult, St
     }
     Ok(BuiltinResult::values(out))
 }
-

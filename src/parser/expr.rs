@@ -104,9 +104,7 @@ impl Parser {
         loop {
             let op = match self.peek() {
                 Some(Token::Plus) => Some(BinaryOp::Add),
-                Some(Token::Word(w))
-                    if !w.quoted && w.as_simple_literal() == Some("-") =>
-                {
+                Some(Token::Word(w)) if !w.quoted && w.as_simple_literal() == Some("-") => {
                     Some(BinaryOp::Sub)
                 }
                 _ => None,
@@ -148,7 +146,10 @@ impl Parser {
 
     fn parse_format(&mut self) -> Result<Expr, String> {
         let mut lhs = self.parse_comma()?;
-        while self.peek_word_op(|s| (s == "-f").then_some(BinaryOp::Format)).is_some() {
+        while self
+            .peek_word_op(|s| (s == "-f").then_some(BinaryOp::Format))
+            .is_some()
+        {
             self.pos += 1;
             self.skip_newlines();
             let rhs = self.parse_comma()?;
@@ -437,10 +438,7 @@ impl Parser {
                 if let Some(lit) = w.as_simple_literal() {
                     let lower = lit.to_ascii_lowercase();
                     // Binary operators after a type literal like `$x -is [int] -and ...` do NOT start a cast operand
-                    if lower.starts_with('-')
-                        && lower != "-"
-                        && lower != "-not"
-                        && lower != "-bnot"
+                    if lower.starts_with('-') && lower != "-" && lower != "-not" && lower != "-bnot"
                     {
                         return false;
                     }
@@ -453,7 +451,13 @@ impl Parser {
                 // Variables `$x`, `$env:X`, `$using:X`
                 matches!(
                     w.parts.first(),
-                    Some(WordPart::Var(_) | WordPart::ScopedVar(_, _) | WordPart::EnvVar(_) | WordPart::UsingVar(_) | WordPart::SubExpr(_))
+                    Some(
+                        WordPart::Var(_)
+                            | WordPart::ScopedVar(_, _)
+                            | WordPart::EnvVar(_)
+                            | WordPart::UsingVar(_)
+                            | WordPart::SubExpr(_)
+                    )
                 )
             }
             _ => false,
@@ -643,7 +647,11 @@ impl Parser {
         }
     }
 
-    fn parse_member_suffix(&mut self, target: Expr, null_conditional: bool) -> Result<Expr, String> {
+    fn parse_member_suffix(
+        &mut self,
+        target: Expr,
+        null_conditional: bool,
+    ) -> Result<Expr, String> {
         match self.peek() {
             Some(Token::LParen) => {
                 let prop_expr = self.parse_paren_expr()?;
@@ -917,5 +925,4 @@ impl Parser {
         self.expect(Token::RBrace)?;
         Ok(Expr::Hashtable(entries))
     }
-
 }

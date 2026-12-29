@@ -75,7 +75,7 @@ fn install_os_ctrl_handler() {}
 #[cfg(windows)]
 unsafe extern "system" fn win32_ctrl_handler(ctrl_type: u32) -> i32 {
     use windows_sys::Win32::System::Console::{
-        CTRL_BREAK_EVENT, CTRL_CLOSE_EVENT, CTRL_C_EVENT, CTRL_LOGOFF_EVENT, CTRL_SHUTDOWN_EVENT,
+        CTRL_BREAK_EVENT, CTRL_C_EVENT, CTRL_CLOSE_EVENT, CTRL_LOGOFF_EVENT, CTRL_SHUTDOWN_EVENT,
     };
 
     match ctrl_type {

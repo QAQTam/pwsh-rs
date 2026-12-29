@@ -36,9 +36,9 @@ impl DotNetType for MathType {
         _ctx: &DotNetCtx<'_>,
     ) -> Result<Value, DotNetError> {
         let f1 = |name: &str| -> Result<f64, DotNetError> {
-            args.first()
-                .and_then(|v| v.to_f64())
-                .ok_or_else(|| DotNetError::arg(format!("Math.{} expects a numeric argument", name)))
+            args.first().and_then(|v| v.to_f64()).ok_or_else(|| {
+                DotNetError::arg(format!("Math.{} expects a numeric argument", name))
+            })
         };
         let f2 = |name: &str| -> Result<(f64, f64), DotNetError> {
             let a = args.first().and_then(|v| v.to_f64()).ok_or_else(|| {
@@ -66,7 +66,11 @@ impl DotNetType for MathType {
             "truncate" => Ok(Value::Float(f1("Truncate")?.trunc())),
             "round" => {
                 let x = f1("Round")?;
-                let digits = args.get(1).and_then(|v| v.to_i64()).unwrap_or(0).clamp(0, 15) as i32;
+                let digits = args
+                    .get(1)
+                    .and_then(|v| v.to_i64())
+                    .unwrap_or(0)
+                    .clamp(0, 15) as i32;
                 let factor = 10_f64.powi(digits);
                 Ok(Value::Float((x * factor).round_ties_even() / factor))
             }

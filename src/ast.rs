@@ -383,6 +383,7 @@ pub enum CastType {
     BoolArray,
     Object,
     Version,
+    Xml,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -1,6 +1,6 @@
 [package]
 name = "pwsh-rs"
-version = "0.1.30"
+version = "0.1.40"
 edition = "2024"
 description = "Fast native PowerShell 7 subset runner with transparent pwsh fallback, built for AI agents"
 license = "MIT"
@@ -35,8 +35,10 @@ windows-sys = { version = "0.101.0", features = [
     "Win32_System_JobObjects",
     "Win32_System_Memory",
     "Win32_System_Pipes",
+    "Win32_System_Power",
     "Win32_System_ProcessStatus",
     "Win32_System_Registry",
+    "Win32_System_Services",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
     "Win32_System_Time",

@@ -28,24 +28,31 @@ fn run_pwsh(script: &str) -> (i32, String, String) {
 #[test]
 fn get_process_by_id_name_wildcard_aliases_and_error_action() {
     // Query self by [Environment]::ProcessId and inspect structured fields via JSON
-    let (code, stdout, stderr) = run_pwsh(
-        "$p = Get-Process -Id ([Environment]::ProcessId); $p | ConvertTo-Json",
-    );
+    let (code, stdout, stderr) =
+        run_pwsh("$p = Get-Process -Id ([Environment]::ProcessId); $p | ConvertTo-Json");
     assert_eq!(code, 0, "stderr: {stderr}");
     let v: serde_json::Value =
         serde_json::from_str(&stdout).unwrap_or_else(|e| panic!("bad json ({e}): {stdout}"));
     assert!(v["Id"].as_i64().unwrap() > 0);
-    assert_eq!(v["ProcessName"].as_str().unwrap().to_ascii_lowercase(), "pwsh-rs");
+    assert_eq!(
+        v["ProcessName"].as_str().unwrap().to_ascii_lowercase(),
+        "pwsh-rs"
+    );
     assert_eq!(v["Name"].as_str().unwrap().to_ascii_lowercase(), "pwsh-rs");
-    assert!(v["WS"].as_i64().unwrap() > 0, "expected non-zero WorkingSet: {v}");
-    assert!(v["Threads"].as_i64().unwrap() > 0, "expected Threads > 0: {v}");
+    assert!(
+        v["WS"].as_i64().unwrap() > 0,
+        "expected non-zero WorkingSet: {v}"
+    );
+    assert!(
+        v["Threads"].as_i64().unwrap() > 0,
+        "expected Threads > 0: {v}"
+    );
     let path = v["Path"].as_str().unwrap().to_ascii_lowercase();
     assert!(path.ends_with("pwsh-rs.exe"), "unexpected Path: {path}");
 
     // Aliases ps / gps and .exe suffix tolerance + wildcard
-    let (code, stdout, stderr) = run_pwsh(
-        "((ps pwsh-rs.exe).Count -ge 1) -and ((gps 'pwsh-*').Count -ge 1)",
-    );
+    let (code, stdout, stderr) =
+        run_pwsh("((ps pwsh-rs.exe).Count -ge 1) -and ((gps 'pwsh-*').Count -ge 1)");
     assert_eq!(code, 0, "stderr: {stderr}");
     assert_eq!(stdout.trim(), "True");
 
@@ -91,9 +98,18 @@ fn start_process_and_stop_process_lifecycle_and_pipeline() {
     let parts: Vec<&str> = stdout.trim().split('|').collect();
     assert_eq!(parts.len(), 4, "unexpected output: {stdout}");
     let spawned_pid: u32 = parts[0].parse().expect("valid pid");
-    assert_eq!(parts[1], parts[0], "process should exist before Stop-Process");
-    assert_eq!(parts[2], parts[0], "Stop-Process -PassThru should return killed process");
-    assert_eq!(parts[3], "GONE", "process should be gone after Stop-Process");
+    assert_eq!(
+        parts[1], parts[0],
+        "process should exist before Stop-Process"
+    );
+    assert_eq!(
+        parts[2], parts[0],
+        "Stop-Process -PassThru should return killed process"
+    );
+    assert_eq!(
+        parts[3], "GONE",
+        "process should be gone after Stop-Process"
+    );
     assert!(!pwsh_rs::proc_guard::is_pid_alive(spawned_pid));
 
     // 2. Start-Process -Wait -WorkingDirectory -RedirectStandardOutput -PassThru
@@ -117,9 +133,13 @@ fn start_process_and_stop_process_lifecycle_and_pipeline() {
         "expected marker in redirected output, got: {captured}"
     );
     assert!(
-        captured
-            .to_ascii_lowercase()
-            .contains(&tmp.path().file_name().unwrap().to_string_lossy().to_ascii_lowercase()),
+        captured.to_ascii_lowercase().contains(
+            &tmp.path()
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .to_ascii_lowercase()
+        ),
         "expected working directory in output, got: {captured}"
     );
 }
@@ -161,9 +181,8 @@ fn get_net_tcp_connection_finds_live_listener_and_joins_process() {
     assert_ne!(code, 0);
     assert!(stderr.contains("Get-NetTCPConnection"), "stderr: {stderr}");
 
-    let (code, stdout, stderr) = run_pwsh(
-        "Get-NetTCPConnection -LocalPort 1 -OwningProcess 999999 -ea SilentlyContinue",
-    );
+    let (code, stdout, stderr) =
+        run_pwsh("Get-NetTCPConnection -LocalPort 1 -OwningProcess 999999 -ea SilentlyContinue");
     assert_eq!(code, 0, "stderr: {stderr}");
     assert!(stdout.trim().is_empty());
     assert!(stderr.trim().is_empty());

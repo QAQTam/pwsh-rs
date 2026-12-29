@@ -150,8 +150,9 @@ fn run_compress_archive(
         "fastest" => SimpleFileOptions::default()
             .compression_method(CompressionMethod::Deflated)
             .compression_level(Some(1)),
-        "nocompression" => SimpleFileOptions::default()
-            .compression_method(CompressionMethod::Stored),
+        "nocompression" => {
+            SimpleFileOptions::default().compression_method(CompressionMethod::Stored)
+        }
         other => {
             return Ok(BuiltinResult::error(format!(
                 "Compress-Archive: invalid -CompressionLevel '{}' (expected Optimal, Fastest, NoCompression){}",
@@ -226,10 +227,20 @@ fn run_compress_archive(
         let mut writer = ZipWriter::new(out_file);
 
         if existing_update {
-            let old_file = File::open(&dest_path)
-                .map_err(|e| format!("failed to open existing archive '{}': {}", dest_path.display(), e))?;
-            let mut old_zip = ZipArchive::new(old_file)
-                .map_err(|e| format!("failed to read existing archive '{}': {}", dest_path.display(), e))?;
+            let old_file = File::open(&dest_path).map_err(|e| {
+                format!(
+                    "failed to open existing archive '{}': {}",
+                    dest_path.display(),
+                    e
+                )
+            })?;
+            let mut old_zip = ZipArchive::new(old_file).map_err(|e| {
+                format!(
+                    "failed to read existing archive '{}': {}",
+                    dest_path.display(),
+                    e
+                )
+            })?;
             for idx in 0..old_zip.len() {
                 let mut old_entry = old_zip
                     .by_index(idx)
@@ -291,7 +302,9 @@ fn run_compress_archive(
             }
         }
 
-        writer.finish().map_err(|e| format!("failed finalizing zip: {}", e))?;
+        writer
+            .finish()
+            .map_err(|e| format!("failed finalizing zip: {}", e))?;
         Ok(())
     })();
 
@@ -577,7 +590,10 @@ fn expand_input_path(cwd: &Path, raw: &str, is_literal: bool) -> Vec<PathBuf> {
     }
 
     let resolved = resolve_path(cwd, raw);
-    let Some(file_pat) = resolved.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+    let Some(file_pat) = resolved
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+    else {
         return Vec::new();
     };
     let parent = resolved
@@ -603,8 +619,13 @@ fn collect_archive_entries(
     root_item: &Path,
     out: &mut Vec<(String, PathBuf, bool)>,
 ) -> Result<(), String> {
-    let meta = fs::metadata(root_item)
-        .map_err(|e| format!("failed reading metadata for '{}': {}", root_item.display(), e))?;
+    let meta = fs::metadata(root_item).map_err(|e| {
+        format!(
+            "failed reading metadata for '{}': {}",
+            root_item.display(),
+            e
+        )
+    })?;
     let root_name = root_item
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -658,11 +679,9 @@ fn walk_dir_for_zip(
 
 fn make_fs_entry(path: &Path) -> Option<FsEntry> {
     let meta = fs::metadata(path).ok()?;
-    let clean = strip_verbatim_prefix(&fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()));
-    let parent = clean
-        .parent()
-        .map(|p| p.to_path_buf())
-        .unwrap_or_default();
+    let clean =
+        strip_verbatim_prefix(&fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()));
+    let parent = clean.parent().map(|p| p.to_path_buf()).unwrap_or_default();
     let file_name = clean
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -675,5 +694,6 @@ fn make_fs_entry(path: &Path) -> Option<FsEntry> {
         is_dir: meta.is_dir(),
         len: if meta.is_dir() { 0 } else { meta.len() },
         mtime: meta.modified().unwrap_or(SystemTime::UNIX_EPOCH),
+        attrs: crate::value::metadata_file_attrs(&meta),
     })
 }

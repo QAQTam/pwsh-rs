@@ -172,7 +172,10 @@ impl DotNetObject for EncodingObj {
             "bodyname" | "webname" | "headername" => Value::String(self.web_name().into()),
             "encodingname" => Value::String(self.encoding_name().into()),
             "codepage" => Value::Int(self.code_page()),
-            "issinglebyte" => Value::Bool(matches!(self.kind, EncodingKind::Ascii | EncodingKind::Latin1)),
+            "issinglebyte" => Value::Bool(matches!(
+                self.kind,
+                EncodingKind::Ascii | EncodingKind::Latin1
+            )),
             _ => Value::Null,
         }
     }
@@ -201,7 +204,9 @@ impl DotNetObject for EncodingObj {
             "getpreamble" => Ok(InvokeResult::Value(bytes_to_value(self.preamble()))),
             "getbytecount" => {
                 let s = args.first().map(|v| v.to_ps_string()).unwrap_or_default();
-                Ok(InvokeResult::Value(Value::Int(self.encode(&s).len() as i64)))
+                Ok(InvokeResult::Value(
+                    Value::Int(self.encode(&s).len() as i64),
+                ))
             }
             "tostring" => Ok(InvokeResult::Value(Value::String(self.to_ps_string()))),
             _ => Err(DotNetError::UnknownMember {
@@ -528,9 +533,11 @@ impl DotNetType for ConvertType {
                 }
                 let mut out = Vec::with_capacity(clean.len() / 2);
                 for pair in clean.as_bytes().chunks_exact(2) {
-                    let pair_s = std::str::from_utf8(pair).map_err(|_| DotNetError::format("Invalid hex"))?;
-                    let b = u8::from_str_radix(pair_s, 16)
-                        .map_err(|_| DotNetError::format(format!("Invalid hex byte '{}'", pair_s)))?;
+                    let pair_s = std::str::from_utf8(pair)
+                        .map_err(|_| DotNetError::format("Invalid hex"))?;
+                    let b = u8::from_str_radix(pair_s, 16).map_err(|_| {
+                        DotNetError::format(format!("Invalid hex byte '{}'", pair_s))
+                    })?;
                     out.push(b);
                 }
                 Ok(bytes_to_value(&out))
@@ -547,7 +554,9 @@ impl DotNetType for ConvertType {
                     let s = v.to_ps_string();
                     let t = s.trim();
                     let stripped = if base == 16 {
-                        t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")).unwrap_or(t)
+                        t.strip_prefix("0x")
+                            .or_else(|| t.strip_prefix("0X"))
+                            .unwrap_or(t)
                     } else {
                         t
                     };
@@ -573,7 +582,9 @@ impl DotNetType for ConvertType {
                     return Ok(Value::String(String::new()));
                 };
                 if let Some(base_val) = args.get(1) {
-                    let n = v.to_i64().ok_or_else(|| DotNetError::arg("Expected integer"))?;
+                    let n = v
+                        .to_i64()
+                        .ok_or_else(|| DotNetError::arg("Expected integer"))?;
                     let base = base_val.to_i64().unwrap_or(10);
                     let s = match base {
                         2 => format!("{:b}", n),
@@ -697,7 +708,10 @@ impl DotNetObject for UriObj {
             "localpath" => {
                 let decoded = percent_decode(&self.path);
                 if cfg!(windows) && self.scheme == "file" {
-                    let s = decoded.strip_prefix('/').unwrap_or(&decoded).replace('/', "\\");
+                    let s = decoded
+                        .strip_prefix('/')
+                        .unwrap_or(&decoded)
+                        .replace('/', "\\");
                     Value::String(s)
                 } else {
                     Value::String(decoded)

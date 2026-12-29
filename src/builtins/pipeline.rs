@@ -34,8 +34,7 @@ fn run_where(
     let script_block = match args {
         [EvalArg::ScriptBlock(b)] => Some(b),
         [a, EvalArg::ScriptBlock(b)]
-            if a.as_str()
-                .is_some_and(|s| is_param(&s, &["-filterscript"])) =>
+            if a.as_str().is_some_and(|s| is_param(&s, &["-filterscript"])) =>
         {
             Some(b)
         }
@@ -310,21 +309,41 @@ fn push_select_prop_value(val: &Value, out: &mut Vec<SelectProp>) -> Result<(), 
             }
             Ok(())
         }
-        Value::Hashtable(entries) | Value::Object(entries) => {
+        Value::Hashtable(_) | Value::Object(_) => {
             let mut label: Option<String> = None;
             let mut expr_val: Option<&Value> = None;
-            for (k, v) in entries {
-                let kl = k.to_ascii_lowercase();
-                if matches!(kl.as_str(), "name" | "n" | "label" | "l")
-                    || ("name".starts_with(&kl) && !kl.is_empty())
-                    || ("label".starts_with(&kl) && !kl.is_empty())
-                {
-                    label = Some(v.to_ps_string());
-                } else if matches!(kl.as_str(), "expression" | "e")
-                    || ("expression".starts_with(&kl) && !kl.is_empty())
-                {
-                    expr_val = Some(v);
+            match val {
+                Value::Hashtable(ht) => {
+                    for (k, v) in ht.iter() {
+                        let kl = k.to_ascii_lowercase();
+                        if matches!(kl.as_str(), "name" | "n" | "label" | "l")
+                            || ("name".starts_with(&kl) && !kl.is_empty())
+                            || ("label".starts_with(&kl) && !kl.is_empty())
+                        {
+                            label = Some(v.to_ps_string());
+                        } else if matches!(kl.as_str(), "expression" | "e")
+                            || ("expression".starts_with(&kl) && !kl.is_empty())
+                        {
+                            expr_val = Some(v);
+                        }
+                    }
                 }
+                Value::Object(e) => {
+                    for (k, v) in e {
+                        let kl = k.to_ascii_lowercase();
+                        if matches!(kl.as_str(), "name" | "n" | "label" | "l")
+                            || ("name".starts_with(&kl) && !kl.is_empty())
+                            || ("label".starts_with(&kl) && !kl.is_empty())
+                        {
+                            label = Some(v.to_ps_string());
+                        } else if matches!(kl.as_str(), "expression" | "e")
+                            || ("expression".starts_with(&kl) && !kl.is_empty())
+                        {
+                            expr_val = Some(v);
+                        }
+                    }
+                }
+                _ => unreachable!(),
             }
             let Some(name) = label.filter(|s| !s.is_empty()) else {
                 return Err("Select-Object calculated property missing Name/Label".into());
@@ -493,13 +512,19 @@ fn run_select(
             let mut pairs = Vec::with_capacity(properties.len());
             for prop in &properties {
                 match prop {
-                    SelectProp::Name(p) if p == "*" => {
-                        if let Value::Object(entries) | Value::Hashtable(entries) = &item {
+                    SelectProp::Name(p) if p == "*" => match &item {
+                        Value::Object(entries) => {
                             for (k, v) in entries {
                                 pairs.push((k.clone(), v.clone()));
                             }
                         }
-                    }
+                        Value::Hashtable(ht) => {
+                            for (k, v) in ht.iter() {
+                                pairs.push((k.clone(), v.clone()));
+                            }
+                        }
+                        _ => {}
+                    },
                     SelectProp::Name(p) => {
                         pairs.push((p.clone(), item.get_property(p)));
                     }
@@ -527,7 +552,10 @@ fn run_select(
     if unique {
         let mut deduped: Vec<Value> = Vec::new();
         for item in projected {
-            if !deduped.iter().any(|existing| ps_equals(existing, &item, false)) {
+            if !deduped
+                .iter()
+                .any(|existing| ps_equals(existing, &item, false))
+            {
                 deduped.push(item);
             }
         }
@@ -727,15 +755,27 @@ fn run_measure(args: &[EvalArg], ctx: &mut BuiltinContext<'_>) -> Result<Builtin
         let obj = Value::Object(vec![
             (
                 "Lines".into(),
-                if do_line { Value::Int(lines_count) } else { Value::Null },
+                if do_line {
+                    Value::Int(lines_count)
+                } else {
+                    Value::Null
+                },
             ),
             (
                 "Words".into(),
-                if do_word { Value::Int(words_count) } else { Value::Null },
+                if do_word {
+                    Value::Int(words_count)
+                } else {
+                    Value::Null
+                },
             ),
             (
                 "Characters".into(),
-                if do_char { Value::Int(chars_count) } else { Value::Null },
+                if do_char {
+                    Value::Int(chars_count)
+                } else {
+                    Value::Null
+                },
             ),
             (
                 "Property".into(),
@@ -789,7 +829,11 @@ fn run_measure(args: &[EvalArg], ctx: &mut BuiltinContext<'_>) -> Result<Builtin
         ),
         (
             "Sum".into(),
-            if do_sum { Value::Float(sum) } else { Value::Null },
+            if do_sum {
+                Value::Float(sum)
+            } else {
+                Value::Null
+            },
         ),
         (
             "Maximum".into(),

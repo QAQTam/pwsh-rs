@@ -50,7 +50,11 @@ pub(super) fn ps_regex_split(
     let mut last_end = 0usize;
     for cap in selected {
         let m = cap.get(0).unwrap();
-        out.push(text.get(last_end..m.start()).unwrap_or_default().to_string());
+        out.push(
+            text.get(last_end..m.start())
+                .unwrap_or_default()
+                .to_string(),
+        );
         for g in 1..cap.len() {
             if explicit_capture && capture_names.get(g).copied().flatten().is_none() {
                 continue;
@@ -73,7 +77,10 @@ pub(super) fn make_typed_error_object(type_name: &str, msg: String) -> Value {
     Value::Object(vec![
         ("Message".into(), Value::String(msg.clone())),
         ("ErrorType".into(), Value::String(type_name.into())),
-        ("FullyQualifiedErrorId".into(), Value::String(type_name.into())),
+        (
+            "FullyQualifiedErrorId".into(),
+            Value::String(type_name.into()),
+        ),
         (
             "Exception".into(),
             crate::dotnet::collections::make_exception_value(type_name, msg),
@@ -85,7 +92,10 @@ pub(super) fn make_action_pref_stop_error(inner_type: &str, msg: String) -> Valu
     Value::Object(vec![
         ("Message".into(), Value::String(msg.clone())),
         ("ErrorType".into(), Value::String(inner_type.into())),
-        ("FullyQualifiedErrorId".into(), Value::String(inner_type.into())),
+        (
+            "FullyQualifiedErrorId".into(),
+            Value::String(inner_type.into()),
+        ),
         ("IsActionPreferenceStop".into(), Value::Bool(true)),
         (
             "Exception".into(),
@@ -95,8 +105,14 @@ pub(super) fn make_action_pref_stop_error(inner_type: &str, msg: String) -> Valu
 }
 
 pub(super) fn error_matches_catch_types(err: &Value, types: &[String]) -> bool {
-    let msg = err.get_property("Message").to_ps_string().to_ascii_lowercase();
-    let etype = err.get_property("ErrorType").to_ps_string().to_ascii_lowercase();
+    let msg = err
+        .get_property("Message")
+        .to_ps_string()
+        .to_ascii_lowercase();
+    let etype = err
+        .get_property("ErrorType")
+        .to_ps_string()
+        .to_ascii_lowercase();
     let etype_short = etype.rsplit('.').next().unwrap_or(&etype);
     let is_ap_stop = err.get_property("IsActionPreferenceStop").is_truthy();
     for t in types {
@@ -137,13 +153,18 @@ pub(super) fn error_matches_catch_types(err: &Value, types: &[String]) -> bool {
 
 pub(super) fn set_object_property(obj: &mut Value, prop: &str, new_val: Value) {
     match obj {
-        Value::Object(entries) | Value::Hashtable(entries) => {
-            if let Some((_, slot)) = entries.iter_mut().find(|(k, _)| k.eq_ignore_ascii_case(prop))
+        Value::Object(entries) => {
+            if let Some((_, slot)) = entries
+                .iter_mut()
+                .find(|(k, _)| k.eq_ignore_ascii_case(prop))
             {
                 *slot = new_val;
             } else {
                 entries.push((prop.to_string(), new_val));
             }
+        }
+        Value::Hashtable(ht) => {
+            ht.insert(prop.to_string(), new_val);
         }
         Value::DotNetObj(inner) => {
             if let Ok(mut guard) = inner.lock() {
@@ -156,9 +177,14 @@ pub(super) fn set_object_property(obj: &mut Value, prop: &str, new_val: Value) {
 
 pub(super) fn set_container_index(container: &mut Value, idx: &Value, new_val: Value) {
     match container {
-        Value::Hashtable(entries) | Value::Object(entries) => {
+        Value::Hashtable(ht) => {
+            ht.insert(idx.to_ps_string(), new_val);
+        }
+        Value::Object(entries) => {
             let key = idx.to_ps_string();
-            if let Some((_, slot)) = entries.iter_mut().find(|(k, _)| k.eq_ignore_ascii_case(&key))
+            if let Some((_, slot)) = entries
+                .iter_mut()
+                .find(|(k, _)| k.eq_ignore_ascii_case(&key))
             {
                 *slot = new_val;
             } else {

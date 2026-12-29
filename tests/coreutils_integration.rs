@@ -36,8 +36,11 @@ fn coreutils_hybrid_powershell_and_gnu_pipelines() {
     std::fs::create_dir_all(tmp.path().join("src")).unwrap();
     std::fs::write(tmp.path().join("src/main.rs"), "fn main() {}\r\n").unwrap();
     std::fs::write(tmp.path().join("src/lib.rs"), "pub fn hi() {}\r\n").unwrap();
-    std::fs::write(tmp.path().join("notes.txt"), "alpha,10\r\nbeta,20\r\nbeta,20\r\ngamma,30\r\n")
-        .unwrap();
+    std::fs::write(
+        tmp.path().join("notes.txt"),
+        "alpha,10\r\nbeta,20\r\nbeta,20\r\ngamma,30\r\n",
+    )
+    .unwrap();
 
     // 1. Direct `coreutils --version` works automatically via sibling discovery
     let ver = Command::new(pwsh_rs_bin())
@@ -231,7 +234,11 @@ fn smart_bilingual_routing_gnu_flags_and_shortcuts() {
         .unwrap();
     assert_eq!(cat_n.status.code(), Some(0));
     let cat_n_out = String::from_utf8_lossy(&cat_n.stdout);
-    assert!(cat_n_out.contains("1\tbeta") || cat_n_out.contains("1  beta"), "stdout: {:?}", cat_n_out);
+    assert!(
+        cat_n_out.contains("1\tbeta") || cat_n_out.contains("1  beta"),
+        "stdout: {:?}",
+        cat_n_out
+    );
 
     let sort_u = Command::new(pwsh_rs_bin())
         .args(["-NoProfile", "-Command", "Get-Content notes.txt | sort -u"])
@@ -265,7 +272,11 @@ fn smart_bilingual_routing_gnu_flags_and_shortcuts() {
         .unwrap();
     assert_eq!(gnu_ls.status.code(), Some(0));
     let gnu_ls_out = String::from_utf8_lossy(&gnu_ls.stdout);
-    assert!(!gnu_ls_out.contains("LastWriteTime"), "expected GNU ls, got:\n{}", gnu_ls_out);
+    assert!(
+        !gnu_ls_out.contains("LastWriteTime"),
+        "expected GNU ls, got:\n{}",
+        gnu_ls_out
+    );
     assert!(gnu_ls_out.contains("notes.txt"), "stdout:\n{}", gnu_ls_out);
 }
 
@@ -343,12 +354,18 @@ fn ps74_binary_raw_byte_pipe_and_redirection_plus_gcm_coreutils() {
 
     let tmp = TempDir::new().unwrap();
     // Arbitrary non-UTF-8 binary payload containing NUL bytes and raw LF (no CRLF)
-    let raw_bytes: Vec<u8> = vec![0x00, 0x01, 0x02, 0xFF, 0xFE, 0x0A, 0x89, 0x50, 0x4E, 0x47, 0x00];
+    let raw_bytes: Vec<u8> = vec![
+        0x00, 0x01, 0x02, 0xFF, 0xFE, 0x0A, 0x89, 0x50, 0x4E, 0x47, 0x00,
+    ];
     std::fs::write(tmp.path().join("bin.dat"), &raw_bytes).unwrap();
 
     // 1. Native-to-file redirection preserves exact binary bytes (PS 7.4 PSNativeCommandPreserveBytePipe)
     let redir = Command::new(pwsh_rs_bin())
-        .args(["-NoProfile", "-Command", "coreutils cat bin.dat > bin_copy.dat"])
+        .args([
+            "-NoProfile",
+            "-Command",
+            "coreutils cat bin.dat > bin_copy.dat",
+        ])
         .current_dir(tmp.path())
         .env("PS_LOG", "0")
         .env("PS_FALLBACK", "0")
@@ -361,10 +378,7 @@ fn ps74_binary_raw_byte_pipe_and_redirection_plus_gcm_coreutils() {
         String::from_utf8_lossy(&redir.stderr)
     );
     let copied = std::fs::read(tmp.path().join("bin_copy.dat")).unwrap();
-    assert_eq!(
-        copied, raw_bytes,
-        "binary redirection corrupted bytes!"
-    );
+    assert_eq!(copied, raw_bytes, "binary redirection corrupted bytes!");
 
     // 2. Native-to-native binary pipe preserves exact bytes (`sha256sum` matches direct file hash)
     let direct_hash = Command::new(pwsh_rs_bin())
@@ -375,7 +389,11 @@ fn ps74_binary_raw_byte_pipe_and_redirection_plus_gcm_coreutils() {
         .output()
         .unwrap();
     let piped_hash = Command::new(pwsh_rs_bin())
-        .args(["-NoProfile", "-Command", "coreutils cat bin.dat | sha256sum"])
+        .args([
+            "-NoProfile",
+            "-Command",
+            "coreutils cat bin.dat | sha256sum",
+        ])
         .current_dir(tmp.path())
         .env("PS_LOG", "0")
         .env("PS_FALLBACK", "0")

@@ -2,8 +2,6 @@ use std::env;
 use std::io::IsTerminal;
 use std::path::Path;
 
-use crate::platform;
-
 /// Official PowerShell 7 `$PSStyle` ANSI escape sequences
 /// (mirrored from `PowerShell/src/System.Management.Automation/FormatAndOutput/common/PSStyle.cs`).
 pub const RESET: &str = "\x1b[0m";
@@ -109,8 +107,7 @@ pub fn console_bg_sgr(name: &str) -> Option<&'static str> {
 }
 
 /// Pick the official `$PSStyle.FileInfo` ANSI prefix for a filesystem entry.
-pub fn fs_entry_color(path: &Path, is_dir: bool) -> Option<&'static str> {
-    let mode = platform::format_pwsh_mode(path);
+pub fn fs_entry_color(path: &Path, is_dir: bool, mode: &str) -> Option<&'static str> {
     if mode.starts_with('l') {
         return Some(FILE_SYMLINK);
     }

@@ -34,7 +34,10 @@ fn resolve_scope_target(scopes: &[ScopeFrame], spec: Option<&str>) -> Result<Sco
     }
 }
 
-fn collect_visible_vars(scopes: &[ScopeFrame], scope_spec: Option<&str>) -> Result<HashMap<String, Value>, String> {
+fn collect_visible_vars(
+    scopes: &[ScopeFrame],
+    scope_spec: Option<&str>,
+) -> Result<HashMap<String, Value>, String> {
     let len = scopes.len();
     if let Some(raw) = scope_spec {
         return match resolve_scope_target(scopes, Some(raw))? {
@@ -479,14 +482,15 @@ pub fn run_var_or_new_object_builtin(
                                         EvalArg::List(vs) => ctor_args.extend(vs.clone()),
                                         EvalArg::ScriptBlock(_) => {}
                                     },
-                                    "-property" => {
-                                        if let EvalArg::Value(
-                                            Value::Hashtable(entries) | Value::Object(entries),
-                                        ) = &args[i + 1]
-                                        {
+                                    "-property" => match &args[i + 1] {
+                                        EvalArg::Value(Value::Hashtable(ht)) => {
+                                            props = Some(ht.to_entries_vec());
+                                        }
+                                        EvalArg::Value(Value::Object(entries)) => {
                                             props = Some(entries.clone());
                                         }
-                                    }
+                                        _ => {}
+                                    },
                                     _ => {}
                                 }
                                 i += 2;
@@ -523,12 +527,9 @@ pub fn run_var_or_new_object_builtin(
                 )]));
             }
 
-            let ctx = crate::dotnet::DotNetCtx {
-                cwd,
-                env_map,
-            };
+            let ctx = crate::dotnet::DotNetCtx { cwd, env_map };
             match crate::dotnet::registry().resolve(&tn) {
-                Some(ty) => match ty.construct(&ctor_args, &ctx) {
+                Some(ty) => match ty.construct_named(&tn, &ctor_args, &ctx) {
                     Ok(v) => Ok(BuiltinResult::values(vec![v])),
                     Err(e) => Ok(BuiltinResult::error(format!(
                         "New-Object: Cannot create type '{}': {:?}{}",

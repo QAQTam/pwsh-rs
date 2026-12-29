@@ -5,11 +5,11 @@ use crate::builtins::EvalArg;
 use crate::dotnet::{self, DotNetCtx};
 use crate::value::Value;
 
+use super::Executor;
 use super::ops::{
     collapse_values, eval_add, eval_arg_to_value, eval_sub, make_typed_error_object,
     set_container_index, set_object_property,
 };
-use super::Executor;
 
 /// One lexical/dynamic PowerShell variable scope frame.
 /// `scopes[0]` is Global; `.ps1` scripts push `is_script = true`; functions and
@@ -42,62 +42,163 @@ impl ScopeFrame {
     }
 }
 
+/// Update an existing slot without allocating a new key. Returns the value if no slot exists.
+fn replace_if_present(
+    map: &mut HashMap<String, Value>,
+    name: &str,
+    value: Value,
+) -> Result<(), Value> {
+    if let Some(slot) = map.get_mut(name) {
+        *slot = value;
+        return Ok(());
+    }
+    if name.bytes().any(|b| b.is_ascii_uppercase()) {
+        let key = name.to_ascii_lowercase();
+        if let Some(slot) = map.get_mut(&key) {
+            *slot = value;
+            return Ok(());
+        }
+    }
+    Err(value)
+}
+
+fn remove_var_key(map: &mut HashMap<String, Value>, name: &str) {
+    if map.remove(name).is_none() && name.bytes().any(|b| b.is_ascii_uppercase()) {
+        map.remove(&name.to_ascii_lowercase());
+    }
+}
+
+fn owned_var_key(name: &str) -> String {
+    if name.bytes().any(|b| b.is_ascii_uppercase()) {
+        name.to_ascii_lowercase()
+    } else {
+        name.to_string()
+    }
+}
+
 impl Executor {
     pub(super) fn script_scope_index(&self) -> usize {
-        self.scopes
-            .iter()
-            .rposition(|f| f.is_script)
-            .unwrap_or(0)
+        self.scopes.iter().rposition(|f| f.is_script).unwrap_or(0)
     }
 
     pub(super) fn resolve_raw_var(&self, scope: VarScope, key: &str) -> Option<&Value> {
-        let len = self.scopes.len();
-        if len == 0 {
-            return None;
-        }
-        match scope {
-            VarScope::Global => {
-                let f = &self.scopes[0];
-                if len == 1 {
-                    f.private_vars.get(key).or_else(|| f.vars.get(key))
-                } else {
-                    f.vars.get(key)
-                }
-            }
-            VarScope::Script => {
-                let idx = self.script_scope_index();
-                let f = &self.scopes[idx];
-                if idx + 1 == len {
-                    f.private_vars.get(key).or_else(|| f.vars.get(key))
-                } else {
-                    f.vars.get(key)
-                }
-            }
-            VarScope::Local | VarScope::Private => {
-                let f = &self.scopes[len - 1];
-                f.private_vars.get(key).or_else(|| f.vars.get(key))
-            }
-            VarScope::Unqualified => {
-                let top = &self.scopes[len - 1];
-                if let Some(v) = top.private_vars.get(key).or_else(|| top.vars.get(key)) {
-                    return Some(v);
-                }
-                for f in self.scopes[..len - 1].iter().rev() {
-                    if let Some(v) = f.vars.get(key) {
-                        return Some(v);
-                    }
-                }
-                None
-            }
+        resolve_raw_var_in_scopes(&self.scopes, scope, key)
+    }
+
+    pub(super) fn invalidate_utf16_cache(&mut self, key: &str) {
+        if !self.utf16_cache.is_empty() {
+            self.utf16_cache.remove(key);
         }
     }
 
-    pub(super) fn get_var_mut_scoped(
+    pub(super) fn clear_utf16_cache(&mut self) {
+        if !self.utf16_cache.is_empty() {
+            self.utf16_cache.clear();
+        }
+    }
+
+    pub(super) fn try_get_cached_utf16_str_len(&mut self, expr: &Expr) -> Option<i64> {
+        let (scope, name) = match expr {
+            Expr::Var(n) => (VarScope::Unqualified, n.as_str()),
+            Expr::ScopedVar(s, n) => (*s, n.as_str()),
+            _ => return None,
+        };
+        if scope == VarScope::Unqualified && is_dynamic_auto_var(name) {
+            return None;
+        }
+        let lower_owned;
+        let key = if name.bytes().any(|b| b.is_ascii_uppercase()) {
+            lower_owned = name.to_ascii_lowercase();
+            lower_owned.as_str()
+        } else {
+            name
+        };
+        let Value::String(s) = resolve_raw_var_in_scopes(&self.scopes, scope, key)? else {
+            return None;
+        };
+        if s.is_ascii() {
+            return Some(s.len() as i64);
+        }
+        if s.len() < super::UTF16_CACHE_MIN_BYTES {
+            return Some(s.encode_utf16().count() as i64);
+        }
+        let ptr = s.as_ptr() as usize;
+        let byte_len = s.len();
+        if let Some((cp, cl, units)) = self.utf16_cache.get(key) {
+            if *cp == ptr && *cl == byte_len {
+                return Some(units.len() as i64);
+            }
+        }
+        let units: Vec<u16> = s.encode_utf16().collect();
+        let len = units.len() as i64;
+        if self.utf16_cache.len() >= super::MAX_UTF16_CACHE {
+            self.utf16_cache.clear();
+        }
+        self.utf16_cache
+            .insert(key.to_string(), (ptr, byte_len, units));
+        Some(len)
+    }
+
+    pub(super) fn try_get_cached_utf16_str_index(
         &mut self,
-        scope: VarScope,
-        name: &str,
-    ) -> Option<&mut Value> {
+        expr: &Expr,
+        idx: &Value,
+    ) -> Option<Value> {
+        if matches!(idx, Value::Array(_)) {
+            return None;
+        }
+        let (scope, name) = match expr {
+            Expr::Var(n) => (VarScope::Unqualified, n.as_str()),
+            Expr::ScopedVar(s, n) => (*s, n.as_str()),
+            _ => return None,
+        };
+        if scope == VarScope::Unqualified && is_dynamic_auto_var(name) {
+            return None;
+        }
+        let lower_owned;
+        let key = if name.bytes().any(|b| b.is_ascii_uppercase()) {
+            lower_owned = name.to_ascii_lowercase();
+            lower_owned.as_str()
+        } else {
+            name
+        };
+        let Value::String(s) = resolve_raw_var_in_scopes(&self.scopes, scope, key)? else {
+            return None;
+        };
+        if s.is_ascii() || s.len() < super::UTF16_CACHE_MIN_BYTES {
+            return None;
+        }
+        let Some(i) = idx.to_i64() else {
+            return Some(Value::Null);
+        };
+        let ptr = s.as_ptr() as usize;
+        let byte_len = s.len();
+        let needs_build = match self.utf16_cache.get(key) {
+            Some((cp, cl, _)) => !(*cp == ptr && *cl == byte_len),
+            None => true,
+        };
+        if needs_build {
+            let units: Vec<u16> = s.encode_utf16().collect();
+            if self.utf16_cache.len() >= super::MAX_UTF16_CACHE {
+                self.utf16_cache.clear();
+            }
+            self.utf16_cache
+                .insert(key.to_string(), (ptr, byte_len, units));
+        }
+        let (_, _, units) = self.utf16_cache.get(key)?;
+        let len = units.len() as i64;
+        let pos = if i < 0 { len + i } else { i };
+        if pos >= 0 && pos < len {
+            let u = units[pos as usize];
+            Some(crate::dotnet::primitives::make_char_from_utf16(u))
+        } else {
+            Some(Value::Null)
+        }
+    }
+
+    pub(super) fn get_var_mut_scoped(&mut self, scope: VarScope, name: &str) -> Option<&mut Value> {
         let key = name.to_ascii_lowercase();
+        self.invalidate_utf16_cache(&key);
         let len = self.scopes.len();
         if len == 0 {
             return None;
@@ -187,43 +288,66 @@ impl Executor {
     }
 
     pub(super) fn set_var_scoped(&mut self, scope: VarScope, name: &str, value: Value) {
-        let key = name.to_ascii_lowercase();
+        if !self.utf16_cache.is_empty() {
+            if name.bytes().any(|b| b.is_ascii_uppercase()) {
+                self.utf16_cache.remove(&name.to_ascii_lowercase());
+            } else {
+                self.utf16_cache.remove(name);
+            }
+        }
         let len = self.scopes.len();
         if len == 0 {
             self.scopes.push(ScopeFrame::new_script());
+            self.clear_utf16_cache();
         }
         let len = self.scopes.len();
         match scope {
             VarScope::Global => {
                 if len == 1 {
-                    self.scopes[0].private_vars.remove(&key);
+                    remove_var_key(&mut self.scopes[0].private_vars, name);
                 }
-                self.scopes[0].vars.insert(key, value);
+                let value = match replace_if_present(&mut self.scopes[0].vars, name, value) {
+                    Ok(()) => return,
+                    Err(v) => v,
+                };
+                self.scopes[0].vars.insert(owned_var_key(name), value);
             }
             VarScope::Script => {
                 let idx = self.script_scope_index();
                 if idx + 1 == len {
-                    self.scopes[idx].private_vars.remove(&key);
+                    remove_var_key(&mut self.scopes[idx].private_vars, name);
                 }
-                self.scopes[idx].vars.insert(key, value);
+                let value = match replace_if_present(&mut self.scopes[idx].vars, name, value) {
+                    Ok(()) => return,
+                    Err(v) => v,
+                };
+                self.scopes[idx].vars.insert(owned_var_key(name), value);
             }
             VarScope::Private => {
                 let top = &mut self.scopes[len - 1];
                 // Match PowerShell 7: if the variable already exists as non-private in the
                 // current scope, `$private:x = ...` updates it without flipping its Private option.
-                if let Some(slot) = top.vars.get_mut(&key) {
-                    *slot = value;
-                } else {
-                    top.private_vars.insert(key, value);
-                }
+                let value = match replace_if_present(&mut top.vars, name, value) {
+                    Ok(()) => return,
+                    Err(v) => v,
+                };
+                let value = match replace_if_present(&mut top.private_vars, name, value) {
+                    Ok(()) => return,
+                    Err(v) => v,
+                };
+                top.private_vars.insert(owned_var_key(name), value);
             }
             VarScope::Local | VarScope::Unqualified => {
                 let top = &mut self.scopes[len - 1];
-                if let Some(slot) = top.private_vars.get_mut(&key) {
-                    *slot = value;
-                } else {
-                    top.vars.insert(key, value);
-                }
+                let value = match replace_if_present(&mut top.private_vars, name, value) {
+                    Ok(()) => return,
+                    Err(v) => v,
+                };
+                let value = match replace_if_present(&mut top.vars, name, value) {
+                    Ok(()) => return,
+                    Err(v) => v,
+                };
+                top.vars.insert(owned_var_key(name), value);
             }
         }
     }
@@ -233,12 +357,14 @@ impl Executor {
     }
 
     pub(super) fn insert_top_raw(&mut self, name: &str, value: Value) -> Option<Value> {
+        self.invalidate_utf16_cache(name);
         self.scopes
             .last_mut()
             .and_then(|top| top.vars.insert(name.to_string(), value))
     }
 
     pub(super) fn restore_top_raw(&mut self, name: &str, prev: Option<Value>) {
+        self.invalidate_utf16_cache(name);
         if let Some(top) = self.scopes.last_mut() {
             match prev {
                 Some(old) => {
@@ -315,6 +441,68 @@ impl Executor {
         Ok(Value::String(out))
     }
 
+    pub(super) fn is_pure_var_read_expr(expr: &Expr) -> bool {
+        match expr {
+            Expr::Null
+            | Expr::Bool(_)
+            | Expr::Int(_)
+            | Expr::Float(_)
+            | Expr::Var(_)
+            | Expr::ScopedVar(_, _)
+            | Expr::EnvVar(_)
+            | Expr::UsingVar(_)
+            | Expr::TypeLiteral(_) => true,
+            Expr::String(w) => w.parts.iter().all(|p| !matches!(p, WordPart::SubExpr(_))),
+            Expr::Binary { lhs, rhs, .. } => {
+                Self::is_pure_var_read_expr(lhs) && Self::is_pure_var_read_expr(rhs)
+            }
+            Expr::Unary { expr, .. } | Expr::Cast { expr, .. } => Self::is_pure_var_read_expr(expr),
+            Expr::ArrayLiteral(items) => items.iter().all(Self::is_pure_var_read_expr),
+            _ => false,
+        }
+    }
+
+    /// Borrow a variable directly when it refers to a plain scoped variable (not a
+    /// dynamic automatic variable like `$null`, `$true`, `$psitem`, `$error`, etc.).
+    pub(super) fn try_borrow_var(&self, expr: &Expr) -> Option<&Value> {
+        let (scope, name) = match expr {
+            Expr::Var(n) => (VarScope::Unqualified, n.as_str()),
+            Expr::ScopedVar(s, n) => (*s, n.as_str()),
+            _ => return None,
+        };
+        if scope == VarScope::Unqualified {
+            let is_auto = name.eq_ignore_ascii_case("null")
+                || name.eq_ignore_ascii_case("true")
+                || name.eq_ignore_ascii_case("false")
+                || name == "?"
+                || name.eq_ignore_ascii_case("lastexitcode")
+                || name.eq_ignore_ascii_case("psitem")
+                || name.eq_ignore_ascii_case("home")
+                || name.eq_ignore_ascii_case("pid")
+                || name.eq_ignore_ascii_case("pwd")
+                || name.eq_ignore_ascii_case("iswindows")
+                || name.eq_ignore_ascii_case("islinux")
+                || name.eq_ignore_ascii_case("ismacos")
+                || name.eq_ignore_ascii_case("iscoreclr")
+                || name.eq_ignore_ascii_case("psedition")
+                || name.eq_ignore_ascii_case("psversiontable")
+                || name.eq_ignore_ascii_case("error")
+                || name.eq_ignore_ascii_case("psboundparameters")
+                || name.eq_ignore_ascii_case("erroractionpreference")
+                || name.eq_ignore_ascii_case("psnativecommanduseerroractionpreference")
+                || name.eq_ignore_ascii_case("myinvocation");
+            if is_auto {
+                return None;
+            }
+        }
+        if name.bytes().any(|b| b.is_ascii_uppercase()) {
+            let lower = name.to_ascii_lowercase();
+            self.resolve_raw_var(scope, &lower)
+        } else {
+            self.resolve_raw_var(scope, name)
+        }
+    }
+
     pub(super) fn resolve_var(&self, name: &str) -> Value {
         self.resolve_var_scoped(VarScope::Unqualified, name)
     }
@@ -382,14 +570,14 @@ impl Executor {
                             Value::String(format!("pwsh-rs {}", env!("CARGO_PKG_VERSION"))),
                         ));
                     }
-                    return Value::Hashtable(entries);
+                    return Value::Hashtable(crate::value::PsHashtable::from_entries(entries));
                 }
                 "error" => return Value::Array(self.error_stack.clone()),
                 "psboundparameters" => {
                     return self
                         .resolve_raw_var(VarScope::Local, "psboundparameters")
                         .cloned()
-                        .unwrap_or_else(|| Value::Hashtable(Vec::new()));
+                        .unwrap_or_else(|| Value::Hashtable(crate::value::PsHashtable::new()));
                 }
                 "erroractionpreference" => {
                     return self
@@ -406,6 +594,7 @@ impl Executor {
                         .cloned()
                         .unwrap_or(Value::Bool(false));
                 }
+                "myinvocation" => return self.my_invocation_value(),
                 _ => {}
             }
         }
@@ -430,6 +619,68 @@ impl Executor {
             .unwrap_or(Value::Null)
     }
 
+    fn auto_string(&self, name: &str) -> String {
+        self.resolve_raw_var(VarScope::Unqualified, name)
+            .map(|v| v.to_ps_string())
+            .unwrap_or_default()
+    }
+
+    fn my_invocation_value(&self) -> Value {
+        let script_path = self.auto_string("pscommandpath");
+        let (name, invocation_name, command_type) =
+            if let Some(frame) = self.invocation_stack.last() {
+                (
+                    frame.name.clone(),
+                    frame.invocation_name.clone(),
+                    frame.command_type,
+                )
+            } else {
+                let file_name = std::path::Path::new(&script_path)
+                    .file_name()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let kind = if script_path.is_empty() {
+                    "Script"
+                } else {
+                    "ExternalScript"
+                };
+                (file_name.clone(), file_name, kind)
+            };
+        let script_root = if script_path.is_empty() {
+            self.auto_string("psscriptroot")
+        } else {
+            std::path::Path::new(&script_path)
+                .parent()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        };
+        let command_path = if command_type == "Function" {
+            script_path.clone()
+        } else {
+            script_path.clone()
+        };
+        let my_command = Value::Object(vec![
+            ("Name".into(), Value::String(name)),
+            ("Path".into(), Value::String(command_path)),
+            ("CommandType".into(), Value::String(command_type.into())),
+            ("Source".into(), Value::String(script_path.clone())),
+        ]);
+        let bound = self.resolve_var("psboundparameters");
+        let unbound = self
+            .resolve_raw_var(VarScope::Unqualified, "args")
+            .cloned()
+            .unwrap_or_else(|| Value::Array(Vec::new()));
+        Value::Object(vec![
+            ("MyCommand".into(), my_command),
+            ("InvocationName".into(), Value::String(invocation_name)),
+            ("ScriptName".into(), Value::String(script_path.clone())),
+            ("PSCommandPath".into(), Value::String(script_path)),
+            ("PSScriptRoot".into(), Value::String(script_root)),
+            ("Line".into(), Value::String(String::new())),
+            ("BoundParameters".into(), bound),
+            ("UnboundArguments".into(), unbound),
+        ])
+    }
 
     pub(super) fn cast_value(&self, cast: CastType, val: Value) -> Result<Value, String> {
         match cast {
@@ -448,9 +699,15 @@ impl Executor {
             CastType::String => Ok(Value::String(val.to_ps_string())),
             CastType::Bool => Ok(Value::Bool(val.is_truthy())),
             CastType::Char => match val {
-                Value::Int(n) => char::from_u32(n as u32)
-                    .map(|c| Value::String(c.to_string()))
-                    .ok_or_else(|| format!("cannot cast {} to [char]", n)),
+                Value::Int(n) if (0..=0xFFFF).contains(&n) => {
+                    Ok(crate::dotnet::primitives::make_char_from_utf16(n as u16))
+                }
+                Value::Int(n) => Err(format!("cannot cast {} to [char]", n)),
+                Value::DotNetObj(ref obj)
+                    if obj.try_lock().ok().and_then(|g| g.as_char_code()).is_some() =>
+                {
+                    Ok(val)
+                }
                 other => {
                     let s = other.to_ps_string();
                     let ch = s.chars().next().unwrap_or('\0');
@@ -459,11 +716,14 @@ impl Executor {
             },
             CastType::Void => Ok(Value::Null),
             CastType::PSCustomObject => match val {
-                Value::Hashtable(entries) => Ok(Value::Object(entries)),
+                Value::Hashtable(ht) => Ok(Value::Object(ht.into_entries())),
                 other => Ok(other),
             },
             CastType::Ordered | CastType::Hashtable => match val {
-                Value::Hashtable(entries) | Value::Object(entries) => Ok(Value::Hashtable(entries)),
+                Value::Hashtable(ht) => Ok(Value::Hashtable(ht)),
+                Value::Object(entries) => Ok(Value::Hashtable(
+                    crate::value::PsHashtable::from_entries(entries),
+                )),
                 other => Ok(other),
             },
             CastType::Array | CastType::ObjectArray => {
@@ -530,6 +790,7 @@ impl Executor {
                 ty.invoke_static("Parse", &[val], &ctx)
                     .map_err(|e| format!("{:?}", e))
             }
+            CastType::Xml => crate::dotnet::xml::cast_to_xml(val),
         }
     }
 
@@ -661,13 +922,12 @@ impl Executor {
                         eval_sub(&cur, &rhs_val)?
                     }
                 };
-                let new_val = if let Some(cast) =
-                    self.get_var_constraint(VarScope::Unqualified, name)
-                {
-                    self.cast_value(cast, new_val)?
-                } else {
-                    new_val
-                };
+                let new_val =
+                    if let Some(cast) = self.get_var_constraint(VarScope::Unqualified, name) {
+                        self.cast_value(cast, new_val)?
+                    } else {
+                        new_val
+                    };
                 self.set_var_scoped(VarScope::Unqualified, name, new_val.clone());
                 Ok(new_val)
             }
@@ -816,30 +1076,32 @@ impl Executor {
     /// Populate PowerShell's `$matches` hashtable following .NET regex group numbering:
     /// `0` = full match, `1..` = unnamed groups in order, named groups stored by name.
     pub(super) fn populate_regex_matches(&mut self, re: &regex::Regex, caps: &regex::Captures<'_>) {
-        let mut entries: Vec<(String, Value)> = Vec::new();
+        let mut ht = crate::value::PsHashtable::with_capacity(caps.len());
         if let Some(m0) = caps.get(0) {
-            entries.push(("0".into(), Value::String(m0.as_str().to_string())));
+            ht.insert("0".into(), Value::String(m0.as_str().to_string()));
         }
-        let mut unnamed_idx = 1usize;
-        for (i, name_opt) in re.capture_names().enumerate().skip(1) {
-            if let Some(gm) = caps.get(i) {
-                match name_opt {
-                    Some(name) => {
-                        entries.push((name.to_string(), Value::String(gm.as_str().to_string())));
+        if re.captures_len() > 1 {
+            let mut unnamed_idx = 1usize;
+            for (i, name_opt) in re.capture_names().enumerate().skip(1) {
+                if let Some(gm) = caps.get(i) {
+                    match name_opt {
+                        Some(name) => {
+                            ht.insert(name.to_string(), Value::String(gm.as_str().to_string()));
+                        }
+                        None => {
+                            ht.insert(
+                                unnamed_idx.to_string(),
+                                Value::String(gm.as_str().to_string()),
+                            );
+                            unnamed_idx += 1;
+                        }
                     }
-                    None => {
-                        entries.push((
-                            unnamed_idx.to_string(),
-                            Value::String(gm.as_str().to_string()),
-                        ));
-                        unnamed_idx += 1;
-                    }
+                } else if name_opt.is_none() {
+                    unnamed_idx += 1;
                 }
-            } else if name_opt.is_none() {
-                unnamed_idx += 1;
             }
         }
-        self.insert_top_raw("matches", Value::Hashtable(entries));
+        self.insert_top_raw("matches", Value::Hashtable(ht));
     }
 
     pub(super) fn ps_as_type(&self, val: &Value, type_val: &Value) -> Value {
@@ -853,14 +1115,20 @@ impl Executor {
             }
             "string" | "system.string" => Value::String(val.to_ps_string()),
             "bool" | "boolean" | "system.boolean" => Value::Bool(val.is_truthy()),
-            "char" | "system.char" => self.cast_value(CastType::Char, val.clone()).unwrap_or(Value::Null),
+            "char" | "system.char" => self
+                .cast_value(CastType::Char, val.clone())
+                .unwrap_or(Value::Null),
             "hashtable" | "system.collections.hashtable" => match val {
-                Value::Hashtable(e) | Value::Object(e) => Value::Hashtable(e.clone()),
+                Value::Hashtable(ht) => Value::Hashtable(ht.clone()),
+                Value::Object(e) => {
+                    Value::Hashtable(crate::value::PsHashtable::from_entries(e.clone()))
+                }
                 _ => Value::Null,
             },
             "pscustomobject" | "psobject" | "system.management.automation.pscustomobject" => {
                 match val {
-                    Value::Hashtable(e) | Value::Object(e) => Value::Object(e.clone()),
+                    Value::Hashtable(ht) => Value::Object(ht.to_entries_vec()),
+                    Value::Object(e) => Value::Object(e.clone()),
                     _ => Value::Null,
                 }
             }
@@ -869,6 +1137,9 @@ impl Executor {
                 Value::Null => Value::Null,
                 other => Value::Array(vec![other.clone()]),
             },
+            "xml" | "system.xml.xmldocument" => {
+                return crate::dotnet::xml::cast_to_xml(val.clone()).unwrap_or(Value::Null);
+            }
             "datetime" | "system.datetime" => {
                 let s = val.to_ps_string();
                 if s.parse::<jiff::civil::DateTime>().is_ok()
@@ -937,12 +1208,14 @@ impl Executor {
         };
 
         if has_named_blocks {
-            if let [Statement::NamedBlocks {
-                begin,
-                process,
-                end,
-                clean,
-            }] = &script.statements[start_idx..]
+            if let [
+                Statement::NamedBlocks {
+                    begin,
+                    process,
+                    end,
+                    clean,
+                },
+            ] = &script.statements[start_idx..]
             {
                 let vfp_params = match script.statements.first() {
                     Some(Statement::Param(params)) => params.as_slice(),
@@ -1060,9 +1333,8 @@ impl Executor {
             }
         }
         if let Some((ref pattern, ref err_msg)) = p.validate_pattern {
-            let re = regex::RegexBuilder::new(pattern)
-                .case_insensitive(true)
-                .build()
+            let re = self
+                .get_or_compile_regex(pattern, true, false, false, false)
                 .map_err(|e| format!("Invalid ValidatePattern '{}': {}", pattern, e))?;
             let check_one = |item: &Value| -> Result<(), String> {
                 let s = item.to_ps_string();
@@ -1121,8 +1393,7 @@ impl Executor {
     }
 
     fn param_matches_flag(p: &ParamDef, flag: &str) -> bool {
-        p.name.eq_ignore_ascii_case(flag)
-            || p.aliases.iter().any(|a| a.eq_ignore_ascii_case(flag))
+        p.name.eq_ignore_ascii_case(flag) || p.aliases.iter().any(|a| a.eq_ignore_ascii_case(flag))
     }
 
     pub(super) fn bind_params(
@@ -1154,8 +1425,9 @@ impl Executor {
                 if let Some(flag_raw) = s.strip_prefix('-') {
                     // Support colon-attached syntax: `-ReadOnly:$CheckOnly` -> `"-ReadOnly:True"` / `"-ReadOnly:False"`
                     if let Some((flag, colon_val)) = flag_raw.split_once(':') {
-                        if let Some(pidx) =
-                            params.iter().position(|p| Self::param_matches_flag(p, flag))
+                        if let Some(pidx) = params
+                            .iter()
+                            .position(|p| Self::param_matches_flag(p, flag))
                         {
                             record_param_set(&params[pidx], &mut bound_sets);
                             if params[pidx].is_switch {
@@ -1214,10 +1486,7 @@ impl Executor {
                     (Some(aset), Some(psn)) => psn.eq_ignore_ascii_case(aset),
                     _ => true,
                 };
-                bound[idx].is_none()
-                    && !p.is_switch
-                    && !p.value_from_remaining_args
-                    && set_ok
+                bound[idx].is_none() && !p.is_switch && !p.value_from_remaining_args && set_ok
             })
             .collect();
         pos_order.sort_by_key(|&idx| match params[idx].position {
@@ -1376,7 +1645,12 @@ impl Executor {
             self.set_var_scoped(VarScope::Local, &p.name, final_val);
         }
 
-        self.insert_top_raw("psboundparameters", Value::Hashtable(bound_params_entries));
+        self.insert_top_raw(
+            "psboundparameters",
+            Value::Hashtable(crate::value::PsHashtable::from_entries(
+                bound_params_entries,
+            )),
+        );
         self.insert_top_raw("args", Value::Array(extra_positional));
         Ok(())
     }
@@ -1388,7 +1662,22 @@ impl Executor {
         input: &[Value],
         from_pipeline_upstream: bool,
     ) -> Result<Vec<Value>, String> {
+        if self.call_depth >= super::MAX_CALL_DEPTH {
+            self.thrown = Some(make_typed_error_object(
+                "System.Management.Automation.ScriptCallDepthException",
+                "The script failed due to call depth overflow.".into(),
+            ));
+            self.last_success = false;
+            return Ok(Vec::new());
+        }
+        self.call_depth += 1;
         self.scopes.push(ScopeFrame::new_local());
+        self.invocation_stack.push(super::InvocationFrame {
+            name: func.name.clone(),
+            invocation_name: func.name.clone(),
+            command_type: "Function",
+        });
+        self.clear_utf16_cache();
         let saved_return = std::mem::replace(&mut self.return_signal, false);
 
         let mut out = Vec::new();
@@ -1402,12 +1691,18 @@ impl Executor {
         );
         if let Err(e) = bind_res {
             self.scopes.pop();
+            self.invocation_stack.pop();
+            self.clear_utf16_cache();
             self.return_signal = saved_return;
+            self.call_depth -= 1;
             return Err(e);
         }
         if self.thrown.is_some() {
             self.scopes.pop();
+            self.invocation_stack.pop();
+            self.clear_utf16_cache();
             self.return_signal = saved_return;
+            self.call_depth -= 1;
             return Ok(out);
         }
 
@@ -1433,7 +1728,10 @@ impl Executor {
         }
 
         self.scopes.pop();
+        self.invocation_stack.pop();
+        self.clear_utf16_cache();
         self.return_signal = saved_return;
+        self.call_depth -= 1;
         exec_res?;
         Ok(out)
     }
@@ -1482,8 +1780,8 @@ impl Executor {
                     .last()
                     .and_then(|f| f.vars.get("psboundparameters"))
                 {
-                    Some(Value::Hashtable(entries)) => {
-                        entries.iter().map(|(k, _)| k.to_ascii_lowercase()).collect()
+                    Some(Value::Hashtable(ht)) => {
+                        ht.iter().map(|(k, _)| k.to_ascii_lowercase()).collect()
                     }
                     _ => Vec::new(),
                 };
@@ -1543,9 +1841,7 @@ impl Executor {
                         self.exec_statements(&p.statements, Some(out), false)?;
                         // In PowerShell, `return` inside `process {}` only ends the current item's invocation.
                         self.return_signal = false;
-                        if self.thrown.is_some()
-                            || self.terminated
-                            || self.explicit_exit.is_some()
+                        if self.thrown.is_some() || self.terminated || self.explicit_exit.is_some()
                         {
                             break;
                         }
@@ -1608,7 +1904,17 @@ impl Executor {
         input: &[Value],
         frame: ScopeFrame,
     ) -> Result<Vec<Value>, String> {
+        if self.call_depth >= super::MAX_CALL_DEPTH {
+            self.thrown = Some(make_typed_error_object(
+                "System.Management.Automation.ScriptCallDepthException",
+                "The script failed due to call depth overflow.".into(),
+            ));
+            self.last_success = false;
+            return Ok(Vec::new());
+        }
+        self.call_depth += 1;
         self.scopes.push(frame);
+        self.clear_utf16_cache();
         let saved_return = std::mem::replace(&mut self.return_signal, false);
 
         let mut out = Vec::new();
@@ -1634,12 +1940,16 @@ impl Executor {
         let start_idx = if let Some(Statement::Param(params)) = script.statements.first() {
             if let Err(e) = self.bind_params(params, args, input, has_process, false, None) {
                 self.scopes.pop();
+                self.clear_utf16_cache();
                 self.return_signal = saved_return;
+                self.call_depth -= 1;
                 return Err(e);
             }
             if self.thrown.is_some() {
                 self.scopes.pop();
+                self.clear_utf16_cache();
                 self.return_signal = saved_return;
+                self.call_depth -= 1;
                 return Ok(out);
             }
             1
@@ -1650,12 +1960,14 @@ impl Executor {
         };
 
         if has_named_blocks {
-            if let [Statement::NamedBlocks {
-                begin,
-                process,
-                end,
-                clean,
-            }] = &script.statements[start_idx..]
+            if let [
+                Statement::NamedBlocks {
+                    begin,
+                    process,
+                    end,
+                    clean,
+                },
+            ] = &script.statements[start_idx..]
             {
                 let vfp_params = match script.statements.first() {
                     Some(Statement::Param(params)) => params.as_slice(),
@@ -1679,7 +1991,9 @@ impl Executor {
                     }
                 }
                 self.scopes.pop();
+                self.clear_utf16_cache();
                 self.return_signal = saved_return;
+                self.call_depth -= 1;
                 exec_res?;
                 return Ok(out);
             }
@@ -1689,8 +2003,79 @@ impl Executor {
 
         let res = self.exec_statements(&script.statements[start_idx..], Some(&mut out), false);
         self.scopes.pop();
+        self.clear_utf16_cache();
         self.return_signal = saved_return;
+        self.call_depth -= 1;
         res?;
         Ok(out)
+    }
+}
+
+fn is_dynamic_auto_var(name: &str) -> bool {
+    name.eq_ignore_ascii_case("null")
+        || name.eq_ignore_ascii_case("true")
+        || name.eq_ignore_ascii_case("false")
+        || name == "?"
+        || name.eq_ignore_ascii_case("lastexitcode")
+        || name.eq_ignore_ascii_case("psitem")
+        || name.eq_ignore_ascii_case("home")
+        || name.eq_ignore_ascii_case("pid")
+        || name.eq_ignore_ascii_case("pwd")
+        || name.eq_ignore_ascii_case("iswindows")
+        || name.eq_ignore_ascii_case("islinux")
+        || name.eq_ignore_ascii_case("ismacos")
+        || name.eq_ignore_ascii_case("iscoreclr")
+        || name.eq_ignore_ascii_case("psedition")
+        || name.eq_ignore_ascii_case("psversiontable")
+        || name.eq_ignore_ascii_case("error")
+        || name.eq_ignore_ascii_case("psboundparameters")
+        || name.eq_ignore_ascii_case("erroractionpreference")
+        || name.eq_ignore_ascii_case("psnativecommanduseerroractionpreference")
+        || name.eq_ignore_ascii_case("myinvocation")
+}
+
+fn resolve_raw_var_in_scopes<'a>(
+    scopes: &'a [ScopeFrame],
+    scope: VarScope,
+    key: &str,
+) -> Option<&'a Value> {
+    let len = scopes.len();
+    if len == 0 {
+        return None;
+    }
+    match scope {
+        VarScope::Global => {
+            let f = &scopes[0];
+            if len == 1 {
+                f.private_vars.get(key).or_else(|| f.vars.get(key))
+            } else {
+                f.vars.get(key)
+            }
+        }
+        VarScope::Script => {
+            let idx = scopes.iter().rposition(|f| f.is_script).unwrap_or(0);
+            let f = &scopes[idx];
+            if idx + 1 == len {
+                f.private_vars.get(key).or_else(|| f.vars.get(key))
+            } else {
+                f.vars.get(key)
+            }
+        }
+        VarScope::Local | VarScope::Private => {
+            let f = &scopes[len - 1];
+            f.private_vars.get(key).or_else(|| f.vars.get(key))
+        }
+        VarScope::Unqualified => {
+            let top = &scopes[len - 1];
+            if let Some(v) = top.private_vars.get(key).or_else(|| top.vars.get(key)) {
+                return Some(v);
+            }
+            for f in scopes[..len - 1].iter().rev() {
+                if let Some(v) = f.vars.get(key) {
+                    return Some(v);
+                }
+            }
+            None
+        }
     }
 }

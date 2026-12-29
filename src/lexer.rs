@@ -10,11 +10,11 @@ pub struct SpannedToken {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Token {
     Word(Word),
-    Pipe,      // |
-    AndAnd,    // &&
-    OrOr,      // ||
-    Semi,      // ;
-    Newline,   // \n
+    Pipe,                   // |
+    AndAnd,                 // &&
+    OrOr,                   // ||
+    Semi,                   // ;
+    Newline,                // \n
     Assign,                 // =
     AddAssign,              // +=
     SubAssign,              // -=
@@ -163,12 +163,18 @@ pub fn tokenize(input: &str) -> LexOutcome {
         // Multi-char / structural punctuators
         if ch == '@' && i + 1 < chars.len() {
             if chars[i + 1] == '(' {
-                tokens.push(SpannedToken { kind: Token::AtLParen, spaced });
+                tokens.push(SpannedToken {
+                    kind: Token::AtLParen,
+                    spaced,
+                });
                 i += 2;
                 continue;
             }
             if chars[i + 1] == '{' {
-                tokens.push(SpannedToken { kind: Token::AtLBrace, spaced });
+                tokens.push(SpannedToken {
+                    kind: Token::AtLBrace,
+                    spaced,
+                });
                 brace_is_hashtable.push(true);
                 i += 2;
                 continue;
@@ -176,47 +182,71 @@ pub fn tokenize(input: &str) -> LexOutcome {
         }
 
         if ch == '$' && i + 1 < chars.len() && chars[i + 1] == '(' {
-            tokens.push(SpannedToken { kind: Token::DollarLParen, spaced });
+            tokens.push(SpannedToken {
+                kind: Token::DollarLParen,
+                spaced,
+            });
             i += 2;
             continue;
         }
 
         if ch == ';' {
-            tokens.push(SpannedToken { kind: Token::Semi, spaced });
+            tokens.push(SpannedToken {
+                kind: Token::Semi,
+                spaced,
+            });
             i += 1;
             continue;
         }
         if ch == '(' {
-            tokens.push(SpannedToken { kind: Token::LParen, spaced });
+            tokens.push(SpannedToken {
+                kind: Token::LParen,
+                spaced,
+            });
             i += 1;
             continue;
         }
         if ch == ')' {
-            tokens.push(SpannedToken { kind: Token::RParen, spaced });
+            tokens.push(SpannedToken {
+                kind: Token::RParen,
+                spaced,
+            });
             i += 1;
             continue;
         }
         if ch == '{' {
-            tokens.push(SpannedToken { kind: Token::LBrace, spaced });
+            tokens.push(SpannedToken {
+                kind: Token::LBrace,
+                spaced,
+            });
             brace_is_hashtable.push(false);
             i += 1;
             continue;
         }
         if ch == '}' {
-            tokens.push(SpannedToken { kind: Token::RBrace, spaced });
+            tokens.push(SpannedToken {
+                kind: Token::RBrace,
+                spaced,
+            });
             brace_is_hashtable.pop();
             i += 1;
             continue;
         }
         if ch == '[' {
             // Static member call `[Type]::Method` -> detect `::` later or parse cast in parser
-            tokens.push(SpannedToken { kind: Token::LBracket, spaced });
+            tokens.push(SpannedToken {
+                kind: Token::LBracket,
+                spaced,
+            });
             bracket_depth += 1;
             i += 1;
             continue;
         }
         if ch == ']' {
-            tokens.push(SpannedToken { kind: Token::RBracket, spaced });
+            tokens.push(SpannedToken {
+                kind: Token::RBracket,
+                spaced,
+            });
             bracket_depth = bracket_depth.saturating_sub(1);
             i += 1;
             continue;
@@ -231,7 +261,10 @@ pub fn tokenize(input: &str) -> LexOutcome {
             continue;
         }
         if ch == ',' {
-            tokens.push(SpannedToken { kind: Token::Comma, spaced });
+            tokens.push(SpannedToken {
+                kind: Token::Comma,
+                spaced,
+            });
             i += 1;
             continue;
         }
@@ -239,10 +272,16 @@ pub fn tokenize(input: &str) -> LexOutcome {
         // Pipe / ||
         if ch == '|' {
             if i + 1 < chars.len() && chars[i + 1] == '|' {
-                tokens.push(SpannedToken { kind: Token::OrOr, spaced });
+                tokens.push(SpannedToken {
+                    kind: Token::OrOr,
+                    spaced,
+                });
                 i += 2;
             } else {
-                tokens.push(SpannedToken { kind: Token::Pipe, spaced });
+                tokens.push(SpannedToken {
+                    kind: Token::Pipe,
+                    spaced,
+                });
                 i += 1;
             }
             continue;
@@ -251,10 +290,16 @@ pub fn tokenize(input: &str) -> LexOutcome {
         // && or &
         if ch == '&' {
             if i + 1 < chars.len() && chars[i + 1] == '&' {
-                tokens.push(SpannedToken { kind: Token::AndAnd, spaced });
+                tokens.push(SpannedToken {
+                    kind: Token::AndAnd,
+                    spaced,
+                });
                 i += 2;
             } else {
-                tokens.push(SpannedToken { kind: Token::Ampersand, spaced });
+                tokens.push(SpannedToken {
+                    kind: Token::Ampersand,
+                    spaced,
+                });
                 i += 1;
             }
             continue;
@@ -273,8 +318,7 @@ pub fn tokenize(input: &str) -> LexOutcome {
             && is_dash(chars[i])
             && is_dash(chars[i + 1])
             && chars[i + 2] == '%'
-            && (i + 3 >= chars.len()
-                || matches!(chars[i + 3], ' ' | '\t' | '\r' | '\n'))
+            && (i + 3 >= chars.len() || matches!(chars[i + 3], ' ' | '\t' | '\r' | '\n'))
         {
             i += 3;
             while i < chars.len() && matches!(chars[i], ' ' | '\t') {
@@ -293,8 +337,7 @@ pub fn tokenize(input: &str) -> LexOutcome {
                     continue;
                 }
                 if !in_quotes
-                    && (c == '|'
-                        || (c == '&' && i + 1 < chars.len() && chars[i + 1] == '&'))
+                    && (c == '|' || (c == '&' && i + 1 < chars.len() && chars[i + 1] == '&'))
                 {
                     break;
                 }
@@ -316,7 +359,10 @@ pub fn tokenize(input: &str) -> LexOutcome {
 
         // ++, --, +=, -=, =
         if ch == '+' && i + 1 < chars.len() && chars[i + 1] == '+' {
-            tokens.push(SpannedToken { kind: Token::PlusPlus, spaced });
+            tokens.push(SpannedToken {
+                kind: Token::PlusPlus,
+                spaced,
+            });
             i += 2;
             continue;
         }
@@ -330,23 +376,35 @@ pub fn tokenize(input: &str) -> LexOutcome {
                 );
             let before_var = i + 2 < chars.len() && chars[i + 2] == '$';
             if attached_after_var || before_var {
-                tokens.push(SpannedToken { kind: Token::MinusMinus, spaced });
+                tokens.push(SpannedToken {
+                    kind: Token::MinusMinus,
+                    spaced,
+                });
                 i += 2;
                 continue;
             }
         }
         if ch == '+' && i + 1 < chars.len() && chars[i + 1] == '=' {
-            tokens.push(SpannedToken { kind: Token::AddAssign, spaced });
+            tokens.push(SpannedToken {
+                kind: Token::AddAssign,
+                spaced,
+            });
             i += 2;
             continue;
         }
         if ch == '-' && i + 1 < chars.len() && chars[i + 1] == '=' {
-            tokens.push(SpannedToken { kind: Token::SubAssign, spaced });
+            tokens.push(SpannedToken {
+                kind: Token::SubAssign,
+                spaced,
+            });
             i += 2;
             continue;
         }
         if ch == '=' {
-            tokens.push(SpannedToken { kind: Token::Assign, spaced });
+            tokens.push(SpannedToken {
+                kind: Token::Assign,
+                spaced,
+            });
             i += 1;
             continue;
         }
@@ -354,23 +412,35 @@ pub fn tokenize(input: &str) -> LexOutcome {
         // ??=, ??, ?., ?[, or standalone ? (Where-Object alias / ternary)
         if ch == '?' {
             if i + 2 < chars.len() && chars[i + 1] == '?' && chars[i + 2] == '=' {
-                tokens.push(SpannedToken { kind: Token::QuestionQuestionAssign, spaced });
+                tokens.push(SpannedToken {
+                    kind: Token::QuestionQuestionAssign,
+                    spaced,
+                });
                 i += 3;
                 continue;
             }
             if i + 1 < chars.len() && chars[i + 1] == '?' {
-                tokens.push(SpannedToken { kind: Token::QuestionQuestion, spaced });
+                tokens.push(SpannedToken {
+                    kind: Token::QuestionQuestion,
+                    spaced,
+                });
                 i += 2;
                 continue;
             }
             if !spaced && is_member_target_prev(&tokens) && i + 1 < chars.len() {
                 if chars[i + 1] == '.' {
-                    tokens.push(SpannedToken { kind: Token::QuestionDot, spaced });
+                    tokens.push(SpannedToken {
+                        kind: Token::QuestionDot,
+                        spaced,
+                    });
                     i += 2;
                     continue;
                 }
                 if chars[i + 1] == '[' {
-                    tokens.push(SpannedToken { kind: Token::QuestionLBracket, spaced });
+                    tokens.push(SpannedToken {
+                        kind: Token::QuestionLBracket,
+                        spaced,
+                    });
                     i += 2;
                     continue;
                 }
@@ -378,7 +448,10 @@ pub fn tokenize(input: &str) -> LexOutcome {
             if is_delim_or_end(&chars, i + 1)
                 || (is_expr_prev(&tokens) && chars.get(i + 1) == Some(&'{'))
             {
-                tokens.push(SpannedToken { kind: Token::Question, spaced });
+                tokens.push(SpannedToken {
+                    kind: Token::Question,
+                    spaced,
+                });
                 i += 1;
                 continue;
             }
@@ -391,37 +464,55 @@ pub fn tokenize(input: &str) -> LexOutcome {
                 || (matches!(tokens.last().map(|t| &t.kind), Some(Token::RBrace))
                     && chars.get(i + 1) == Some(&'{')))
         {
-            tokens.push(SpannedToken { kind: Token::Colon, spaced });
+            tokens.push(SpannedToken {
+                kind: Token::Colon,
+                spaced,
+            });
             i += 1;
             continue;
         }
 
         // Standalone '!' (unary not)
         if ch == '!' {
-            tokens.push(SpannedToken { kind: Token::Bang, spaced });
+            tokens.push(SpannedToken {
+                kind: Token::Bang,
+                spaced,
+            });
             i += 1;
             continue;
         }
 
         // Standalone '+' / '*' / '%' / '/' when isolated or expression operator
         if ch == '+' && (is_delim_or_end(&chars, i + 1) || is_expr_prev(&tokens)) {
-            tokens.push(SpannedToken { kind: Token::Plus, spaced });
+            tokens.push(SpannedToken {
+                kind: Token::Plus,
+                spaced,
+            });
             i += 1;
             continue;
         }
         if ch == '*' && (is_delim_or_end(&chars, i + 1) || (!spaced && is_expr_prev(&tokens))) {
-            tokens.push(SpannedToken { kind: Token::Star, spaced });
+            tokens.push(SpannedToken {
+                kind: Token::Star,
+                spaced,
+            });
             i += 1;
             continue;
         }
         if ch == '%' && (is_delim_or_end(&chars, i + 1) || (!spaced && is_expr_prev(&tokens))) {
             // Note: `%` is both modulo operator AND ForEach-Object alias! Parser disambiguates by mode.
-            tokens.push(SpannedToken { kind: Token::Percent, spaced });
+            tokens.push(SpannedToken {
+                kind: Token::Percent,
+                spaced,
+            });
             i += 1;
             continue;
         }
         if ch == '/' && (is_delim_or_end(&chars, i + 1) || (!spaced && is_expr_prev(&tokens))) {
-            tokens.push(SpannedToken { kind: Token::Slash, spaced });
+            tokens.push(SpannedToken {
+                kind: Token::Slash,
+                spaced,
+            });
             i += 1;
             continue;
         }
@@ -433,7 +524,10 @@ pub fn tokenize(input: &str) -> LexOutcome {
                 || chars[i + 2].is_ascii_digit()
                 || matches!(chars[i + 2], '-' | '$' | '(' | '[' | '\'' | '"')
             {
-                tokens.push(SpannedToken { kind: Token::DotDot, spaced });
+                tokens.push(SpannedToken {
+                    kind: Token::DotDot,
+                    spaced,
+                });
                 i += 2;
                 continue;
             }
@@ -441,7 +535,10 @@ pub fn tokenize(input: &str) -> LexOutcome {
 
         // Member access `.` immediately after a variable, `)`, `]`, quote, or chained `.Prop`
         if ch == '.' && !spaced && is_member_target_prev(&tokens) {
-            tokens.push(SpannedToken { kind: Token::Dot, spaced });
+            tokens.push(SpannedToken {
+                kind: Token::Dot,
+                spaced,
+            });
             i += 1;
             continue;
         }
@@ -465,9 +562,39 @@ pub fn tokenize(input: &str) -> LexOutcome {
             continue;
         }
 
+        // Binary `-` immediately attached after a variable, numeric literal, `)`, `]`, or chained member access
+        // (e.g. `($b-$a)`, `1-$a`, `10-3`, `$b.Ticks-$a.Ticks`, `$a[1]-$a[0]`, `($b)-($a)`, `($k-1)`).
+        // Keep bare command-mode words like `$dir-bar`, `$dir-1`, `Write-Output 1-$a`, `Write-Output 2026-01-01` intact.
+        if ch == '-' && !spaced && is_subtract_target_prev(&tokens) {
+            let next = chars.get(i + 1).copied();
+            let after_non_num = matches!(
+                tokens.last().map(|t| &t.kind),
+                Some(Token::RParen | Token::RBracket)
+            ) || is_chained_member_prev(&tokens);
+            let after_var = matches!(
+                tokens.last().map(|t| &t.kind),
+                Some(Token::Word(w)) if is_bare_var_word(w)
+            );
+            let operand_in_expr_pos = is_operand_in_expr_opener_pos(&tokens);
+            let is_sub_rhs = match next {
+                Some('$' | '(' | '[') => after_non_num || after_var || operand_in_expr_pos,
+                Some(c) if c.is_ascii_digit() && (after_non_num || operand_in_expr_pos) => true,
+                _ => false,
+            };
+            if is_sub_rhs {
+                tokens.push(SpannedToken {
+                    kind: Token::Word(Word::literal("-")),
+                    spaced: false,
+                });
+                i += 1;
+                continue;
+            }
+        }
+
         // Quoted or unquoted word
         let split_eq = brace_is_hashtable.last().copied().unwrap_or(false) || bracket_depth > 0;
-        match lex_word(&chars, i, split_eq) {
+        let var_in_expr_pos = is_expr_opener_prev(&tokens);
+        match lex_word(&chars, i, split_eq, var_in_expr_pos) {
             Ok((word, next_i)) => {
                 tokens.push(SpannedToken {
                     kind: Token::Word(word),
@@ -499,7 +626,101 @@ fn is_expr_prev(tokens: &[SpannedToken]) -> bool {
                 | Token::Word(Word { quoted: true, .. })
                 | Token::Word(Word { .. })
         )
-    ) && matches!(tokens.last().map(|t| &t.kind), Some(Token::RParen | Token::RBracket) | Some(Token::Word(_)))
+    ) && matches!(
+        tokens.last().map(|t| &t.kind),
+        Some(Token::RParen | Token::RBracket) | Some(Token::Word(_))
+    )
+}
+
+fn is_chained_member_prev(tokens: &[SpannedToken]) -> bool {
+    tokens.len() >= 2
+        && matches!(tokens.last().map(|t| &t.kind), Some(Token::Word(w)) if !w.quoted)
+        && matches!(
+            tokens[tokens.len() - 2].kind,
+            Token::Dot | Token::QuestionDot | Token::ColonColon
+        )
+}
+
+fn is_bare_var_word(w: &Word) -> bool {
+    !w.quoted
+        && matches!(
+            w.parts.as_slice(),
+            [WordPart::Var(_)
+                | WordPart::ScopedVar(_, _)
+                | WordPart::EnvVar(_)
+                | WordPart::UsingVar(_)]
+        )
+}
+
+fn is_numeric_literal_word(w: &Word) -> bool {
+    if w.quoted {
+        return false;
+    }
+    let Some(s) = w.as_simple_literal() else {
+        return false;
+    };
+    let s = s.strip_suffix(['d', 'D']).unwrap_or(s);
+    if s.is_empty() {
+        return false;
+    }
+    let digits = s.strip_prefix('-').unwrap_or(s);
+    digits.bytes().next().is_some_and(|b| b.is_ascii_digit())
+        && (digits.parse::<i64>().is_ok() || digits.parse::<f64>().is_ok())
+}
+
+fn is_subtract_target_prev(tokens: &[SpannedToken]) -> bool {
+    match tokens.last().map(|t| &t.kind) {
+        Some(Token::RParen | Token::RBracket) => true,
+        Some(Token::Word(w)) => {
+            is_bare_var_word(w) || is_numeric_literal_word(w) || is_chained_member_prev(tokens)
+        }
+        _ => false,
+    }
+}
+
+fn is_expr_opener_prev(tokens: &[SpannedToken]) -> bool {
+    let Some(last) = tokens.last() else {
+        // Start of script / `$(...)` subexpression inside double-quoted string (e.g. `"k$($n-1)"`).
+        return true;
+    };
+    matches!(
+        &last.kind,
+        Token::LParen
+            | Token::DollarLParen
+            | Token::AtLParen
+            | Token::LBracket
+            | Token::LBrace
+            | Token::Semi
+            | Token::Newline
+            | Token::Assign
+            | Token::AddAssign
+            | Token::SubAssign
+            | Token::QuestionQuestionAssign
+            | Token::Plus
+            | Token::Star
+            | Token::Slash
+            | Token::Percent
+            | Token::Comma
+            | Token::Question
+            | Token::Colon
+            | Token::QuestionQuestion
+    ) || matches!(
+        &last.kind,
+        Token::Word(w)
+            if !w.quoted
+                && (w.as_simple_literal() == Some("-")
+                    || w.as_simple_literal()
+                        .is_some_and(|s| s.eq_ignore_ascii_case("return")))
+    )
+}
+
+fn is_operand_in_expr_opener_pos(tokens: &[SpannedToken]) -> bool {
+    !tokens.is_empty()
+        && matches!(
+            tokens.last().map(|t| &t.kind),
+            Some(Token::Word(w)) if is_bare_var_word(w) || is_numeric_literal_word(w)
+        )
+        && is_expr_opener_prev(&tokens[..tokens.len() - 1])
 }
 
 fn is_member_target_prev(tokens: &[SpannedToken]) -> bool {
@@ -610,7 +831,12 @@ fn is_dash(ch: char) -> bool {
     matches!(ch, '-' | '\u{2013}' | '\u{2014}' | '\u{2015}')
 }
 
-fn lex_word(chars: &[char], mut i: usize, in_hashtable: bool) -> Result<(Word, usize), String> {
+fn lex_word(
+    chars: &[char],
+    mut i: usize,
+    in_hashtable: bool,
+    var_in_expr_pos: bool,
+) -> Result<(Word, usize), String> {
     // Single-quoted literal string (including Unicode smart single quotes per CharTraits.cs)
     if is_single_quote(chars[i]) {
         i += 1;
@@ -712,11 +938,25 @@ fn lex_word(chars: &[char], mut i: usize, in_hashtable: bool) -> Result<(Word, u
                 || is_word_terminator(chars[next_i])
                 || matches!(
                     chars[next_i],
-                    '.' | '[' | ']' | '(' | ')' | '{' | '}' | ',' | '=' | '>' | '+' | '*' | '%' | '?' | ':'
+                    '.' | '['
+                        | ']'
+                        | '('
+                        | ')'
+                        | '{'
+                        | '}'
+                        | ','
+                        | '='
+                        | '>'
+                        | '+'
+                        | '*'
+                        | '%'
+                        | '?'
+                        | ':'
                 )
                 || (chars[next_i] == '-'
                     && next_i + 1 < chars.len()
-                    && chars[next_i + 1] == '-')
+                    && (matches!(chars[next_i + 1], '-' | '$' | '(' | '[')
+                        || (var_in_expr_pos && chars[next_i + 1].is_ascii_digit())))
             {
                 return Ok((
                     Word {
@@ -752,7 +992,12 @@ fn lex_word(chars: &[char], mut i: usize, in_hashtable: bool) -> Result<(Word, u
         if i < chars.len() && matches!(chars[i], 'd' | 'D') {
             i += 1;
         }
-        // Stop cleanly if followed by `..`, operator, or delimiter
+        // Stop cleanly if followed by `..`, operator, delimiter, or binary `-` in expression mode
+        let sub_after_num = var_in_expr_pos
+            && chars.get(i) == Some(&'-')
+            && chars
+                .get(i + 1)
+                .is_some_and(|c| matches!(c, '$' | '(' | '[') || c.is_ascii_digit());
         if i >= chars.len()
             || is_word_terminator(chars[i])
             || (chars[i] == '.' && i + 1 < chars.len() && chars[i + 1] == '.')
@@ -760,6 +1005,7 @@ fn lex_word(chars: &[char], mut i: usize, in_hashtable: bool) -> Result<(Word, u
                 chars[i],
                 ')' | '}' | ']' | ',' | '>' | '+' | '*' | '/' | '%' | '=' | '?' | ':'
             )
+            || sub_after_num
         {
             let s: String = chars[start..i].iter().collect();
             return Ok((Word::literal(s), i));
@@ -786,9 +1032,7 @@ fn lex_word(chars: &[char], mut i: usize, in_hashtable: bool) -> Result<(Word, u
             break;
         }
         // Normalize leading Unicode dashes (– / — / ―) on unquoted flags/switches (CharTraits.cs)
-        if (i == word_start || (i == word_start + 1 && is_dash(chars[word_start])))
-            && is_dash(ch)
-        {
+        if (i == word_start || (i == word_start + 1 && is_dash(chars[word_start]))) && is_dash(ch) {
             buf.push('-');
             i += 1;
             continue;

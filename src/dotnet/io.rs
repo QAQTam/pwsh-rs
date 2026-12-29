@@ -57,7 +57,9 @@ impl DotNetType for PathType {
             "directoryseparatorchar" => Ok(Value::String(std::path::MAIN_SEPARATOR.to_string())),
             "altdirectoryseparatorchar" => Ok(Value::String("/".into())),
             "pathseparator" => Ok(Value::String(if cfg!(windows) { ";" } else { ":" }.into())),
-            "volumeseparatorchar" => Ok(Value::String(if cfg!(windows) { ":" } else { "/" }.into())),
+            "volumeseparatorchar" => {
+                Ok(Value::String(if cfg!(windows) { ":" } else { "/" }.into()))
+            }
             _ => Err(DotNetError::UnknownMember {
                 type_name: self.full_name().into(),
                 member: prop.into(),
@@ -209,8 +211,14 @@ impl DotNetType for PathType {
                         .map(|d| d.subsec_nanos())
                         .unwrap_or(0);
                     let candidate = dir.join(format!("tmp{:x}_{:x}_{}.tmp", pid, nanos, seq));
-                    match OpenOptions::new().write(true).create_new(true).open(&candidate) {
-                        Ok(_) => return Ok(Value::String(candidate.to_string_lossy().into_owned())),
+                    match OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(&candidate)
+                    {
+                        Ok(_) => {
+                            return Ok(Value::String(candidate.to_string_lossy().into_owned()));
+                        }
                         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
                         Err(e) => return Err(DotNetError::io(e.to_string())),
                     }
@@ -356,7 +364,8 @@ impl DotNetType for FileType {
             "readalllines" => {
                 let p = get_path(0)?;
                 let text = fs::read_to_string(&p).map_err(map_io_err)?;
-                let lines: Vec<Value> = text.lines().map(|l| Value::String(l.to_string())).collect();
+                let lines: Vec<Value> =
+                    text.lines().map(|l| Value::String(l.to_string())).collect();
                 Ok(Value::Array(lines))
             }
             "readallbytes" => {
@@ -366,8 +375,18 @@ impl DotNetType for FileType {
             }
             "writealltext" => {
                 let p = get_path(0)?;
-                let text = args.get(1).map(|v| v.to_ps_string()).unwrap_or_default();
-                fs::write(&p, text.as_bytes()).map_err(map_io_err)?;
+                match args.get(1) {
+                    Some(Value::String(text)) => {
+                        fs::write(&p, text.as_bytes()).map_err(map_io_err)?;
+                    }
+                    Some(other) => {
+                        let text = other.to_ps_string();
+                        fs::write(&p, text.as_bytes()).map_err(map_io_err)?;
+                    }
+                    None => {
+                        fs::write(&p, b"").map_err(map_io_err)?;
+                    }
+                }
                 Ok(Value::Null)
             }
             "writealllines" => {
@@ -591,6 +610,7 @@ impl DotNetType for FileInfoType {
             is_dir: false,
             len: 0,
             mtime: std::time::SystemTime::UNIX_EPOCH,
+            attrs: 0,
         }))
     }
 }

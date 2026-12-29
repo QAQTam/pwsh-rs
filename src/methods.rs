@@ -51,7 +51,7 @@ pub fn invoke_mutating_hashtable(
     method: &str,
     args: &[Value],
 ) -> Result<Value, String> {
-    let Value::Hashtable(entries) = target else {
+    let Value::Hashtable(ht) = target else {
         return invoke_method(target, method, args);
     };
     match method.to_ascii_lowercase().as_str() {
@@ -60,10 +60,7 @@ pub fn invoke_mutating_hashtable(
                 return Err("Hashtable.Add expects 2 arguments".into());
             }
             let key = args[0].to_ps_string();
-            if entries.iter().any(|(k, _)| k.eq_ignore_ascii_case(&key)) {
-                return Err(format!("Item with key '{}' has already been added", key));
-            }
-            entries.push((key, args[1].clone()));
+            ht.insert_unique(key, args[1].clone())?;
             Ok(Value::Null)
         }
         "remove" => {
@@ -71,11 +68,11 @@ pub fn invoke_mutating_hashtable(
                 return Err("Hashtable.Remove expects 1 argument".into());
             }
             let key = args[0].to_ps_string();
-            entries.retain(|(k, _)| !k.eq_ignore_ascii_case(&key));
+            ht.remove(&key);
             Ok(Value::Null)
         }
         "clear" => {
-            entries.clear();
+            ht.clear();
             Ok(Value::Null)
         }
         _ => unreachable!(),
@@ -88,11 +85,15 @@ pub fn invoke_method(target: &Value, method: &str, args: &[Value]) -> Result<Val
 
     if lower == "tostring" {
         if let Value::Object(entries) = target {
-            let is_error_record = entries.iter().any(|(k, _)| k.eq_ignore_ascii_case("ErrorType"))
+            let is_error_record = entries
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("ErrorType"))
                 && entries
                     .iter()
                     .any(|(k, _)| k.eq_ignore_ascii_case("FullyQualifiedErrorId"))
-                && entries.iter().any(|(k, _)| k.eq_ignore_ascii_case("Exception"));
+                && entries
+                    .iter()
+                    .any(|(k, _)| k.eq_ignore_ascii_case("Exception"));
             if is_error_record {
                 return Ok(Value::String(target.get_property("Message").to_ps_string()));
             }
@@ -119,20 +120,18 @@ pub fn invoke_method(target: &Value, method: &str, args: &[Value]) -> Result<Val
     }
 
     match target {
-        Value::Hashtable(entries) => match lower.as_str() {
+        Value::Hashtable(ht) => match lower.as_str() {
             "containskey" | "contains" => {
                 let key = args.first().map(|v| v.to_ps_string()).unwrap_or_default();
-                Ok(Value::Bool(
-                    entries.iter().any(|(k, _)| k.eq_ignore_ascii_case(&key)),
-                ))
+                Ok(Value::Bool(ht.contains_key(&key)))
             }
             "containsvalue" => {
                 let needle = args.first().cloned().unwrap_or(Value::Null);
                 Ok(Value::Bool(
-                    entries.iter().any(|(_, v)| ps_equals(v, &needle, false)),
+                    ht.iter().any(|(_, v)| ps_equals(v, &needle, false)),
                 ))
             }
-            "clone" => Ok(Value::Hashtable(entries.clone())),
+            "clone" => Ok(Value::Hashtable(ht.clone())),
             _ => Err(format!("method invocation '.{}()'", method)),
         },
         Value::Array(items) => match lower.as_str() {
@@ -239,7 +238,9 @@ fn invoke_string_method(
                     let ch = sep.chars().next().unwrap();
                     s.split(ch).map(|p| Value::String(p.to_string())).collect()
                 } else {
-                    s.split(&sep).map(|p| Value::String(p.to_string())).collect()
+                    s.split(&sep)
+                        .map(|p| Value::String(p.to_string()))
+                        .collect()
                 };
                 Ok(Value::Array(parts))
             }
@@ -255,9 +256,7 @@ fn invoke_string_method(
             }
             let start = start as usize;
             if let Some(len_val) = args.get(1) {
-                let len = len_val
-                    .to_i64()
-                    .ok_or("String.Substring invalid length")?;
+                let len = len_val.to_i64().ok_or("String.Substring invalid length")?;
                 if len < 0 || start + (len as usize) > chars.len() {
                     return Err("String.Substring length out of range".into());
                 }

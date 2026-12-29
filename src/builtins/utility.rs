@@ -31,6 +31,8 @@ pub fn run(
         BuiltinKind::MeasureCommand => run_measure_command(args, runner),
         BuiltinKind::ConvertFromCsv => run_convert_from_csv(args, ctx),
         BuiltinKind::ConvertToCsv => run_convert_to_csv(args, ctx),
+        BuiltinKind::ImportCsv => run_import_csv(args, ctx),
+        BuiltinKind::ExportCsv => run_export_csv(args, ctx),
         BuiltinKind::GroupObject => run_group_object(args, ctx),
         BuiltinKind::TeeObject => run_tee_object(args, ctx, runner),
         _ => unreachable!(),
@@ -349,7 +351,12 @@ fn format_dotnet_datetime(dt: &ZonedDateTime, fmt: &str) -> String {
                 let off_secs = dt.offset().seconds();
                 let sign = if off_secs < 0 { '-' } else { '+' };
                 let abs = off_secs.abs();
-                out.push_str(&format!("{}{:02}:{:02}", sign, abs / 3600, (abs % 3600) / 60));
+                out.push_str(&format!(
+                    "{}{:02}:{:02}",
+                    sign,
+                    abs / 3600,
+                    (abs % 3600) / 60
+                ));
                 i += 3;
             }
             _ => {
@@ -363,7 +370,10 @@ fn format_dotnet_datetime(dt: &ZonedDateTime, fmt: &str) -> String {
 
 // --- Get-FileHash (RustCrypto sha2 0.11, sha1 0.11, md-5 0.11) ---
 
-fn run_get_file_hash(args: &[EvalArg], ctx: &mut BuiltinContext<'_>) -> Result<BuiltinResult, String> {
+fn run_get_file_hash(
+    args: &[EvalArg],
+    ctx: &mut BuiltinContext<'_>,
+) -> Result<BuiltinResult, String> {
     let eol = eol();
     let mut paths: Vec<String> = Vec::new();
     let mut algo = "SHA256".to_string();
@@ -582,7 +592,10 @@ fn run_measure_command(
 
 // --- ConvertFrom-Csv / ConvertTo-Csv (csv 1.4.0) ---
 
-fn run_convert_from_csv(args: &[EvalArg], ctx: &mut BuiltinContext<'_>) -> Result<BuiltinResult, String> {
+fn run_convert_from_csv(
+    args: &[EvalArg],
+    ctx: &mut BuiltinContext<'_>,
+) -> Result<BuiltinResult, String> {
     let mut delimiter = b',';
     let mut custom_headers: Option<Vec<String>> = None;
     let mut input_lines: Option<Vec<String>> = None;
@@ -621,42 +634,16 @@ fn run_convert_from_csv(args: &[EvalArg], ctx: &mut BuiltinContext<'_>) -> Resul
         Some(lines) => lines.join("\n"),
         None => input_to_lines(ctx.input).join("\n"),
     };
-    if raw.trim().is_empty() {
-        return Ok(BuiltinResult::empty(true));
+    match parse_csv_text("ConvertFrom-Csv", &raw, delimiter, custom_headers) {
+        Ok(out) => Ok(BuiltinResult::values(out)),
+        Err(e) => Ok(BuiltinResult::error(format!("{e}{}", eol()))),
     }
-
-    let has_headers = custom_headers.is_none();
-    let mut rdr = csv::ReaderBuilder::new()
-        .delimiter(delimiter)
-        .has_headers(has_headers)
-        .flexible(true)
-        .from_reader(raw.as_bytes());
-
-    let headers: Vec<String> = match custom_headers {
-        Some(h) => h,
-        None => rdr
-            .headers()
-            .map_err(|e| format!("ConvertFrom-Csv header error: {}", e))?
-            .iter()
-            .map(String::from)
-            .collect(),
-    };
-
-    let mut out = Vec::new();
-    for rec in rdr.records() {
-        let record = rec.map_err(|e| format!("ConvertFrom-Csv parse error: {}", e))?;
-        let mut props = Vec::with_capacity(headers.len());
-        for (idx, col) in headers.iter().enumerate() {
-            let val = record.get(idx).unwrap_or("").to_string();
-            props.push((col.clone(), Value::String(val)));
-        }
-        out.push(Value::Object(props));
-    }
-
-    Ok(BuiltinResult::values(out))
 }
 
-fn run_convert_to_csv(args: &[EvalArg], ctx: &mut BuiltinContext<'_>) -> Result<BuiltinResult, String> {
+fn run_convert_to_csv(
+    args: &[EvalArg],
+    ctx: &mut BuiltinContext<'_>,
+) -> Result<BuiltinResult, String> {
     let mut delimiter = b',';
     let mut quote_style = csv::QuoteStyle::Always; // PowerShell 7 default
     let mut explicit_input: Option<Vec<Value>> = None;
@@ -681,7 +668,9 @@ fn run_convert_to_csv(args: &[EvalArg], ctx: &mut BuiltinContext<'_>) -> Result<
                         "always" => csv::QuoteStyle::Always,
                         "asneeded" => csv::QuoteStyle::Necessary,
                         "never" => csv::QuoteStyle::Never,
-                        other => return Err(format!("ConvertTo-Csv invalid -UseQuotes '{}'", other)),
+                        other => {
+                            return Err(format!("ConvertTo-Csv invalid -UseQuotes '{}'", other));
+                        }
                     };
                 }
                 i += 2;
@@ -708,41 +697,301 @@ fn run_convert_to_csv(args: &[EvalArg], ctx: &mut BuiltinContext<'_>) -> Result<
     if items.is_empty() {
         return Ok(BuiltinResult::empty(true));
     }
+    let text = objects_to_csv("ConvertTo-Csv", &items, delimiter, quote_style, true)?;
+    let lines: Vec<Value> = text.lines().map(|l| Value::String(l.to_string())).collect();
+    Ok(BuiltinResult::values(lines))
+}
 
-    let headers: Vec<String> = match &items[0] {
-        Value::Object(e) | Value::Hashtable(e) => e.iter().map(|(k, _)| k.clone()).collect(),
+fn run_import_csv(args: &[EvalArg], ctx: &mut BuiltinContext<'_>) -> Result<BuiltinResult, String> {
+    let mut delimiter = b',';
+    let mut custom_headers: Option<Vec<String>> = None;
+    let mut paths: Vec<(String, bool)> = Vec::new();
+
+    let mut i = 0;
+    while i < args.len() {
+        if let Some(s) = args[i].as_str() {
+            if is_param(&s, &["-delimiter"]) && i + 1 < args.len() {
+                if let Some(d) = args[i + 1].as_str() {
+                    delimiter = d.bytes().next().unwrap_or(b',');
+                }
+                i += 2;
+                continue;
+            }
+            if is_param(&s, &["-header"]) && i + 1 < args.len() {
+                custom_headers = args[i + 1].as_str_list();
+                i += 2;
+                continue;
+            }
+            if is_param(&s, &["-encoding"]) && i + 1 < args.len() {
+                i += 2;
+                continue;
+            }
+            if is_param(&s, &["-literalpath"]) && i + 1 < args.len() {
+                if let Some(list) = args[i + 1].as_str_list() {
+                    paths.extend(list.into_iter().map(|p| (p, true)));
+                }
+                i += 2;
+                continue;
+            }
+            if is_param(&s, &["-path"]) && i + 1 < args.len() {
+                if let Some(list) = args[i + 1].as_str_list() {
+                    paths.extend(list.into_iter().map(|p| (p, false)));
+                }
+                i += 2;
+                continue;
+            }
+            if s.starts_with('-') {
+                return Err(format!("Import-Csv unsupported arg '{}'", s));
+            }
+        }
+        if let Some(list) = args[i].as_str_list() {
+            paths.extend(list.into_iter().map(|p| (p, false)));
+        }
+        i += 1;
+    }
+    if paths.is_empty() {
+        return Ok(BuiltinResult::error(format!(
+            "Import-Csv: Missing a path argument.{eol}",
+            eol = eol()
+        )));
+    }
+
+    let mut out = Vec::new();
+    for (raw, _literal) in paths {
+        let full = resolve_path(ctx.cwd, &raw);
+        let bytes = match fs::read(&full) {
+            Ok(b) => b,
+            Err(e) => {
+                return Ok(BuiltinResult::error(format!(
+                    "Import-Csv: Cannot read '{}': {e}{}",
+                    full.display(),
+                    eol()
+                )));
+            }
+        };
+        let text = decode_text(&bytes);
+        let rows = match parse_csv_text("Import-Csv", &text, delimiter, custom_headers.clone()) {
+            Ok(rows) => rows,
+            Err(e) => return Ok(BuiltinResult::error(format!("{e}{}", eol()))),
+        };
+        out.extend(rows);
+    }
+    Ok(BuiltinResult::values(out))
+}
+
+fn run_export_csv(args: &[EvalArg], ctx: &mut BuiltinContext<'_>) -> Result<BuiltinResult, String> {
+    let mut delimiter = b',';
+    let mut quote_style = csv::QuoteStyle::Always;
+    let mut path: Option<(String, bool)> = None;
+    let mut append = false;
+    let mut noclobber = false;
+    let mut explicit_input: Option<Vec<Value>> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        if let Some(s) = args[i].as_str() {
+            if is_param(&s, &["-notypeinformation", "-append", "-force"]) {
+                if is_param(&s, &["-append"]) {
+                    append = true;
+                }
+                i += 1;
+                continue;
+            }
+            if is_param(&s, &["-noclobber"]) {
+                noclobber = true;
+                i += 1;
+                continue;
+            }
+            if is_param(&s, &["-delimiter"]) && i + 1 < args.len() {
+                if let Some(d) = args[i + 1].as_str() {
+                    delimiter = d.bytes().next().unwrap_or(b',');
+                }
+                i += 2;
+                continue;
+            }
+            if is_param(&s, &["-usequotes"]) && i + 1 < args.len() {
+                if let Some(q) = args[i + 1].as_str() {
+                    quote_style = match q.to_ascii_lowercase().as_str() {
+                        "always" => csv::QuoteStyle::Always,
+                        "asneeded" => csv::QuoteStyle::Necessary,
+                        "never" => csv::QuoteStyle::Never,
+                        other => {
+                            return Err(format!("Export-Csv invalid -UseQuotes '{}'", other));
+                        }
+                    };
+                }
+                i += 2;
+                continue;
+            }
+            if is_param(&s, &["-encoding"]) && i + 1 < args.len() {
+                i += 2;
+                continue;
+            }
+            if is_param(&s, &["-inputobject"]) && i + 1 < args.len() {
+                if let EvalArg::Value(v) = &args[i + 1] {
+                    explicit_input = Some(match v {
+                        Value::Array(a) => a.clone(),
+                        other => vec![other.clone()],
+                    });
+                }
+                i += 2;
+                continue;
+            }
+            if is_param(&s, &["-literalpath"]) && i + 1 < args.len() {
+                path = args[i + 1].as_str().map(|p| (p, true));
+                i += 2;
+                continue;
+            }
+            if is_param(&s, &["-path"]) && i + 1 < args.len() {
+                path = args[i + 1].as_str().map(|p| (p, false));
+                i += 2;
+                continue;
+            }
+            if s.starts_with('-') {
+                return Err(format!("Export-Csv unsupported arg '{}'", s));
+            }
+            if path.is_none() {
+                path = Some((s, false));
+            }
+        }
+        i += 1;
+    }
+
+    let Some((raw, _)) = path else {
+        return Ok(BuiltinResult::error(format!(
+            "Export-Csv: Missing a path argument.{eol}",
+            eol = eol()
+        )));
+    };
+    let full = resolve_path(ctx.cwd, &raw);
+    if noclobber && !append && full.exists() {
+        return Ok(BuiltinResult::error(format!(
+            "Export-Csv: The file '{}' already exists.{eol}",
+            full.display(),
+            eol = eol()
+        )));
+    }
+    let items = explicit_input.unwrap_or_else(|| normalize_pipeline_input(ctx.input));
+    if items.is_empty() {
+        return Ok(BuiltinResult::empty(true));
+    }
+
+    let existing_nonempty =
+        append && full.is_file() && fs::metadata(&full).is_ok_and(|m| m.len() > 0);
+    let text = objects_to_csv(
+        "Export-Csv",
+        &items,
+        delimiter,
+        quote_style,
+        !existing_nonempty,
+    )?;
+    let payload = if cfg!(windows) {
+        text.replace("\r\n", "\n").replace('\n', "\r\n")
+    } else {
+        text
+    };
+    let mut file = if append {
+        OpenOptions::new().create(true).append(true).open(&full)
+    } else {
+        OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&full)
+    }
+    .map_err(|e| format!("Export-Csv: Cannot open '{}': {e}", full.display()))?;
+    file.write_all(payload.as_bytes())
+        .map_err(|e| format!("Export-Csv: Cannot write '{}': {e}", full.display()))?;
+    Ok(BuiltinResult::empty(true))
+}
+
+fn decode_text(bytes: &[u8]) -> String {
+    let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+fn parse_csv_text(
+    cmd: &str,
+    raw: &str,
+    delimiter: u8,
+    custom_headers: Option<Vec<String>>,
+) -> Result<Vec<Value>, String> {
+    if raw.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let has_headers = custom_headers.is_none();
+    let mut rdr = csv::ReaderBuilder::new()
+        .delimiter(delimiter)
+        .has_headers(has_headers)
+        .flexible(true)
+        .from_reader(raw.as_bytes());
+    let headers: Vec<String> = match custom_headers {
+        Some(h) => h,
+        None => rdr
+            .headers()
+            .map_err(|e| format!("{cmd} header error: {e}"))?
+            .iter()
+            .map(String::from)
+            .collect(),
+    };
+    let mut out = Vec::new();
+    for rec in rdr.records() {
+        let record = rec.map_err(|e| format!("{cmd} parse error: {e}"))?;
+        let mut props = Vec::with_capacity(headers.len());
+        for (idx, col) in headers.iter().enumerate() {
+            let val = record.get(idx).unwrap_or("").to_string();
+            props.push((col.clone(), Value::String(val)));
+        }
+        out.push(Value::Object(props));
+    }
+    Ok(out)
+}
+
+fn csv_headers(item: &Value) -> Vec<String> {
+    match item {
+        Value::Object(e) => e.iter().map(|(k, _)| k.clone()).collect(),
+        Value::Hashtable(ht) => ht.iter().map(|(k, _)| k.clone()).collect(),
         Value::FsEntry(_) => vec!["Name".into(), "FullName".into(), "Length".into()],
         _ => vec!["Length".into()],
-    };
+    }
+}
 
+fn objects_to_csv(
+    cmd: &str,
+    items: &[Value],
+    delimiter: u8,
+    quote_style: csv::QuoteStyle,
+    include_header: bool,
+) -> Result<String, String> {
+    let headers = csv_headers(&items[0]);
     let mut wtr = csv::WriterBuilder::new()
         .delimiter(delimiter)
         .quote_style(quote_style)
         .from_writer(Vec::new());
-
-    wtr.write_record(&headers)
-        .map_err(|e| format!("ConvertTo-Csv write error: {}", e))?;
-
-    for item in &items {
+    if include_header {
+        wtr.write_record(&headers)
+            .map_err(|e| format!("{cmd} write error: {e}"))?;
+    }
+    for item in items {
         let row: Vec<String> = headers
             .iter()
             .map(|h| item.get_property(h).to_ps_string())
             .collect();
         wtr.write_record(&row)
-            .map_err(|e| format!("ConvertTo-Csv write error: {}", e))?;
+            .map_err(|e| format!("{cmd} write error: {e}"))?;
     }
-
     let bytes = wtr
         .into_inner()
-        .map_err(|e| format!("ConvertTo-Csv flush error: {}", e))?;
-    let text = String::from_utf8_lossy(&bytes);
-    let lines: Vec<Value> = text.lines().map(|l| Value::String(l.to_string())).collect();
-    Ok(BuiltinResult::values(lines))
+        .map_err(|e| format!("{cmd} flush error: {e}"))?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 // --- Group-Object ---
 
-fn run_group_object(args: &[EvalArg], ctx: &mut BuiltinContext<'_>) -> Result<BuiltinResult, String> {
+fn run_group_object(
+    args: &[EvalArg],
+    ctx: &mut BuiltinContext<'_>,
+) -> Result<BuiltinResult, String> {
     let mut props: Vec<String> = Vec::new();
     let mut no_element = false;
     let mut as_hashtable = false;
@@ -815,7 +1064,9 @@ fn run_group_object(args: &[EvalArg], ctx: &mut BuiltinContext<'_>) -> Result<Bu
             .into_iter()
             .map(|(_, display, vals)| (display, Value::Array(vals)))
             .collect();
-        return Ok(BuiltinResult::values(vec![Value::Hashtable(entries)]));
+        return Ok(BuiltinResult::values(vec![Value::Hashtable(
+            crate::value::PsHashtable::from_entries(entries),
+        )]));
     }
 
     let out: Vec<Value> = groups

@@ -56,7 +56,26 @@ fn parse_prop_specs(arg: &EvalArg) -> Result<Vec<PropSpec>, String> {
 
 fn value_to_prop_spec(v: &Value) -> Result<PropSpec, String> {
     match v {
-        Value::Hashtable(entries) | Value::Object(entries) => {
+        Value::Hashtable(ht) => {
+            let mut name: Option<String> = None;
+            let mut expr: Option<Script> = None;
+            for (k, val) in ht.iter() {
+                let kl = k.to_ascii_lowercase();
+                if matches!(kl.as_str(), "name" | "n" | "label" | "l") {
+                    name = Some(val.to_ps_string());
+                } else if matches!(kl.as_str(), "expression" | "e") {
+                    if let Value::ScriptBlock(sb) = val {
+                        expr = Some(sb.clone());
+                    }
+                }
+            }
+            match (name, expr) {
+                (Some(n), Some(e)) => Ok(PropSpec::Calculated { name: n, expr: e }),
+                (Some(n), None) => Ok(PropSpec::Name(n)),
+                _ => Err("invalid calculated property hashtable".into()),
+            }
+        }
+        Value::Object(entries) => {
             let mut name: Option<String> = None;
             let mut expr: Option<Script> = None;
             for (k, val) in entries {
@@ -85,7 +104,8 @@ fn value_to_prop_spec(v: &Value) -> Result<PropSpec, String> {
 
 fn all_property_pairs(v: &Value) -> Vec<(String, Value)> {
     match v {
-        Value::Object(entries) | Value::Hashtable(entries) => entries.clone(),
+        Value::Object(entries) => entries.clone(),
+        Value::Hashtable(ht) => ht.to_entries_vec(),
         Value::FsEntry(e) => fs_entry_properties(e),
         Value::PathInfo(p) => vec![("Path".into(), Value::String(p.clone()))],
         Value::MatchInfo(m) => vec![
@@ -101,12 +121,12 @@ fn all_property_pairs(v: &Value) -> Vec<(String, Value)> {
 }
 
 fn fs_entry_properties(e: &FsEntry) -> Vec<(String, Value)> {
-    let mode = crate::platform::format_pwsh_mode(&e.path);
+    let mode = e.mode_string();
     vec![
         ("Mode".into(), Value::String(mode)),
         (
             "LastWriteTime".into(),
-            Value::String(crate::platform::format_pwsh_last_write_time(e.mtime)),
+            crate::dotnet::datetime::make_datetime_from_system_time(e.mtime),
         ),
         (
             "Length".into(),
@@ -133,9 +153,14 @@ fn default_table_columns(v: &Value) -> Vec<String> {
             "Length".into(),
             "Name".into(),
         ],
-        Value::Object(entries) | Value::Hashtable(entries) => {
-            entries.iter().map(|(k, _)| k.clone()).collect()
+        Value::Object(entries) => {
+            if let Some(view) = crate::output::project_known_table_view(entries) {
+                view.into_iter().map(|(k, _)| k).collect()
+            } else {
+                entries.iter().map(|(k, _)| k.clone()).collect()
+            }
         }
+        Value::Hashtable(ht) => ht.iter().map(|(k, _)| k.clone()).collect(),
         Value::PathInfo(_) => vec!["Path".into()],
         Value::MatchInfo(_) => vec!["Path".into(), "LineNumber".into(), "Line".into()],
         _ => vec![],
@@ -203,10 +228,17 @@ fn run_format_table(
     ctx: &mut BuiltinContext<'_>,
     runner: &mut dyn ScriptBlockRunner,
 ) -> Result<BuiltinResult, String> {
-    const SWITCHES: &[&str] = &["-autosize", "-wrap", "-hidetableheaders", "-force", "-expand"];
+    const SWITCHES: &[&str] = &[
+        "-autosize",
+        "-wrap",
+        "-hidetableheaders",
+        "-force",
+        "-expand",
+    ];
     const VALUES: &[&str] = &["-property", "-inputobject", "-groupby", "-view"];
 
     let mut hide_headers = false;
+    let mut auto_size = false;
     let mut specs: Vec<PropSpec> = Vec::new();
     let mut explicit_input: Option<Vec<Value>> = None;
 
@@ -217,6 +249,8 @@ fn run_format_table(
                 if let Some(sw) = resolve_flag(&s, SWITCHES) {
                     if sw == "-hidetableheaders" {
                         hide_headers = true;
+                    } else if sw == "-autosize" {
+                        auto_size = true;
                     }
                     i += 1;
                     continue;
@@ -255,7 +289,10 @@ fn run_format_table(
         })
     {
         return Ok(BuiltinResult::values(
-            items.into_iter().map(|v| Value::String(v.to_ps_string())).collect(),
+            items
+                .into_iter()
+                .map(|v| Value::String(v.to_ps_string()))
+                .collect(),
         ));
     }
 
@@ -272,11 +309,32 @@ fn run_format_table(
         return Ok(BuiltinResult::empty(true));
     }
 
+    let fixed = if specs.is_empty() && !auto_size {
+        crate::output::known_fixed_column_widths(&headers)
+    } else {
+        None
+    };
     let mut widths: Vec<usize> = headers.iter().map(|h| h.chars().count()).collect();
     for row in &rows {
         for (idx, (_, val)) in row.iter().enumerate() {
-            if idx < widths.len() {
+            if idx < widths.len()
+                && fixed
+                    .as_ref()
+                    .and_then(|f| f.get(idx))
+                    .copied()
+                    .flatten()
+                    .is_none()
+            {
                 widths[idx] = widths[idx].max(val.chars().count());
+            }
+        }
+    }
+    if let Some(fixed) = &fixed {
+        for (idx, slot) in fixed.iter().enumerate() {
+            if let Some(w) = slot {
+                if idx < widths.len() {
+                    widths[idx] = *w;
+                }
             }
         }
     }
@@ -293,7 +351,16 @@ fn run_format_table(
                 d_line.push(' ');
             }
             let w = widths[idx];
-            if idx + 1 == headers.len() {
+            let locked = fixed
+                .as_ref()
+                .and_then(|f| f.get(idx))
+                .copied()
+                .flatten()
+                .is_some();
+            if locked {
+                h_line.push_str(&crate::output::fit_fixed_cell(h, w));
+                d_line.push_str(&crate::output::fit_fixed_rule(h, w));
+            } else if idx + 1 == headers.len() {
                 h_line.push_str(h);
                 d_line.push_str(&"-".repeat(h.chars().count().max(1)));
             } else {
@@ -302,8 +369,16 @@ fn run_format_table(
                 d_line.push_str(&format!("{:<width$}", dashes, width = w));
             }
         }
-        lines.push(Value::String(style::paint(&h_line, style::TABLE_HEADER, color)));
-        lines.push(Value::String(style::paint(&d_line, style::TABLE_HEADER, color)));
+        lines.push(Value::String(style::paint(
+            &h_line,
+            style::TABLE_HEADER,
+            color,
+        )));
+        lines.push(Value::String(style::paint(
+            &d_line,
+            style::TABLE_HEADER,
+            color,
+        )));
     }
 
     for row in &rows {
@@ -313,13 +388,26 @@ fn run_format_table(
                 line.push(' ');
             }
             let w = widths.get(idx).copied().unwrap_or(0);
-            if idx + 1 == row.len() {
+            let locked = fixed
+                .as_ref()
+                .and_then(|f| f.get(idx))
+                .copied()
+                .flatten()
+                .is_some();
+            if locked {
+                line.push_str(&crate::output::fit_fixed_cell(val, w));
+            } else if idx + 1 == row.len() {
                 line.push_str(val);
             } else {
                 line.push_str(&format!("{:<width$}", val, width = w));
             }
         }
         lines.push(Value::String(line));
+    }
+
+    if !lines.is_empty() {
+        lines.insert(0, Value::String(String::new()));
+        lines.push(Value::String(String::new()));
     }
 
     Ok(BuiltinResult::values(lines))
@@ -399,6 +487,11 @@ fn run_format_list(
         }
     }
 
+    if !out.is_empty() {
+        out.insert(0, Value::String(String::new()));
+        out.push(Value::String(String::new()));
+    }
+
     Ok(BuiltinResult::values(out))
 }
 
@@ -472,8 +565,16 @@ fn run_get_member(args: &[EvalArg], ctx: &mut BuiltinContext<'_>) -> Result<Buil
             Value::Hashtable(entries) => {
                 members.push(("Property", "Count".into(), "int Count {get;}".into()));
                 members.push(("Property", "Keys".into(), "ICollection Keys {get;}".into()));
-                members.push(("Property", "Values".into(), "ICollection Values {get;}".into()));
-                members.push(("Method", "ContainsKey".into(), "bool ContainsKey(object key)".into()));
+                members.push((
+                    "Property",
+                    "Values".into(),
+                    "ICollection Values {get;}".into(),
+                ));
+                members.push((
+                    "Method",
+                    "ContainsKey".into(),
+                    "bool ContainsKey(object key)".into(),
+                ));
                 members.push(("Method", "Clone".into(), "object Clone()".into()));
                 members.push(("Method", "ToString".into(), "string ToString()".into()));
                 for (k, _) in entries {
@@ -482,11 +583,27 @@ fn run_get_member(args: &[EvalArg], ctx: &mut BuiltinContext<'_>) -> Result<Buil
             }
             Value::FsEntry(e) => {
                 for (k, v) in fs_entry_properties(e) {
-                    members.push(("Property", k.clone(), format!("{} {} {{get;}}", ps_short_type(&v), k)));
+                    members.push((
+                        "Property",
+                        k.clone(),
+                        format!("{} {} {{get;}}", ps_short_type(&v), k),
+                    ));
                 }
-                members.push(("Property", "Extension".into(), "string Extension {get;}".into()));
-                members.push(("Property", "BaseName".into(), "string BaseName {get;}".into()));
-                members.push(("Property", "DirectoryName".into(), "string DirectoryName {get;}".into()));
+                members.push((
+                    "Property",
+                    "Extension".into(),
+                    "string Extension {get;}".into(),
+                ));
+                members.push((
+                    "Property",
+                    "BaseName".into(),
+                    "string BaseName {get;}".into(),
+                ));
+                members.push((
+                    "Property",
+                    "DirectoryName".into(),
+                    "string DirectoryName {get;}".into(),
+                ));
                 members.push(("Property", "Exists".into(), "bool Exists {get;}".into()));
                 members.push(("Method", "ToString".into(), "string ToString()".into()));
             }
@@ -496,7 +613,10 @@ fn run_get_member(args: &[EvalArg], ctx: &mut BuiltinContext<'_>) -> Result<Buil
                     ("Contains", "bool Contains(string value)"),
                     ("EndsWith", "bool EndsWith(string value)"),
                     ("IndexOf", "int IndexOf(string value)"),
-                    ("Replace", "string Replace(string oldValue, string newValue)"),
+                    (
+                        "Replace",
+                        "string Replace(string oldValue, string newValue)",
+                    ),
                     ("Split", "string[] Split(string separator)"),
                     ("StartsWith", "bool StartsWith(string value)"),
                     ("Substring", "string Substring(int startIndex, int length)"),
@@ -517,10 +637,22 @@ fn run_get_member(args: &[EvalArg], ctx: &mut BuiltinContext<'_>) -> Result<Buil
             }
             Value::MatchInfo(_) => {
                 members.push(("Property", "Path".into(), "string Path {get;}".into()));
-                members.push(("Property", "LineNumber".into(), "int LineNumber {get;}".into()));
+                members.push((
+                    "Property",
+                    "LineNumber".into(),
+                    "int LineNumber {get;}".into(),
+                ));
                 members.push(("Property", "Line".into(), "string Line {get;}".into()));
-                members.push(("Property", "Filename".into(), "string Filename {get;}".into()));
-                members.push(("Property", "Context".into(), "MatchInfoContext Context {get;}".into()));
+                members.push((
+                    "Property",
+                    "Filename".into(),
+                    "string Filename {get;}".into(),
+                ));
+                members.push((
+                    "Property",
+                    "Context".into(),
+                    "MatchInfoContext Context {get;}".into(),
+                ));
                 members.push(("Method", "ToString".into(), "string ToString()".into()));
             }
             _ => {
@@ -539,7 +671,10 @@ fn run_get_member(args: &[EvalArg], ctx: &mut BuiltinContext<'_>) -> Result<Buil
             }
             if let Some(ref mtf) = member_type_filter {
                 let ml = mtf.to_ascii_lowercase();
-                if ml != "all" && !ml.contains(&mt.to_ascii_lowercase()) && !mt.eq_ignore_ascii_case(&ml) {
+                if ml != "all"
+                    && !ml.contains(&mt.to_ascii_lowercase())
+                    && !mt.eq_ignore_ascii_case(&ml)
+                {
                     if !(ml == "properties" && mt.ends_with("Property"))
                         && !(ml == "methods" && mt == "Method")
                     {

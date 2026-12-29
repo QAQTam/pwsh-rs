@@ -1,8 +1,6 @@
 use crate::value::Value;
 
-use super::{
-    BuiltinContext, BuiltinKind, BuiltinResult, EvalArg, eol, input_to_lines, is_param,
-};
+use super::{BuiltinContext, BuiltinKind, BuiltinResult, EvalArg, eol, input_to_lines, is_param};
 
 pub fn run(
     kind: BuiltinKind,
@@ -66,7 +64,10 @@ fn run_get_clipboard(args: &[EvalArg]) -> Result<BuiltinResult, String> {
     }
 }
 
-fn run_set_clipboard(args: &[EvalArg], ctx: &mut BuiltinContext<'_>) -> Result<BuiltinResult, String> {
+fn run_set_clipboard(
+    args: &[EvalArg],
+    ctx: &mut BuiltinContext<'_>,
+) -> Result<BuiltinResult, String> {
     let mut append = false;
     let mut pass_thru = false;
     let mut explicit_items: Vec<String> = Vec::new();
@@ -218,7 +219,9 @@ fn read_clipboard_text() -> Result<Option<String>, String> {
 fn write_clipboard_text(text: &str) -> Result<(), String> {
     use windows_sys::Win32::Foundation::{GetLastError, GlobalFree};
     use windows_sys::Win32::System::DataExchange::{EmptyClipboard, SetClipboardData};
-    use windows_sys::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
+    use windows_sys::Win32::System::Memory::{
+        GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock,
+    };
 
     let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
     let byte_len = wide.len() * std::mem::size_of::<u16>();

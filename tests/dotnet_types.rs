@@ -114,6 +114,49 @@ fn dotnet_collections_and_typed_exceptions() {
 }
 
 #[test]
+fn dotnet_replace_substitution_and_generic_list() {
+    let tmp = TempDir::new().unwrap();
+    let script = r#"
+        $a = 'PRICE' -replace 'PRICE', '$5.00'
+        $b = 'TAG' -replace 'TAG', '$env:PATH'
+        $c = 'foo-bar' -replace '(\w+)-(\w+)', '$5.00'
+        $d = 'foo-bar' -replace '(\w+)-(\w+)', '$env:PATH'
+        $e = 'foo-bar' -replace '(\w+)-(\w+)', '$2-$1'
+        $f = 'PRICE' -replace 'PRICE', '$$5.00'
+        $g = 'abc' -replace 'b', '$0'
+        $h = 'abc' -replace 'b', '$&'
+        $i = 'ab' -replace '(a)(b)', '$12'
+        $j = 'abc' -replace 'a(b)c', '$+'
+        $k = 'ac' -replace 'a(b)?c', 'x$1y'
+        $m = 'foo-bar' -replace '(?<a>\w+)-(?<b>\w+)', '${b}-${a}'
+        $n = 'foo' -replace 'foo', '${bar}'
+        $before = 'abc' -replace 'b', '$`'
+        $after = 'abc' -replace 'b', ('$' + "'")
+        $rx = [regex]::Replace('PRICE', 'PRICE', '$5.00')
+        $l = New-Object System.Collections.Generic.List[string]
+        $r1 = $l.Add('hello')
+        $l.Add('world')
+        $l[1] = 'WORLD'
+        $l2 = [System.Collections.Generic.List[int]]::new()
+        $l2.Add(3)
+        $l2.Add('4')
+        $x = 'abcd'
+        $ch = Write-Output $x[1]
+        $bare = Write-Output foo[0]
+        $q = Write-Output "abc"[0]
+        $tn = Write-Output System.Collections.Generic.List[string]
+        $addNull = if ($null -eq $r1) { 'yes' } else { 'no' }
+        "$a|$b|$c|$d|$e|$f|$g|$h|$i|$j|$k|$m|$n|$before|$after|$rx|$addNull|$($l.Count)|$($l -join ',')|$($l2 -join ',')|$ch|$bare|$q|$tn|$($l.GetType().Name)"
+    "#;
+    let (code, stdout, stderr) = run_ps(script, tmp.path());
+    assert_eq!(code, 0, "stderr: {}", stderr);
+    assert_eq!(
+        stdout.trim(),
+        "$5.00|$env:PATH|$5.00|$env:PATH|bar-foo|$5.00|abc|abc|$12|b|xy|bar-foo|${bar}|aac|acc|$5.00|yes|2|hello,WORLD|3,4|b|foo[0]|a|System.Collections.Generic.List[string]|List`1"
+    );
+}
+
+#[test]
 fn dotnet_console_static_chained_typed_and_multi_assign() {
     let tmp = TempDir::new().unwrap();
     let script = r#"

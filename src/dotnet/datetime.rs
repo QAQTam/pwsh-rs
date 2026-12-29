@@ -18,6 +18,16 @@ pub fn make_datetime_value(dt: ZonedDateTime, is_utc: bool) -> Value {
     wrap_obj(DateTimeObj::from_zdt(dt, is_utc))
 }
 
+pub fn make_datetime_from_system_time(time: std::time::SystemTime) -> Value {
+    let ts = Timestamp::try_from(time).unwrap_or(Timestamp::UNIX_EPOCH);
+    let dt = ZonedDateTime::new(ts, TimeZone::system());
+    wrap_obj(DateTimeObj::from_zdt(dt, false))
+}
+
+pub fn make_timespan_ticks(ticks: i64) -> Value {
+    wrap_obj(TimeSpanObj { ticks })
+}
+
 // 1 tick = 100 nanoseconds; .NET epoch is 0001-01-01T00:00:00Z
 // Unix epoch (1970-01-01) in .NET ticks = 621_355_968_000_000_000
 const UNIX_EPOCH_TICKS: i64 = 621_355_968_000_000_000;
@@ -44,7 +54,11 @@ impl DateTimeObj {
         let secs = self.dt.timestamp().as_second();
         let nanos = self.dt.timestamp().subsec_nanosecond() as i64;
         let offset_secs = self.dt.offset().seconds() as i64;
-        let wall_secs = if self.is_utc { secs } else { secs + offset_secs };
+        let wall_secs = if self.is_utc {
+            secs
+        } else {
+            secs + offset_secs
+        };
         UNIX_EPOCH_TICKS
             .saturating_add(wall_secs.saturating_mul(TICKS_PER_SEC))
             .saturating_add(nanos / 100)
@@ -62,7 +76,12 @@ impl DateTimeObj {
                 self.dt.second()
             ),
             "o" | "O" => self.dt.timestamp().to_string(),
-            "d" => format!("{:02}/{:02}/{:04}", self.dt.month(), self.dt.day(), self.dt.year()),
+            "d" => format!(
+                "{:02}/{:02}/{:04}",
+                self.dt.month(),
+                self.dt.day(),
+                self.dt.year()
+            ),
             "D" => format!(
                 "{}, {} {}, {:04}",
                 weekday_name(self.dt.weekday()),
@@ -150,11 +169,15 @@ impl DotNetObject for DateTimeObj {
             "tolongtimestring" => Ok(InvokeResult::Value(Value::String(self.format_str("T")))),
             "touniversaltime" => {
                 let u = self.dt.with_time_zone(TimeZone::UTC);
-                Ok(InvokeResult::Value(wrap_obj(DateTimeObj::from_zdt(u, true))))
+                Ok(InvokeResult::Value(wrap_obj(DateTimeObj::from_zdt(
+                    u, true,
+                ))))
             }
             "tolocaltime" => {
                 let l = self.dt.with_time_zone(TimeZone::system());
-                Ok(InvokeResult::Value(wrap_obj(DateTimeObj::from_zdt(l, false))))
+                Ok(InvokeResult::Value(wrap_obj(DateTimeObj::from_zdt(
+                    l, false,
+                ))))
             }
             "adddays" => add_duration_ms(&self.dt, self.is_utc, f_arg() * 86_400_000.0),
             "addhours" => add_duration_ms(&self.dt, self.is_utc, f_arg() * 3_600_000.0),
@@ -169,15 +192,25 @@ impl DotNetObject for DateTimeObj {
                 let next = self
                     .dt
                     .checked_add(Span::new().months(i_arg()))
-                    .map_err(|e| DotNetError::runtime("System.ArgumentOutOfRangeException", e.to_string()))?;
-                Ok(InvokeResult::Value(wrap_obj(DateTimeObj::from_zdt(next, self.is_utc))))
+                    .map_err(|e| {
+                        DotNetError::runtime("System.ArgumentOutOfRangeException", e.to_string())
+                    })?;
+                Ok(InvokeResult::Value(wrap_obj(DateTimeObj::from_zdt(
+                    next,
+                    self.is_utc,
+                ))))
             }
             "addyears" => {
                 let next = self
                     .dt
                     .checked_add(Span::new().years(i_arg()))
-                    .map_err(|e| DotNetError::runtime("System.ArgumentOutOfRangeException", e.to_string()))?;
-                Ok(InvokeResult::Value(wrap_obj(DateTimeObj::from_zdt(next, self.is_utc))))
+                    .map_err(|e| {
+                        DotNetError::runtime("System.ArgumentOutOfRangeException", e.to_string())
+                    })?;
+                Ok(InvokeResult::Value(wrap_obj(DateTimeObj::from_zdt(
+                    next,
+                    self.is_utc,
+                ))))
             }
             _ => Err(DotNetError::UnknownMember {
                 type_name: self.type_name().into(),
@@ -201,7 +234,10 @@ impl DotNetObject for DateTimeObj {
         if let Value::DotNetObj(o) = other {
             if let Ok(guard) = o.try_lock() {
                 if guard.type_name() == "System.DateTime" {
-                    return guard.get_prop("Ticks").to_i64().map(|t| self.ticks().cmp(&t));
+                    return guard
+                        .get_prop("Ticks")
+                        .to_i64()
+                        .map(|t| self.ticks().cmp(&t));
                 }
             }
         }
@@ -209,11 +245,7 @@ impl DotNetObject for DateTimeObj {
     }
 }
 
-fn add_duration_ms(
-    dt: &ZonedDateTime,
-    is_utc: bool,
-    ms: f64,
-) -> Result<InvokeResult, DotNetError> {
+fn add_duration_ms(dt: &ZonedDateTime, is_utc: bool, ms: f64) -> Result<InvokeResult, DotNetError> {
     let whole_ms = ms.round() as i64;
     let next = dt
         .checked_add(Span::new().milliseconds(whole_ms))
@@ -314,10 +346,14 @@ impl DotNetType for DateTimeType {
             let zdt = jiff::civil::date(y, m, d)
                 .at(h, min, sec, ms * 1_000_000)
                 .to_zoned_datetime(TimeZone::system())
-                .map_err(|e| DotNetError::runtime("System.ArgumentOutOfRangeException", e.to_string()))?;
+                .map_err(|e| {
+                    DotNetError::runtime("System.ArgumentOutOfRangeException", e.to_string())
+                })?;
             return Ok(wrap_obj(DateTimeObj::from_zdt(zdt, false)));
         }
-        Err(DotNetError::arg("DateTime::new expects (year, month, day[, hour, min, sec, ms])"))
+        Err(DotNetError::arg(
+            "DateTime::new expects (year, month, day[, hour, min, sec, ms])",
+        ))
     }
 }
 
@@ -428,8 +464,9 @@ impl DotNetType for DateTimeOffsetType {
                     .first()
                     .and_then(|v| v.to_i64())
                     .ok_or_else(|| DotNetError::arg("Expected Unix seconds"))?;
-                let ts = Timestamp::from_second(secs)
-                    .map_err(|e| DotNetError::runtime("System.ArgumentOutOfRangeException", e.to_string()))?;
+                let ts = Timestamp::from_second(secs).map_err(|e| {
+                    DotNetError::runtime("System.ArgumentOutOfRangeException", e.to_string())
+                })?;
                 Ok(wrap_obj(DateTimeOffsetObj {
                     dt: ZonedDateTime::new(ts, TimeZone::UTC),
                 }))
@@ -439,8 +476,9 @@ impl DotNetType for DateTimeOffsetType {
                     .first()
                     .and_then(|v| v.to_i64())
                     .ok_or_else(|| DotNetError::arg("Expected Unix milliseconds"))?;
-                let ts = Timestamp::from_millisecond(ms)
-                    .map_err(|e| DotNetError::runtime("System.ArgumentOutOfRangeException", e.to_string()))?;
+                let ts = Timestamp::from_millisecond(ms).map_err(|e| {
+                    DotNetError::runtime("System.ArgumentOutOfRangeException", e.to_string())
+                })?;
                 Ok(wrap_obj(DateTimeOffsetObj {
                     dt: ZonedDateTime::new(ts, TimeZone::UTC),
                 }))
@@ -676,19 +714,27 @@ fn parse_timespan_str(raw: &str) -> Result<i64, DotNetError> {
     }
     let (days, hours) = if let Some((d_s, h_s)) = parts[0].split_once('.') {
         (
-            d_s.parse::<i64>().map_err(|_| DotNetError::format("Invalid TimeSpan days"))?,
-            h_s.parse::<i64>().map_err(|_| DotNetError::format("Invalid TimeSpan hours"))?,
+            d_s.parse::<i64>()
+                .map_err(|_| DotNetError::format("Invalid TimeSpan days"))?,
+            h_s.parse::<i64>()
+                .map_err(|_| DotNetError::format("Invalid TimeSpan hours"))?,
         )
     } else {
         (
             0,
-            parts[0].parse::<i64>().map_err(|_| DotNetError::format("Invalid TimeSpan hours"))?,
+            parts[0]
+                .parse::<i64>()
+                .map_err(|_| DotNetError::format("Invalid TimeSpan hours"))?,
         )
     };
-    let mins = parts[1].parse::<i64>().map_err(|_| DotNetError::format("Invalid TimeSpan minutes"))?;
+    let mins = parts[1]
+        .parse::<i64>()
+        .map_err(|_| DotNetError::format("Invalid TimeSpan minutes"))?;
     let (secs, frac_ticks) = if let Some(sec_part) = parts.get(2) {
         if let Some((s_s, f_s)) = sec_part.split_once('.') {
-            let s = s_s.parse::<i64>().map_err(|_| DotNetError::format("Invalid TimeSpan seconds"))?;
+            let s = s_s
+                .parse::<i64>()
+                .map_err(|_| DotNetError::format("Invalid TimeSpan seconds"))?;
             if !f_s.bytes().all(|b| b.is_ascii_digit()) {
                 return Err(DotNetError::format("Invalid TimeSpan fractional seconds"));
             }
@@ -697,7 +743,9 @@ fn parse_timespan_str(raw: &str) -> Result<i64, DotNetError> {
             (s, f)
         } else {
             (
-                sec_part.parse::<i64>().map_err(|_| DotNetError::format("Invalid TimeSpan seconds"))?,
+                sec_part
+                    .parse::<i64>()
+                    .map_err(|_| DotNetError::format("Invalid TimeSpan seconds"))?,
                 0,
             )
         }
@@ -773,7 +821,10 @@ impl DotNetObject for GuidObj {
 
     fn invoke(&mut self, method: &str, args: &[Value]) -> Result<InvokeResult, DotNetError> {
         if method.eq_ignore_ascii_case("tostring") {
-            let fmt = args.first().map(|v| v.to_ps_string()).unwrap_or_else(|| "D".into());
+            let fmt = args
+                .first()
+                .map(|v| v.to_ps_string())
+                .unwrap_or_else(|| "D".into());
             let s = match fmt.to_ascii_uppercase().as_str() {
                 "N" => self.canonical.replace('-', ""),
                 "B" => format!("{{{}}}", self.canonical),
@@ -863,11 +914,22 @@ fn generate_uuid_v4() -> String {
     bytes[8] = (bytes[8] & 0x3f) | 0x80;
     format!(
         "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
-        bytes[0], bytes[1], bytes[2], bytes[3],
-        bytes[4], bytes[5],
-        bytes[6], bytes[7],
-        bytes[8], bytes[9],
-        bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]
+        bytes[0],
+        bytes[1],
+        bytes[2],
+        bytes[3],
+        bytes[4],
+        bytes[5],
+        bytes[6],
+        bytes[7],
+        bytes[8],
+        bytes[9],
+        bytes[10],
+        bytes[11],
+        bytes[12],
+        bytes[13],
+        bytes[14],
+        bytes[15]
     )
 }
 

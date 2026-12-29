@@ -1,7 +1,245 @@
 use std::cmp::Ordering;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
+
+const HT_INDEX_THRESHOLD: usize = 8;
+const HT_COMPACT_MIN_LEN: usize = 16;
+
+/// Ordered, case-insensitive PowerShell hashtable.
+/// Preserves insertion order and original key casing, lazily builds a lowercase
+/// hash index once live entries exceed `HT_INDEX_THRESHOLD` so tiny tables avoid
+/// allocating a HashMap, and uses tombstone slots + amortized compaction so
+/// removing from the head or middle is O(1) amortized instead of O(n).
+#[derive(Debug, Clone, Default)]
+pub struct PsHashtable {
+    entries: Vec<Option<(String, Value)>>,
+    live_len: usize,
+    index: Option<HashMap<String, usize>>,
+}
+
+fn live_entry_ref(slot: &Option<(String, Value)>) -> Option<&(String, Value)> {
+    slot.as_ref()
+}
+
+fn live_entry_mut(slot: &mut Option<(String, Value)>) -> Option<&mut (String, Value)> {
+    slot.as_mut()
+}
+
+fn live_entry_owned(slot: Option<(String, Value)>) -> Option<(String, Value)> {
+    slot
+}
+
+impl PsHashtable {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_capacity(cap: usize) -> Self {
+        let index = if cap > HT_INDEX_THRESHOLD {
+            Some(HashMap::with_capacity(cap))
+        } else {
+            None
+        };
+        Self {
+            entries: Vec::with_capacity(cap),
+            live_len: 0,
+            index,
+        }
+    }
+
+    pub fn from_entries(entries: Vec<(String, Value)>) -> Self {
+        let mut ht = Self::with_capacity(entries.len());
+        for (k, v) in entries {
+            ht.insert(k, v);
+        }
+        ht
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.live_len
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.live_len == 0
+    }
+
+    #[inline]
+    pub fn iter(
+        &self,
+    ) -> std::iter::FilterMap<
+        std::slice::Iter<'_, Option<(String, Value)>>,
+        fn(&Option<(String, Value)>) -> Option<&(String, Value)>,
+    > {
+        self.entries.iter().filter_map(live_entry_ref)
+    }
+
+    #[inline]
+    pub fn iter_mut(
+        &mut self,
+    ) -> std::iter::FilterMap<
+        std::slice::IterMut<'_, Option<(String, Value)>>,
+        fn(&mut Option<(String, Value)>) -> Option<&mut (String, Value)>,
+    > {
+        self.entries.iter_mut().filter_map(live_entry_mut)
+    }
+
+    pub fn into_entries(self) -> Vec<(String, Value)> {
+        self.entries
+            .into_iter()
+            .filter_map(live_entry_owned)
+            .collect()
+    }
+
+    pub fn to_entries_vec(&self) -> Vec<(String, Value)> {
+        let mut out = Vec::with_capacity(self.live_len);
+        for kv in self.iter() {
+            out.push(kv.clone());
+        }
+        out
+    }
+
+    fn find_index(&self, key: &str) -> Option<usize> {
+        if let Some(ref map) = self.index {
+            if key.bytes().any(|b| b.is_ascii_uppercase()) {
+                map.get(&key.to_ascii_lowercase()).copied()
+            } else {
+                map.get(key).copied()
+            }
+        } else {
+            self.entries
+                .iter()
+                .position(|slot| matches!(slot, Some((k, _)) if k.eq_ignore_ascii_case(key)))
+        }
+    }
+
+    #[inline]
+    pub fn contains_key(&self, key: &str) -> bool {
+        self.find_index(key).is_some()
+    }
+
+    #[inline]
+    pub fn get(&self, key: &str) -> Option<&Value> {
+        let idx = self.find_index(key)?;
+        self.entries.get(idx)?.as_ref().map(|(_, v)| v)
+    }
+
+    pub fn insert(&mut self, key: String, value: Value) {
+        if let Some(pos) = self.find_index(&key) {
+            if let Some(slot) = &mut self.entries[pos] {
+                slot.1 = value;
+            }
+            return;
+        }
+        let pos = self.entries.len();
+        self.live_len += 1;
+        if let Some(ref mut map) = self.index {
+            map.insert(key.to_ascii_lowercase(), pos);
+            self.entries.push(Some((key, value)));
+        } else {
+            self.entries.push(Some((key, value)));
+            if self.live_len > HT_INDEX_THRESHOLD {
+                self.compact_and_rebuild_index();
+            }
+        }
+    }
+
+    pub fn insert_unique(&mut self, key: String, value: Value) -> Result<(), String> {
+        if self.contains_key(&key) {
+            return Err(format!("Item with key '{}' has already been added", key));
+        }
+        self.insert(key, value);
+        Ok(())
+    }
+
+    pub fn remove(&mut self, key: &str) -> Option<Value> {
+        let pos = self.find_index(key)?;
+        let (removed_key, removed_val) = self.entries[pos].take()?;
+        self.live_len -= 1;
+
+        if let Some(ref mut map) = self.index {
+            if removed_key.bytes().any(|b| b.is_ascii_uppercase()) {
+                map.remove(&removed_key.to_ascii_lowercase());
+            } else {
+                map.remove(&removed_key);
+            }
+        }
+
+        while matches!(self.entries.last(), Some(None)) {
+            self.entries.pop();
+        }
+
+        if self.live_len <= HT_INDEX_THRESHOLD {
+            self.index = None;
+            if self.entries.len() > HT_INDEX_THRESHOLD * 2 {
+                self.entries.retain(Option::is_some);
+            }
+        } else if self.entries.len() > HT_COMPACT_MIN_LEN && self.live_len * 2 < self.entries.len()
+        {
+            self.compact_and_rebuild_index();
+        }
+
+        Some(removed_val)
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.live_len = 0;
+        self.index = None;
+    }
+
+    fn compact_and_rebuild_index(&mut self) {
+        self.entries.retain(Option::is_some);
+        if self.live_len > HT_INDEX_THRESHOLD {
+            let mut map = HashMap::with_capacity(self.live_len);
+            for (i, slot) in self.entries.iter().enumerate() {
+                if let Some((k, _)) = slot {
+                    map.insert(k.to_ascii_lowercase(), i);
+                }
+            }
+            self.index = Some(map);
+        } else {
+            self.index = None;
+        }
+    }
+}
+
+impl FromIterator<(String, Value)> for PsHashtable {
+    fn from_iter<I: IntoIterator<Item = (String, Value)>>(iter: I) -> Self {
+        let iter = iter.into_iter();
+        let (lower, _) = iter.size_hint();
+        let mut ht = Self::with_capacity(lower);
+        for (k, v) in iter {
+            ht.insert(k, v);
+        }
+        ht
+    }
+}
+
+impl<'a> IntoIterator for &'a PsHashtable {
+    type Item = &'a (String, Value);
+    type IntoIter = std::iter::FilterMap<
+        std::slice::Iter<'a, Option<(String, Value)>>,
+        fn(&Option<(String, Value)>) -> Option<&(String, Value)>,
+    >;
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+impl IntoIterator for PsHashtable {
+    type Item = (String, Value);
+    type IntoIter = std::iter::FilterMap<
+        std::vec::IntoIter<Option<(String, Value)>>,
+        fn(Option<(String, Value)>) -> Option<(String, Value)>,
+    >;
+    fn into_iter(self) -> Self::IntoIter {
+        self.entries.into_iter().filter_map(live_entry_owned)
+    }
+}
 
 /// Structured filesystem item (corresponds to System.IO.FileInfo / DirectoryInfo).
 #[derive(Debug, Clone)]
@@ -13,6 +251,18 @@ pub struct FsEntry {
     pub is_dir: bool,
     pub len: u64,
     pub mtime: SystemTime,
+    /// Win32 file attributes captured with the directory entry. `0` means unknown.
+    pub attrs: u32,
+}
+
+impl FsEntry {
+    pub fn mode_string(&self) -> String {
+        if self.attrs != 0 {
+            crate::platform::format_pwsh_mode_from_attrs(self.attrs)
+        } else {
+            crate::platform::format_pwsh_mode(&self.path)
+        }
+    }
 }
 
 /// Structured Select-String match result (corresponds to Microsoft.PowerShell.Commands.MatchInfo).
@@ -71,7 +321,7 @@ pub enum Value {
     /// Ordered key-value map for PSCustomObject / Select-Object / ConvertFrom-Json objects.
     Object(Vec<(String, Value)>),
     /// Hashtable (`@{ k = v }`), supports `['key']` indexing in PowerShell unlike PSCustomObject.
-    Hashtable(Vec<(String, Value)>),
+    Hashtable(PsHashtable),
     FsEntry(FsEntry),
     PathInfo(String),
     MatchInfo(MatchInfo),
@@ -141,6 +391,10 @@ impl Value {
                     t.parse::<f64>().ok().map(|f| f.round() as i64)
                 }
             }
+            Value::DotNetObj(obj) => obj
+                .try_lock()
+                .ok()
+                .and_then(|g| g.as_char_code().map(|c| c as i64)),
             _ => None,
         }
     }
@@ -177,17 +431,23 @@ impl Value {
                 .map(|v| v.to_ps_string())
                 .collect::<Vec<_>>()
                 .join(" "),
-            Value::Object(entries) | Value::Hashtable(entries) => {
-                if let Value::Object(obj_entries) = self {
-                    let is_err_record = obj_entries.iter().any(|(k, _)| k == "ErrorType")
-                        && obj_entries.iter().any(|(k, _)| k == "FullyQualifiedErrorId");
-                    if is_err_record {
-                        if let Some((_, msg)) = obj_entries.iter().find(|(k, _)| k == "Message") {
-                            return msg.to_ps_string();
-                        }
+            Value::Object(entries) => {
+                let is_err_record = entries.iter().any(|(k, _)| k == "ErrorType")
+                    && entries.iter().any(|(k, _)| k == "FullyQualifiedErrorId");
+                if is_err_record {
+                    if let Some((_, msg)) = entries.iter().find(|(k, _)| k == "Message") {
+                        return msg.to_ps_string();
                     }
                 }
                 let inner = entries
+                    .iter()
+                    .map(|(k, v)| format!("{}={}", k, v.to_ps_string()))
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                format!("@{{{}}}", inner)
+            }
+            Value::Hashtable(ht) => {
+                let inner = ht
                     .iter()
                     .map(|(k, v)| format!("{}={}", k, v.to_ps_string()))
                     .collect::<Vec<_>>()
@@ -199,10 +459,7 @@ impl Value {
             Value::MatchInfo(m) => m.display_line(),
             Value::ScriptBlock(_) => "<ScriptBlock>".into(),
             Value::Type(t) => t.clone(),
-            Value::DotNetObj(obj) => obj
-                .lock()
-                .map(|g| g.to_ps_string())
-                .unwrap_or_default(),
+            Value::DotNetObj(obj) => obj.lock().map(|g| g.to_ps_string()).unwrap_or_default(),
             Value::RawBytes(b) => String::from_utf8_lossy(b).into_owned(),
         }
     }
@@ -222,7 +479,10 @@ impl Value {
             Value::Float(_) => ("Double", "System.Double"),
             Value::String(_) => ("String", "System.String"),
             Value::Array(_) => ("Object[]", "System.Object[]"),
-            Value::Object(_) => ("PSCustomObject", "System.Management.Automation.PSCustomObject"),
+            Value::Object(_) => (
+                "PSCustomObject",
+                "System.Management.Automation.PSCustomObject",
+            ),
             Value::Hashtable(_) => ("Hashtable", "System.Collections.Hashtable"),
             Value::FsEntry(e) => {
                 if e.is_dir {
@@ -248,7 +508,16 @@ impl Value {
         let lower = prop.to_ascii_lowercase();
         if lower == "psobject" {
             let props = match self {
-                Value::Object(entries) | Value::Hashtable(entries) => entries
+                Value::Object(entries) => entries
+                    .iter()
+                    .map(|(k, v)| {
+                        Value::Object(vec![
+                            ("Name".into(), Value::String(k.clone())),
+                            ("Value".into(), v.clone()),
+                        ])
+                    })
+                    .collect(),
+                Value::Hashtable(ht) => ht
                     .iter()
                     .map(|(k, v)| {
                         Value::Object(vec![
@@ -275,7 +544,14 @@ impl Value {
                 _ => Value::Null,
             },
             Value::String(s) => match lower.as_str() {
-                "length" => Value::Int(s.encode_utf16().count() as i64),
+                "length" => {
+                    let len = if s.is_ascii() {
+                        s.len()
+                    } else {
+                        s.encode_utf16().count()
+                    };
+                    Value::Int(len as i64)
+                }
                 "count" => Value::Int(1),
                 "guid" if s.len() == 36 => Value::String(s.clone()),
                 _ => Value::Null,
@@ -311,10 +587,7 @@ impl Value {
                 if lower == "pstypenames" {
                     return Value::Array(build_object_type_names(entries));
                 }
-                if let Some((_, v)) = entries
-                    .iter()
-                    .find(|(k, _)| k.eq_ignore_ascii_case(prop))
-                {
+                if let Some((_, v)) = entries.iter().find(|(k, _)| k.eq_ignore_ascii_case(prop)) {
                     return v.clone();
                 }
                 if lower == "count" {
@@ -322,26 +595,20 @@ impl Value {
                 }
                 Value::Null
             }
-            Value::Hashtable(entries) => {
-                if let Some((_, v)) = entries
-                    .iter()
-                    .find(|(k, _)| k.eq_ignore_ascii_case(prop))
-                {
+            Value::Hashtable(ht) => {
+                if let Some(v) = ht.get(prop) {
                     return v.clone();
                 }
                 if lower == "count" {
-                    return Value::Int(entries.len() as i64);
+                    return Value::Int(ht.len() as i64);
                 }
                 if lower == "keys" {
                     return Value::Array(
-                        entries
-                            .iter()
-                            .map(|(k, _)| Value::String(k.clone()))
-                            .collect(),
+                        ht.iter().map(|(k, _)| Value::String(k.clone())).collect(),
                     );
                 }
                 if lower == "values" {
-                    return Value::Array(entries.iter().map(|(_, v)| v.clone()).collect());
+                    return Value::Array(ht.iter().map(|(_, v)| v.clone()).collect());
                 }
                 Value::Null
             }
@@ -369,7 +636,16 @@ impl Value {
                 ),
                 "psiscontainer" => Value::Bool(e.is_dir),
                 "directoryname" => Value::String(e.parent.to_string_lossy().into_owned()),
-                "mode" => Value::String(crate::platform::format_pwsh_mode(&e.path)),
+                "mode" => Value::String(e.mode_string()),
+                "lastwritetime" => crate::dotnet::datetime::make_datetime_from_system_time(e.mtime),
+                "creationtime" => std::fs::metadata(&e.path)
+                    .and_then(|m| m.created())
+                    .map(crate::dotnet::datetime::make_datetime_from_system_time)
+                    .unwrap_or(Value::Null),
+                "lastaccesstime" => std::fs::metadata(&e.path)
+                    .and_then(|m| m.accessed())
+                    .map(crate::dotnet::datetime::make_datetime_from_system_time)
+                    .unwrap_or(Value::Null),
                 _ => Value::Null,
             },
             Value::PathInfo(p) => match lower.as_str() {
@@ -395,21 +671,13 @@ impl Value {
                             (
                                 "PreContext".into(),
                                 Value::Array(
-                                    m.pre_context
-                                        .iter()
-                                        .cloned()
-                                        .map(Value::String)
-                                        .collect(),
+                                    m.pre_context.iter().cloned().map(Value::String).collect(),
                                 ),
                             ),
                             (
                                 "PostContext".into(),
                                 Value::Array(
-                                    m.post_context
-                                        .iter()
-                                        .cloned()
-                                        .map(Value::String)
-                                        .collect(),
+                                    m.post_context.iter().cloned().map(Value::String).collect(),
                                 ),
                             ),
                         ])
@@ -450,18 +718,35 @@ impl Value {
                 let Some(i) = idx.to_i64() else {
                     return Value::Null;
                 };
-                let chars: Vec<char> = s.chars().collect();
-                let len = chars.len() as i64;
-                let pos = if i < 0 { len + i } else { i };
-                if pos >= 0 && pos < len {
-                    Value::String(chars[pos as usize].to_string())
+                if s.is_ascii() {
+                    let bytes = s.as_bytes();
+                    let len = bytes.len() as i64;
+                    let pos = if i < 0 { len + i } else { i };
+                    if pos >= 0 && pos < len {
+                        Value::String((bytes[pos as usize] as char).to_string())
+                    } else {
+                        Value::Null
+                    }
                 } else {
-                    Value::Null
+                    let pos = if i < 0 {
+                        let len = s.encode_utf16().count() as i64;
+                        len + i
+                    } else {
+                        i
+                    };
+                    if pos >= 0 {
+                        match s.encode_utf16().nth(pos as usize) {
+                            Some(u) => crate::dotnet::primitives::make_char_from_utf16(u),
+                            None => Value::Null,
+                        }
+                    } else {
+                        Value::Null
+                    }
                 }
             }
-            Value::Hashtable(_) => {
+            Value::Hashtable(ht) => {
                 let key = idx.to_ps_string();
-                self.get_property(&key)
+                ht.get(&key).cloned().unwrap_or(Value::Null)
             }
             Value::DotNetObj(obj) => obj.lock().map(|g| g.get_index(idx)).unwrap_or(Value::Null),
             _ => Value::Null,
@@ -487,7 +772,7 @@ impl Value {
                     )
                 }
             }
-            Value::Object(entries) | Value::Hashtable(entries) => {
+            Value::Object(entries) => {
                 if depth == 0 {
                     serde_json::Value::String(self.to_ps_string())
                 } else {
@@ -498,12 +783,26 @@ impl Value {
                     serde_json::Value::Object(map)
                 }
             }
+            Value::Hashtable(ht) => {
+                if depth == 0 {
+                    serde_json::Value::String(self.to_ps_string())
+                } else {
+                    let mut map = serde_json::Map::new();
+                    for (k, v) in ht.iter() {
+                        map.insert(k.clone(), v.to_json_value(depth - 1));
+                    }
+                    serde_json::Value::Object(map)
+                }
+            }
             Value::FsEntry(e) => {
                 if depth == 0 {
                     serde_json::Value::String(e.path.to_string_lossy().into_owned())
                 } else {
                     let mut map = serde_json::Map::new();
-                    map.insert("Name".into(), serde_json::Value::String(e.file_name.clone()));
+                    map.insert(
+                        "Name".into(),
+                        serde_json::Value::String(e.file_name.clone()),
+                    );
                     map.insert(
                         "FullName".into(),
                         serde_json::Value::String(e.path.to_string_lossy().into_owned()),
@@ -587,7 +886,7 @@ impl Value {
                     .map(|(k, v)| (k, Self::from_json_value_inner(v, as_hashtable)))
                     .collect();
                 if as_hashtable {
-                    Value::Hashtable(entries)
+                    Value::Hashtable(PsHashtable::from_entries(entries))
                 } else {
                     Value::Object(entries)
                 }
@@ -726,8 +1025,27 @@ fn build_object_type_names(entries: &[(String, Value)]) -> Vec<Value> {
     names
 }
 
+pub fn metadata_file_attrs(meta: &std::fs::Metadata) -> u32 {
+    #[cfg(windows)]
+    {
+        std::os::windows::fs::MetadataExt::file_attributes(meta)
+    }
+    #[cfg(not(windows))]
+    {
+        if meta.is_dir() { 0x10 } else { 0x20 }
+    }
+}
+
 pub fn make_fs_entry(path: &Path, root: &Path) -> Option<FsEntry> {
     let meta = std::fs::metadata(path).ok()?;
+    make_fs_entry_from_meta(path, root, &meta)
+}
+
+pub fn make_fs_entry_from_meta(
+    path: &Path,
+    root: &Path,
+    meta: &std::fs::Metadata,
+) -> Option<FsEntry> {
     let file_name = path.file_name()?.to_string_lossy().into_owned();
     let rel_name = path
         .strip_prefix(root)
@@ -743,5 +1061,6 @@ pub fn make_fs_entry(path: &Path, root: &Path) -> Option<FsEntry> {
         is_dir: meta.is_dir(),
         len: meta.len(),
         mtime,
+        attrs: metadata_file_attrs(meta),
     })
 }

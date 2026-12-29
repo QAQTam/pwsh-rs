@@ -122,26 +122,40 @@ fn diagnostics_match_official_powershell_without_leaking_pwsh_rs() {
     // 1. Unknown command (EN & ZH)
     let (code, _, stderr_en) = run_ps_in(root, "sed -n '1,5p' foo", &[("PS_LANG", "en")]);
     assert_eq!(code, 1);
-    assert!(stderr_en.contains("The term 'sed' is not recognized"), "en: {stderr_en}");
+    assert!(
+        stderr_en.contains("The term 'sed' is not recognized"),
+        "en: {stderr_en}"
+    );
     assert!(!stderr_en.contains("pwsh-rs"), "en leaked: {stderr_en}");
 
     let (code, _, stderr_zh) = run_ps_in(root, "sed -n '1,5p' foo", &[("PS_LANG", "zh-CN")]);
     assert_eq!(code, 1);
-    assert!(stderr_zh.contains("无法将“sed”项识别为 cmdlet"), "zh: {stderr_zh}");
+    assert!(
+        stderr_zh.contains("无法将“sed”项识别为 cmdlet"),
+        "zh: {stderr_zh}"
+    );
     assert!(!stderr_zh.contains("pwsh-rs"), "zh leaked: {stderr_zh}");
 
     // 2. Unknown parameter
-    let (code, _, stderr_param) = run_ps_in(root, "Get-ChildItem -NoSuchFlag", &[("PS_LANG", "en")]);
+    let (code, _, stderr_param) =
+        run_ps_in(root, "Get-ChildItem -NoSuchFlag", &[("PS_LANG", "en")]);
     assert_eq!(code, 1);
     assert!(
-        stderr_param.contains("A parameter cannot be found that matches parameter name 'NoSuchFlag'"),
+        stderr_param
+            .contains("A parameter cannot be found that matches parameter name 'NoSuchFlag'"),
         "param: {stderr_param}"
     );
-    assert!(!stderr_param.contains("pwsh-rs"), "param leaked: {stderr_param}");
+    assert!(
+        !stderr_param.contains("pwsh-rs"),
+        "param leaked: {stderr_param}"
+    );
 
     // 3. Unterminated string (ParserError instead of "unsupported")
     let (code, _, stderr_q) = run_ps_in(root, r#"python -c "unterminated"#, &[("PS_LANG", "en")]);
     assert_eq!(code, 1);
-    assert!(stderr_q.contains("ParserError: The string is missing the terminator: \"."), "quote: {stderr_q}");
+    assert!(
+        stderr_q.contains("ParserError: The string is missing the terminator: \"."),
+        "quote: {stderr_q}"
+    );
     assert!(!stderr_q.contains("pwsh-rs"), "quote leaked: {stderr_q}");
 }

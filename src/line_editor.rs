@@ -798,8 +798,8 @@ fn read_line_win32_console(
                         let Some(hi) = high_surrogate.take() else {
                             continue;
                         };
-                        let cp = 0x10000
-                            + (((hi as u32 - 0xD800) << 10) | (utf16_unit as u32 - 0xDC00));
+                        let cp =
+                            0x10000 + (((hi as u32 - 0xD800) << 10) | (utf16_unit as u32 - 0xDC00));
                         char::from_u32(cp)
                     } else {
                         high_surrogate = None;
@@ -893,7 +893,10 @@ mod tests {
     #[test]
     fn history_file_roundtrip_and_dedup() {
         let dir = tempfile::TempDir::new().unwrap();
-        let path = dir.path().join("PSReadLine").join("ConsoleHost_history.txt");
+        let path = dir
+            .path()
+            .join("PSReadLine")
+            .join("ConsoleHost_history.txt");
         append_history_file(&path, "Get-Date");
         append_history_file(&path, "Get-Date");
         append_history_file(&path, "echo 你好");
@@ -1028,9 +1031,8 @@ mod tests {
                     .map(|p| p.parse::<usize>().unwrap_or(0))
                     .collect()
             };
-            let n_or_1 = |idx: usize| -> usize {
-                nums.get(idx).copied().filter(|&v| v > 0).unwrap_or(1)
-            };
+            let n_or_1 =
+                |idx: usize| -> usize { nums.get(idx).copied().filter(|&v| v > 0).unwrap_or(1) };
             let n_or_0 = |idx: usize| -> usize { nums.get(idx).copied().unwrap_or(0) };
 
             match final_ch {
@@ -1094,11 +1096,7 @@ mod tests {
             self.cells
                 .iter()
                 .map(|row| {
-                    let s: String = row
-                        .iter()
-                        .filter(|c| !c.wide_cont)
-                        .map(|c| c.ch)
-                        .collect();
+                    let s: String = row.iter().filter(|c| !c.wide_cont).map(|c| c.ch).collect();
                     s.trim_end().to_string()
                 })
                 .filter(|s| !s.is_empty())
@@ -1250,7 +1248,10 @@ mod tests {
         // Insert '!' at start shifts everything smoothly across wrap.
         ed.insert_char('!');
         step(&ed, &mut rs, &mut grid);
-        assert_eq!(grid.non_empty_lines(), vec!["PS> !abcde", "fghijklmno", "p"]);
+        assert_eq!(
+            grid.non_empty_lines(),
+            vec!["PS> !abcde", "fghijklmno", "p"]
+        );
         assert_eq!((grid.row, grid.col), (0, 5));
 
         // End jumps to row 2 col 1.

@@ -72,16 +72,16 @@ impl DotNetType for EnvironmentType {
             }
             "processid" => Ok(Value::Int(std::process::id() as i64)),
             "osversion" => {
-                let platform = if cfg!(windows) {
-                    "Win32NT"
-                } else {
-                    "Unix"
-                };
+                let platform = if cfg!(windows) { "Win32NT" } else { "Unix" };
                 Ok(Value::Object(vec![
                     ("Platform".into(), Value::String(platform.into())),
                     (
                         "VersionString".into(),
-                        Value::String(format!("{} {}", std::env::consts::OS, std::env::consts::ARCH)),
+                        Value::String(format!(
+                            "{} {}",
+                            std::env::consts::OS,
+                            std::env::consts::ARCH
+                        )),
                     ),
                 ]))
             }
@@ -111,10 +111,9 @@ impl DotNetType for EnvironmentType {
     ) -> Result<Value, DotNetError> {
         match method.to_ascii_lowercase().as_str() {
             "getenvironmentvariable" => {
-                let name = args
-                    .first()
-                    .map(|v| v.to_ps_string())
-                    .ok_or_else(|| DotNetError::arg("GetEnvironmentVariable requires variable name"))?;
+                let name = args.first().map(|v| v.to_ps_string()).ok_or_else(|| {
+                    DotNetError::arg("GetEnvironmentVariable requires variable name")
+                })?;
                 if let Some(target_val) = args.get(1) {
                     let target = target_val.to_ps_string().to_ascii_lowercase();
                     match target.as_str() {
@@ -145,7 +144,9 @@ impl DotNetType for EnvironmentType {
                     .map(|(k, v)| (k.clone(), Value::String(v.clone())))
                     .collect();
                 entries.sort_by(|a, b| a.0.to_ascii_lowercase().cmp(&b.0.to_ascii_lowercase()));
-                Ok(Value::Hashtable(entries))
+                Ok(Value::Hashtable(crate::value::PsHashtable::from_entries(
+                    entries,
+                )))
             }
             "expandenvironmentvariables" => {
                 let input = args.first().map(|v| v.to_ps_string()).unwrap_or_default();
@@ -187,23 +188,50 @@ impl DotNetType for EnvironmentType {
 
 fn resolve_special_folder(name: &str, ctx: &DotNetCtx<'_>) -> String {
     let get = |k: &str| ctx.env_map.get(k).map(|(_, v)| v.clone());
-    let home = get("USERPROFILE").or_else(|| get("HOME")).unwrap_or_default();
+    let home = get("USERPROFILE")
+        .or_else(|| get("HOME"))
+        .unwrap_or_default();
     match name.to_ascii_lowercase().as_str() {
         "userprofile" => home,
-        "desktop" | "desktopdirectory" => PathBuf::from(&home).join("Desktop").to_string_lossy().into_owned(),
-        "personal" | "mydocuments" => PathBuf::from(&home).join("Documents").to_string_lossy().into_owned(),
-        "applicationdata" => get("APPDATA").unwrap_or_else(|| PathBuf::from(&home).join("AppData").join("Roaming").to_string_lossy().into_owned()),
-        "localapplicationdata" => get("LOCALAPPDATA").unwrap_or_else(|| PathBuf::from(&home).join("AppData").join("Local").to_string_lossy().into_owned()),
+        "desktop" | "desktopdirectory" => PathBuf::from(&home)
+            .join("Desktop")
+            .to_string_lossy()
+            .into_owned(),
+        "personal" | "mydocuments" => PathBuf::from(&home)
+            .join("Documents")
+            .to_string_lossy()
+            .into_owned(),
+        "applicationdata" => get("APPDATA").unwrap_or_else(|| {
+            PathBuf::from(&home)
+                .join("AppData")
+                .join("Roaming")
+                .to_string_lossy()
+                .into_owned()
+        }),
+        "localapplicationdata" => get("LOCALAPPDATA").unwrap_or_else(|| {
+            PathBuf::from(&home)
+                .join("AppData")
+                .join("Local")
+                .to_string_lossy()
+                .into_owned()
+        }),
         "commonapplicationdata" => get("PROGRAMDATA").unwrap_or_default(),
         "programfiles" => get("PROGRAMFILES").unwrap_or_default(),
         "programfilesx86" => get("PROGRAMFILES(X86)").unwrap_or_default(),
-        "windows" => get("WINDIR").or_else(|| get("SYSTEMROOT")).unwrap_or_default(),
+        "windows" => get("WINDIR")
+            .or_else(|| get("SYSTEMROOT"))
+            .unwrap_or_default(),
         "system" => {
-            let win = get("SYSTEMROOT").or_else(|| get("WINDIR")).unwrap_or_default();
+            let win = get("SYSTEMROOT")
+                .or_else(|| get("WINDIR"))
+                .unwrap_or_default();
             if win.is_empty() {
                 String::new()
             } else {
-                PathBuf::from(win).join("System32").to_string_lossy().into_owned()
+                PathBuf::from(win)
+                    .join("System32")
+                    .to_string_lossy()
+                    .into_owned()
             }
         }
         _ => String::new(),
@@ -291,10 +319,8 @@ impl DotNetType for ConsoleType {
                 let text = match args {
                     [] => String::new(),
                     [single] => single.to_ps_string(),
-                    [fmt, rest @ ..] => {
-                        crate::methods::format_ps_string(&fmt.to_ps_string(), rest)
-                            .unwrap_or_else(|_| fmt.to_ps_string())
-                    }
+                    [fmt, rest @ ..] => crate::methods::format_ps_string(&fmt.to_ps_string(), rest)
+                        .unwrap_or_else(|_| fmt.to_ps_string()),
                 };
                 let _ = writeln!(std::io::stdout(), "{}", text);
                 let _ = std::io::stdout().flush();
@@ -304,10 +330,8 @@ impl DotNetType for ConsoleType {
                 let text = match args {
                     [] => String::new(),
                     [single] => single.to_ps_string(),
-                    [fmt, rest @ ..] => {
-                        crate::methods::format_ps_string(&fmt.to_ps_string(), rest)
-                            .unwrap_or_else(|_| fmt.to_ps_string())
-                    }
+                    [fmt, rest @ ..] => crate::methods::format_ps_string(&fmt.to_ps_string(), rest)
+                        .unwrap_or_else(|_| fmt.to_ps_string()),
                 };
                 let _ = write!(std::io::stdout(), "{}", text);
                 let _ = std::io::stdout().flush();
@@ -386,7 +410,9 @@ impl super::DotNetObject for ConsoleWriterObj {
                 }
                 Ok(super::InvokeResult::Value(Value::Null))
             }
-            "tostring" => Ok(super::InvokeResult::Value(Value::String(self.to_ps_string()))),
+            "tostring" => Ok(super::InvokeResult::Value(Value::String(
+                self.to_ps_string(),
+            ))),
             _ => Err(DotNetError::UnknownMember {
                 type_name: self.type_name().into(),
                 member: format!("{}()", method),
@@ -398,8 +424,8 @@ impl super::DotNetObject for ConsoleWriterObj {
 #[cfg(windows)]
 fn read_registry_env_var(name: &str, machine: bool) -> Option<String> {
     use windows_sys::Win32::System::Registry::{
-        HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, REG_EXPAND_SZ, REG_SZ,
-        RegCloseKey, RegOpenKeyExW, RegQueryValueExW,
+        HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, REG_EXPAND_SZ, REG_SZ, RegCloseKey,
+        RegOpenKeyExW, RegQueryValueExW,
     };
 
     let (root, subkey): (HKEY, &str) = if machine {

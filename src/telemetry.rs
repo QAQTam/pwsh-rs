@@ -88,7 +88,9 @@ pub fn default_log_path() -> PathBuf {
         }
     }
     if let Ok(local_app) = env::var("LOCALAPPDATA") {
-        return PathBuf::from(local_app).join("pwsh-rs").join("events.jsonl");
+        return PathBuf::from(local_app)
+            .join("pwsh-rs")
+            .join("events.jsonl");
     }
     if let Ok(home) = env::var("HOME") {
         return PathBuf::from(home)
@@ -236,10 +238,7 @@ pub fn load_events(path: &Path) -> Result<Vec<TelemetryEvent>, String> {
                 .unwrap_or("")
                 .to_string(),
             exit_code: v.get("exit_code").and_then(|x| x.as_i64()).unwrap_or(0) as i32,
-            duration_ms: v
-                .get("duration_ms")
-                .and_then(|x| x.as_f64())
-                .unwrap_or(0.0),
+            duration_ms: v.get("duration_ms").and_then(|x| x.as_f64()).unwrap_or(0.0),
             cwd: v
                 .get("cwd")
                 .and_then(|x| x.as_str())
@@ -399,7 +398,11 @@ fn render_failure_toml_draft(events: &[TelemetryEvent], limit: usize) -> String 
             out.push_str(&format!("# reason: {}\n", r));
         }
         out.push_str("[[cases]]\n");
-        out.push_str(&format!("id = \"gap_{:02}_{}\"\n", idx + 1, truncate(&safe_bucket, 40)));
+        out.push_str(&format!(
+            "id = \"gap_{:02}_{}\"\n",
+            idx + 1,
+            truncate(&safe_bucket, 40)
+        ));
         out.push_str("category = \"captured\"\n");
         out.push_str(&format!("command = \"{}\"\n", cmd_escaped));
         out.push_str("mode = \"native\"\n\n");

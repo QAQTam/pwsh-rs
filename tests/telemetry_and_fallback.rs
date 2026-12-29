@@ -86,14 +86,22 @@ fn fallback_is_disabled_by_default_and_logs_failures() {
         .unwrap();
     assert_eq!(stats.status.code(), Some(0));
     let report = String::from_utf8_lossy(&stats.stdout);
-    assert!(report.contains("unknown_cmd:Get-Service"), "report:\n{}", report);
+    assert!(
+        report.contains("unknown_cmd:Get-Service"),
+        "report:\n{}",
+        report
+    );
     assert!(report.contains("2x"), "report:\n{}", report);
     assert!(
         report.contains("param:Get-ChildItem:-Attributes"),
         "report:\n{}",
         report
     );
-    assert!(report.contains("method:.Normalize()"), "report:\n{}", report);
+    assert!(
+        report.contains("method:.Normalize()"),
+        "report:\n{}",
+        report
+    );
     assert!(
         report.contains("dotnet_static_member"),
         "report:\n{}",
@@ -216,8 +224,16 @@ fn i18n_supports_simplified_chinese_and_english_diagnostics() {
         .unwrap();
     assert_eq!(zh_typo.status.code(), Some(1));
     let zh_typo_err = String::from_utf8_lossy(&zh_typo.stderr);
-    assert!(zh_typo_err.contains("无法将“lss”项识别为 cmdlet"), "stderr:\n{}", zh_typo_err);
-    assert!(zh_typo_err.contains("你是不是想输入 'ls'"), "stderr:\n{}", zh_typo_err);
+    assert!(
+        zh_typo_err.contains("无法将“lss”项识别为 cmdlet"),
+        "stderr:\n{}",
+        zh_typo_err
+    );
+    assert!(
+        zh_typo_err.contains("你是不是想输入 'ls'"),
+        "stderr:\n{}",
+        zh_typo_err
+    );
     assert!(!zh_typo_err.contains("pwsh-rs:"));
     assert!(!zh_typo_err.contains("PS_FALLBACK=1"));
 
@@ -248,8 +264,16 @@ fn i18n_supports_simplified_chinese_and_english_diagnostics() {
         .unwrap();
     assert_eq!(en_typo.status.code(), Some(1));
     let en_typo_err = String::from_utf8_lossy(&en_typo.stderr);
-    assert!(en_typo_err.contains("The term 'lss' is not recognized"), "stderr:\n{}", en_typo_err);
-    assert!(en_typo_err.contains("Did you mean 'ls'"), "stderr:\n{}", en_typo_err);
+    assert!(
+        en_typo_err.contains("The term 'lss' is not recognized"),
+        "stderr:\n{}",
+        en_typo_err
+    );
+    assert!(
+        en_typo_err.contains("Did you mean 'ls'"),
+        "stderr:\n{}",
+        en_typo_err
+    );
     assert!(!en_typo_err.contains("pwsh-rs:"));
     assert!(!en_typo_err.contains("PS_FALLBACK=1"));
 }

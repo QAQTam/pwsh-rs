@@ -98,7 +98,8 @@ impl OutDefaultFormatter {
                 if self.active != ActiveGroup::PathTable {
                     self.finish(out);
                     out.extend_from_slice(eol.as_bytes());
-                    let hdr = style::paint(&format!("Path{eol}----"), style::TABLE_HEADER, self.color);
+                    let hdr =
+                        style::paint(&format!("Path{eol}----"), style::TABLE_HEADER, self.color);
                     out.extend_from_slice(hdr.as_bytes());
                     out.extend_from_slice(eol.as_bytes());
                     self.active = ActiveGroup::PathTable;
@@ -132,12 +133,33 @@ impl OutDefaultFormatter {
             Value::FsEntry(e) => {
                 self.push_fs_entry(e, out);
             }
-            Value::Object(entries) | Value::Hashtable(entries) => {
+            Value::Object(entries) => {
                 if entries.is_empty() {
                     return;
                 }
                 let projected = project_known_table_view(entries);
                 let display_entries = projected.as_deref().unwrap_or(entries);
+                if projected.is_none() && display_entries.len() >= 5 {
+                    self.finish(out);
+                    render_object_list(display_entries, self.color, out);
+                    return;
+                }
+                let keys: Vec<String> = display_entries.iter().map(|(k, _)| k.clone()).collect();
+                let same_schema =
+                    matches!(&self.active, ActiveGroup::ObjectTable(prev) if *prev == keys);
+                if !same_schema {
+                    self.finish(out);
+                    self.active = ActiveGroup::ObjectTable(keys);
+                }
+                self.pending_objects.push(display_entries.to_vec());
+            }
+            Value::Hashtable(ht) => {
+                if ht.is_empty() {
+                    return;
+                }
+                let entries = ht.to_entries_vec();
+                let projected = project_known_table_view(&entries);
+                let display_entries = projected.as_deref().unwrap_or(&entries);
                 if projected.is_none() && display_entries.len() >= 5 {
                     self.finish(out);
                     render_object_list(display_entries, self.color, out);
@@ -164,8 +186,11 @@ impl OutDefaultFormatter {
             out.extend_from_slice(eol.as_bytes());
             let dir_label = format!("    Directory: {}", e.parent.display());
             out.extend_from_slice(
-                format!("{}{eol}{eol}", style::paint(&dir_label, style::FORMAT_ACCENT, self.color))
-                    .as_bytes(),
+                format!(
+                    "{}{eol}{eol}",
+                    style::paint(&dir_label, style::FORMAT_ACCENT, self.color)
+                )
+                .as_bytes(),
             );
             let h1 = format!(
                 "{:<7} {:>26} {:>14} {}",
@@ -176,15 +201,23 @@ impl OutDefaultFormatter {
                 "----", "-------------", "------", "----"
             );
             out.extend_from_slice(
-                format!("{}{eol}", style::paint(&h1, style::TABLE_HEADER, self.color)).as_bytes(),
+                format!(
+                    "{}{eol}",
+                    style::paint(&h1, style::TABLE_HEADER, self.color)
+                )
+                .as_bytes(),
             );
             out.extend_from_slice(
-                format!("{}{eol}", style::paint(&h2, style::TABLE_HEADER, self.color)).as_bytes(),
+                format!(
+                    "{}{eol}",
+                    style::paint(&h2, style::TABLE_HEADER, self.color)
+                )
+                .as_bytes(),
             );
             self.active = ActiveGroup::FsTable(e.parent.clone());
         }
 
-        let mode = platform::format_pwsh_mode(&e.path);
+        let mode = e.mode_string();
         let dt = platform::format_pwsh_last_write_time(e.mtime);
         let len_str = if e.is_dir {
             String::new()
@@ -192,7 +225,7 @@ impl OutDefaultFormatter {
             e.len.to_string()
         };
         let display_name = if self.color {
-            if let Some(code) = style::fs_entry_color(&e.path, e.is_dir) {
+            if let Some(code) = style::fs_entry_color(&e.path, e.is_dir, &mode) {
                 style::paint(&e.file_name, code, true)
             } else {
                 e.file_name.clone()
@@ -201,7 +234,11 @@ impl OutDefaultFormatter {
             e.file_name.clone()
         };
         out.extend_from_slice(
-            format!("{:<7} {:>26} {:>14} {}{eol}", mode, dt, len_str, display_name).as_bytes(),
+            format!(
+                "{:<7} {:>26} {:>14} {}{eol}",
+                mode, dt, len_str, display_name
+            )
+            .as_bytes(),
         );
     }
 
@@ -256,6 +293,7 @@ fn render_object_table(
     let eol = if cfg!(windows) { "\r\n" } else { "\n" };
     let ncols = headers.len();
 
+    let fixed_widths = known_fixed_column_widths(headers);
     let mut widths: Vec<usize> = headers.iter().map(|h| h.len()).collect();
     let mut right_align: Vec<bool> = vec![true; ncols];
 
@@ -267,12 +305,27 @@ fn render_object_table(
                 right_align[c] = false;
             }
             let s = val.to_ps_string();
-            if s.len() > widths[c] {
+            let locked = fixed_widths
+                .as_ref()
+                .and_then(|f| f.get(c))
+                .copied()
+                .flatten()
+                .is_some();
+            if !locked && s.len() > widths[c] {
                 widths[c] = s.len();
             }
             cells.push(s);
         }
         cell_rows.push(cells);
+    }
+    if let Some(fixed) = &fixed_widths {
+        for (c, slot) in fixed.iter().enumerate() {
+            if let Some(w) = slot {
+                if c < widths.len() {
+                    widths[c] = *w;
+                }
+            }
+        }
     }
 
     for c in 0..ncols {
@@ -294,24 +347,41 @@ fn render_object_table(
             sep_line.push(' ');
         }
         let h = &headers[c];
-        let dashes = "-".repeat(h.len());
         let is_last = c + 1 == ncols;
-        if right_align[c] {
+        let fixed = fixed_widths
+            .as_ref()
+            .and_then(|f| f.get(c))
+            .copied()
+            .flatten();
+        if fixed.is_some() {
+            header_line.push_str(&fit_fixed_cell(h, widths[c]));
+            sep_line.push_str(&fit_fixed_rule(h, widths[c]));
+        } else if right_align[c] {
+            let dashes = "-".repeat(h.len());
             header_line.push_str(&format!("{:>width$}", h, width = widths[c]));
             sep_line.push_str(&format!("{:>width$}", dashes, width = widths[c]));
         } else if is_last {
             header_line.push_str(h);
-            sep_line.push_str(&dashes);
+            sep_line.push_str(&"-".repeat(h.len()));
         } else {
+            let dashes = "-".repeat(h.len());
             header_line.push_str(&format!("{:<width$}", h, width = widths[c]));
             sep_line.push_str(&format!("{:<width$}", dashes, width = widths[c]));
         }
     }
     out.extend_from_slice(
-        format!("{}{eol}", style::paint(&header_line, style::TABLE_HEADER, color)).as_bytes(),
+        format!(
+            "{}{eol}",
+            style::paint(&header_line, style::TABLE_HEADER, color)
+        )
+        .as_bytes(),
     );
     out.extend_from_slice(
-        format!("{}{eol}", style::paint(&sep_line, style::TABLE_HEADER, color)).as_bytes(),
+        format!(
+            "{}{eol}",
+            style::paint(&sep_line, style::TABLE_HEADER, color)
+        )
+        .as_bytes(),
     );
 
     for cells in &cell_rows {
@@ -322,7 +392,14 @@ fn render_object_table(
             }
             let s = &cells[c];
             let is_last = c + 1 == ncols;
-            if right_align[c] {
+            let fixed = fixed_widths
+                .as_ref()
+                .and_then(|f| f.get(c))
+                .copied()
+                .flatten();
+            if fixed.is_some() {
+                line.push_str(&fit_fixed_cell(s, widths[c]));
+            } else if right_align[c] {
                 line.push_str(&format!("{:>width$}", s, width = widths[c]));
             } else if is_last {
                 line.push_str(s);
@@ -340,7 +417,7 @@ fn render_object_table(
 /// Provide PowerShell-like compact default table views for well-known multi-column
 /// system objects (`Get-Process`, `Get-NetTCPConnection`, `Start-Process -PassThru`)
 /// while preserving all raw properties on the underlying `Value::Object` for pipelines.
-fn project_known_table_view(entries: &[(String, Value)]) -> Option<Vec<(String, Value)>> {
+pub(crate) fn project_known_table_view(entries: &[(String, Value)]) -> Option<Vec<(String, Value)>> {
     let get = |name: &str| -> Option<&Value> {
         entries
             .iter()
@@ -368,6 +445,26 @@ fn project_known_table_view(entries: &[(String, Value)]) -> Option<Vec<(String, 
             ("WS(MB)".into(), Value::Float(ws_mb)),
             ("CPU(s)".into(), cpu),
             ("ProcessName".into(), name),
+        ]);
+    }
+
+    // Get-Service default view is Status, Name, DisplayName.
+    if get("Status").is_some()
+        && get("DisplayName").is_some()
+        && get("StartType").is_some()
+        && get("Name").is_some()
+        && get("ProcessName").is_none()
+    {
+        return Some(vec![
+            (
+                "Status".into(),
+                get("Status").cloned().unwrap_or(Value::Null),
+            ),
+            ("Name".into(), get("Name").cloned().unwrap_or(Value::Null)),
+            (
+                "DisplayName".into(),
+                get("DisplayName").cloned().unwrap_or(Value::Null),
+            ),
         ]);
     }
 
@@ -408,4 +505,34 @@ fn project_known_table_view(entries: &[(String, Value)]) -> Option<Vec<(String, 
     }
 
     None
+}
+
+/// Column widths from the built-in table views (`*.format.ps1xml`).
+/// `Some(width)` is a fixed column (truncated with an ellipsis); `None` sizes to content.
+/// `Get-Service` uses Status=8, Name=18, DisplayName unsized.
+pub(crate) fn known_fixed_column_widths(headers: &[String]) -> Option<Vec<Option<usize>>> {
+    let cols: Vec<&str> = headers.iter().map(|s| s.as_str()).collect();
+    match cols.as_slice() {
+        ["Status", "Name", "DisplayName"] => Some(vec![Some(8), Some(18), None]),
+        _ => None,
+    }
+}
+
+pub(crate) fn fit_fixed_cell(text: &str, width: usize) -> String {
+    let count = text.chars().count();
+    if count > width {
+        if width == 0 {
+            return String::new();
+        }
+        let mut out: String = text.chars().take(width - 1).collect();
+        out.push('\u{2026}');
+        out
+    } else {
+        format!("{:<width$}", text, width = width)
+    }
+}
+
+pub(crate) fn fit_fixed_rule(header: &str, width: usize) -> String {
+    let n = header.chars().count().min(width);
+    format!("{:<width$}", "-".repeat(n), width = width)
 }

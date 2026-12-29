@@ -229,9 +229,8 @@ fn clipboard_get_set_append_and_unicode_roundtrip() {
     assert_eq!(stdout.trim(), "3|alpha,beta,你好 pwsh-rs");
 
     // Verify aliases gcb / scb and -PassThru
-    let (code, stdout, stderr) = run_pwsh(
-        "$p = scb -Value 'alias-ok' -PassThru; \"$p|$(gcb -Raw)\"",
-    );
+    let (code, stdout, stderr) =
+        run_pwsh("$p = scb -Value 'alias-ok' -PassThru; \"$p|$(gcb -Raw)\"");
     assert_eq!(code, 0, "stderr: {stderr}");
     assert_eq!(stdout.trim(), "alias-ok|alias-ok");
 
@@ -324,5 +323,8 @@ fn compress_and_expand_archive_roundtrip_update_and_zipslip() {
         stderr.contains("path traversal"),
         "expected path traversal error, got: {stderr}"
     );
-    assert!(!tmp.path().join("evil.txt").exists(), "Zip-Slip escaped destination!");
+    assert!(
+        !tmp.path().join("evil.txt").exists(),
+        "Zip-Slip escaped destination!"
+    );
 }

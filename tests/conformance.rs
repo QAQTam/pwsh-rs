@@ -54,12 +54,7 @@ fn pwsh_rs_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_pwsh-rs"))
 }
 
-fn run_shell(
-    bin: &Path,
-    args: &[String],
-    cwd: &Path,
-    extra_env: &[(&str, &str)],
-) -> RunResult {
+fn run_shell(bin: &Path, args: &[String], cwd: &Path, extra_env: &[(&str, &str)]) -> RunResult {
     let start = Instant::now();
     let mut cmd = Command::new(bin);
     cmd.args(args).current_dir(cwd);
@@ -79,8 +74,26 @@ fn run_shell(
     }
 }
 
+fn strip_ansi(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' && chars.peek() == Some(&'[') {
+            chars.next();
+            for next in chars.by_ref() {
+                if next.is_ascii_alphabetic() {
+                    break;
+                }
+            }
+            continue;
+        }
+        out.push(c);
+    }
+    out
+}
+
 fn normalize_output(s: &str, sandbox: &Path) -> String {
-    let normalized = s.replace("\r\n", "\n");
+    let normalized = strip_ansi(&s.replace("\r\n", "\n"));
     let raw_sandbox = sandbox.to_string_lossy();
     let mut out = normalized.replace(raw_sandbox.as_ref(), "<SANDBOX>");
     if let Ok(canon) = fs::canonicalize(sandbox) {

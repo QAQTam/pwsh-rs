@@ -13,6 +13,7 @@ pub mod math;
 pub mod primitives;
 pub mod regex_type;
 pub mod text;
+pub mod xml;
 
 /// Execution context passed to `.NET` static members so filesystem and environment APIs
 /// stay 100% consistent with the shell's virtual `cwd` and `env_map`.
@@ -64,9 +65,7 @@ impl DotNetError {
 
     pub fn to_fallback_reason(&self) -> Option<String> {
         match self {
-            DotNetError::UnknownType(t) => {
-                Some(format!(".NET static member access '[{}]'", t))
-            }
+            DotNetError::UnknownType(t) => Some(format!(".NET static member access '[{}]'", t)),
             DotNetError::UnknownMember { type_name, member } => Some(format!(
                 ".NET static member access '[{}]::{}'",
                 type_name, member
@@ -130,6 +129,17 @@ pub trait DotNetType: Send + Sync {
     /// Construct an instance via `[Type]::new(args...)`.
     fn construct(&self, _args: &[Value], _ctx: &DotNetCtx<'_>) -> Result<Value, DotNetError> {
         Err(DotNetError::NotConstructible(self.full_name().into()))
+    }
+
+    /// Construct using the name the caller wrote, so generic types can see `List[string]`.
+    fn construct_named(
+        &self,
+        requested_name: &str,
+        args: &[Value],
+        ctx: &DotNetCtx<'_>,
+    ) -> Result<Value, DotNetError> {
+        let _ = requested_name;
+        self.construct(args, ctx)
     }
 }
 
@@ -226,6 +236,11 @@ pub trait DotNetObject: Send + Sync + fmt::Debug {
         None
     }
 
+    /// Optional UTF-16 code unit when this object is a `System.Char` surrogate.
+    fn as_char_code(&self) -> Option<u16> {
+        None
+    }
+
     /// Optional exception metadata `(exception_type, message)` when this object is thrown.
     fn as_exception(&self) -> Option<(&str, String)> {
         None
@@ -268,6 +283,7 @@ impl DotNetRegistry {
         regex_type::register(&mut reg);
         datetime::register(&mut reg);
         collections::register(&mut reg);
+        xml::register(&mut reg);
         reg
     }
 
@@ -292,7 +308,21 @@ impl DotNetRegistry {
 
     pub fn resolve(&self, name: &str) -> Option<&Arc<dyn DotNetType>> {
         let lower = name.trim().to_ascii_lowercase();
-        if let Some(t) = self.types.get(&lower) {
+        if let Some(t) = self.lookup(&lower) {
+            return Some(t);
+        }
+        let base = strip_generic_args(&lower).unwrap_or(lower.as_str());
+        let base = strip_arity(base);
+        if base != lower {
+            if let Some(t) = self.lookup(&base) {
+                return Some(t);
+            }
+        }
+        None
+    }
+
+    fn lookup(&self, lower: &str) -> Option<&Arc<dyn DotNetType>> {
+        if let Some(t) = self.types.get(lower) {
             return Some(t);
         }
         if let Some(stripped) = lower.strip_prefix("system.") {
@@ -306,6 +336,63 @@ impl DotNetRegistry {
     pub fn has_type(&self, name: &str) -> bool {
         self.resolve(name).is_some()
     }
+}
+
+fn strip_generic_args(name: &str) -> Option<&str> {
+    let bytes = name.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'[' {
+            let next = name.get(i + 1..).unwrap_or_default().trim_start();
+            if next.starts_with(']') {
+                i += 1;
+                continue;
+            }
+            let base = name.get(..i).unwrap_or_default().trim();
+            if base.is_empty() {
+                return None;
+            }
+            return Some(base);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn strip_arity(name: &str) -> String {
+    if let Some(tick) = name.rfind('`') {
+        let rest = name.get(tick + 1..).unwrap_or_default();
+        if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) {
+            return name.get(..tick).unwrap_or_default().to_string();
+        }
+    }
+    name.to_string()
+}
+
+pub(crate) fn generic_type_arg(name: &str) -> Option<&str> {
+    let start = name.find('[')?;
+    let inner = name.get(start + 1..).unwrap_or_default();
+    if inner.trim_start().starts_with(']') {
+        return None;
+    }
+    let mut depth = 1i32;
+    for (idx, ch) in inner.char_indices() {
+        match ch {
+            '[' => depth += 1,
+            ']' => {
+                depth -= 1;
+                if depth == 0 {
+                    let arg = inner.get(..idx).unwrap_or_default().trim();
+                    if arg.is_empty() {
+                        return None;
+                    }
+                    return Some(arg);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 static REGISTRY: OnceLock<DotNetRegistry> = OnceLock::new();
@@ -379,5 +466,8 @@ pub fn is_known_dotnet_instance_method(method: &str) -> bool {
             | "tostring"
             | "gettype"
             | "clone"
+            // XmlElement / XmlDocument
+            | "getattribute"
+            | "getelementsbytagname"
     )
 }

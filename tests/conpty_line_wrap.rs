@@ -8,9 +8,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
-use windows_sys::Win32::System::Console::{
-    COORD, ClosePseudoConsole, CreatePseudoConsole, HPCON,
-};
+use windows_sys::Win32::System::Console::{COORD, ClosePseudoConsole, CreatePseudoConsole, HPCON};
 use windows_sys::Win32::System::Pipes::CreatePipe;
 use windows_sys::Win32::System::Threading::{
     CreateProcessW, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT,
@@ -20,8 +18,7 @@ use windows_sys::Win32::System::Threading::{
 
 use pwsh_rs::line_editor::char_display_width;
 
-const REPRO_CMD: &str =
-    r#"rg -n "终端|\+ pwsh|\+ bash|\+ cmd|PowerShell-rs|niubash" --glob '!target' --glob '!node_modules' -g '*.{rs,ts,tsx,js,jsx,md}'"#;
+const REPRO_CMD: &str = r#"rg -n "终端|\+ pwsh|\+ bash|\+ cmd|PowerShell-rs|niubash" --glob '!target' --glob '!node_modules' -g '*.{rs,ts,tsx,js,jsx,md}'"#;
 
 #[derive(Clone, Copy)]
 struct Cell {
@@ -177,9 +174,8 @@ impl VtScreen {
                 .map(|p| p.parse::<usize>().unwrap_or(0))
                 .collect()
         };
-        let n_or_1 = |idx: usize| -> usize {
-            nums.get(idx).copied().filter(|&v| v > 0).unwrap_or(1)
-        };
+        let n_or_1 =
+            |idx: usize| -> usize { nums.get(idx).copied().filter(|&v| v > 0).unwrap_or(1) };
         let n_or_0 = |idx: usize| -> usize { nums.get(idx).copied().unwrap_or(0) };
 
         match final_ch {
@@ -248,11 +244,7 @@ impl VtScreen {
         self.cells
             .iter()
             .map(|row| {
-                let s: String = row
-                    .iter()
-                    .filter(|c| !c.wide_cont)
-                    .map(|c| c.ch)
-                    .collect();
+                let s: String = row.iter().filter(|c| !c.wide_cont).map(|c| c.ch).collect();
                 s.trim_end().to_string()
             })
             .collect::<Vec<_>>()
@@ -394,7 +386,12 @@ fn conpty_paste_long_cjk_command_does_not_duplicate_prompt() {
     unsafe {
         DeleteProcThreadAttributeList(attr_list);
     }
-    assert_ne!(ok, 0, "CreateProcessW failed: {}", io::Error::last_os_error());
+    assert_ne!(
+        ok,
+        0,
+        "CreateProcessW failed: {}",
+        io::Error::last_os_error()
+    );
 
     let process = OwnedHandle(pi.hProcess);
     let _thread = OwnedHandle(pi.hThread);

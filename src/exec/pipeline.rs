@@ -23,7 +23,11 @@ use super::ops::make_typed_error_object;
 use super::{ArgOrigin, Executor};
 
 impl Executor {
-    pub(super) fn execute_chain(&mut self, chain: &Chain, top_level: bool) -> Result<Vec<Value>, String> {
+    pub(super) fn execute_chain(
+        &mut self,
+        chain: &Chain,
+        top_level: bool,
+    ) -> Result<Vec<Value>, String> {
         let mut all = self.execute_pipeline(&chain.first, top_level)?;
         if self.explicit_exit.is_some()
             || self.terminated
@@ -99,7 +103,8 @@ impl Executor {
                 || self.thrown.is_some()
             {
                 if top_level && !out_vals.is_empty() {
-                    self.out_formatter.push_values(&out_vals, &mut self.out_buffer);
+                    self.out_formatter
+                        .push_values(&out_vals, &mut self.out_buffer);
                 }
                 if !err_bytes.is_empty() && !(self.terminated && self.try_depth > 0) {
                     if let Some(ref mut cap) = self.captured_err {
@@ -124,7 +129,8 @@ impl Executor {
                 }
                 if is_last {
                     if top_level {
-                        self.out_formatter.push_values(&out_vals, &mut self.out_buffer);
+                        self.out_formatter
+                            .push_values(&out_vals, &mut self.out_buffer);
                         pipe_vals = Vec::new();
                     } else {
                         pipe_vals = out_vals;
@@ -232,9 +238,7 @@ impl Executor {
         common: CommonParams,
         captured_fn_errors: Option<Vec<Value>>,
     ) -> (Vec<Value>, Vec<u8>, bool) {
-        let silent = common
-            .error_action
-            .is_some_and(ErrorActionMode::is_silent);
+        let silent = common.error_action.is_some_and(ErrorActionMode::is_silent);
         let stop = common.error_action == Some(ErrorActionMode::Stop);
 
         if let Some(ref ov) = common.out_variable {
@@ -274,8 +278,7 @@ impl Executor {
         }
         if !res.success && (self.error_action_is_stop() || stop) {
             self.terminated = true;
-            self.last_error_msg =
-                Some(String::from_utf8_lossy(&res.stderr).trim().to_string());
+            self.last_error_msg = Some(String::from_utf8_lossy(&res.stderr).trim().to_string());
         }
         (res.values, res.stderr, res.success)
     }
@@ -303,9 +306,7 @@ impl Executor {
                 // Standalone `$i++` / `++$i` / `$obj.Prop++` mutates without emitting to pipeline output!
                 if matches!(
                     expr,
-                    Expr::PostfixStep { .. }
-                        | Expr::PrefixStep { .. }
-                        | Expr::MemberStep { .. }
+                    Expr::PostfixStep { .. } | Expr::PrefixStep { .. } | Expr::MemberStep { .. }
                 ) {
                     let _ = self.eval_expr(expr)?;
                     return Ok((Vec::new(), Vec::new(), true));
@@ -348,11 +349,16 @@ impl Executor {
                     return Ok((vals, Vec::new(), ok));
                 }
 
-                let cmd_name = expanded_name.to_ps_string();
+                let mut cmd_name = expanded_name.to_ps_string();
+                let mut skip_builtin_alias = false;
+                match self.expand_alias(&cmd_name, false) {
+                    super::AliasExpand::Redirect(target) => cmd_name = target,
+                    super::AliasExpand::Hidden => skip_builtin_alias = true,
+                    super::AliasExpand::Unchecked | super::AliasExpand::Unchanged => {}
+                }
 
-                let mut routed_coreutils = None;
-
-                // 0. User-defined function takes priority over builtins/externals
+                // 0. User-defined function takes priority over builtins/externals.
+                // Session aliases are expanded above and outrank functions, matching PowerShell.
                 if let Some(func) = self.functions.get(&cmd_name.to_ascii_lowercase()).cloned() {
                     let (fn_args, common_params) = extract_common_eval_args(&eval_args)?;
                     let ea_silent = common_params
@@ -394,405 +400,474 @@ impl Executor {
                     return Ok(applied);
                 }
 
-                if let Some(builtin) = resolve_builtin(&cmd_name) {
-                    let (builtin_args, common_params) = extract_common_eval_args(&eval_args)?;
-                    let ea_silent = common_params
-                        .error_action
-                        .is_some_and(ErrorActionMode::is_silent);
-
-                    let apply_common = |exec: &mut Self,
-                                        res: BuiltinResult,
-                                        common: CommonParams|
-                     -> (Vec<Value>, Vec<u8>, bool) {
-                        exec.apply_common_result(res, common, None)
-                    };
-
-                    if builtin == BuiltinKind::RefreshEnv {
-                        let res = builtin_core::run_refresh_env(&builtin_args, &mut self.env_map)?;
-                        return Ok(apply_common(self, res, common_params));
-                    }
-                    if builtin == BuiltinKind::GetCommand {
-                        let res = builtin_core::run_get_command(
-                            &builtin_args,
-                            &self.cwd,
-                            &self.env_map,
-                            &mut self.coreutils,
-                        )?;
-                        return Ok(apply_common(self, res, common_params));
-                    }
-                    if builtin == BuiltinKind::StartProcess {
-                        let eval_raw_flags: Vec<Option<String>> =
-                            builtin_args.iter().map(|a| a.as_str()).collect();
-                        preflight_builtin(builtin, &cmd_name, &eval_raw_flags)?;
-                        let res = builtin_system::run_start_process(
-                            &builtin_args,
-                            &self.cwd,
-                            &self.env_map,
-                        )?;
-                        return Ok(apply_common(self, res, common_params));
-                    }
-                    if matches!(
-                        builtin,
-                        BuiltinKind::InvokeRestMethod | BuiltinKind::InvokeWebRequest
-                    ) {
-                        let eval_raw_flags: Vec<Option<String>> =
-                            builtin_args.iter().map(|a| a.as_str()).collect();
-                        preflight_builtin(builtin, &cmd_name, &eval_raw_flags)?;
-                        let res = builtin_web::run(
-                            builtin,
-                            &builtin_args,
-                            &self.cwd,
-                            &self.env_map,
-                            input,
-                        )?;
-                        return Ok(apply_common(self, res, common_params));
-                    }
-                    if matches!(
-                        builtin,
-                        BuiltinKind::GetVariable
-                            | BuiltinKind::SetVariable
-                            | BuiltinKind::RemoveVariable
-                            | BuiltinKind::ClearVariable
-                            | BuiltinKind::NewObject
-                    ) {
-                        let res = builtin_variables::run_var_or_new_object_builtin(
-                            builtin,
-                            &builtin_args,
-                            &mut self.scopes,
-                            &self.cwd,
-                            &self.env_map,
-                        )?;
-                        return Ok(apply_common(self, res, common_params));
-                    }
-                    if matches!(
-                        builtin,
-                        BuiltinKind::GetChildItem
-                            | BuiltinKind::GetItem
-                            | BuiltinKind::TestPath
-                            | BuiltinKind::RemoveItem
-                    ) {
-                        if let Some(prov_res) = builtin_registry::try_run_provider_fs_builtin(
-                            builtin,
-                            &builtin_args,
-                            &mut self.env_map,
-                        ) {
-                            let res = prov_res?;
-                            return Ok(apply_common(self, res, common_params));
-                        }
-                    }
-                    if builtin == BuiltinKind::InvokeExpression {
-                        let mut code_str: Option<String> = None;
-                        let mut i = 0;
-                        while i < builtin_args.len() {
-                            if let Some(s) = builtin_args[i].as_str() {
-                                if s.eq_ignore_ascii_case("-command") && i + 1 < builtin_args.len() {
-                                    code_str = builtin_args[i + 1].as_str();
-                                    i += 2;
-                                    continue;
-                                }
-                            }
-                            if code_str.is_none() {
-                                code_str = builtin_args[i].as_str();
-                            }
-                            i += 1;
-                        }
-                        let code = code_str.unwrap_or_default();
-                        let parsed = match parse_script(&code) {
-                            ParseOutcome::Ast(s) => s,
-                            ParseOutcome::Fallback(r) => return Err(r),
-                        };
-                        self.preflight_script(&parsed)?;
-                        let saved_cap = self.captured_err.replace(Vec::new());
-                        let call_res = self.call_ps1_script_dot_source(&parsed, &[], input);
-                        let captured_inner_err =
-                            std::mem::replace(&mut self.captured_err, saved_cap)
-                                .unwrap_or_default();
-                        let vals = call_res?;
-                        let ok = self.thrown.is_none()
-                            && !self.terminated
-                            && (parsed.statements.is_empty() || self.last_success);
-                        let stderr = if !captured_inner_err.is_empty() {
-                            captured_inner_err
-                        } else if ok {
-                            Vec::new()
-                        } else if let Some(ref err_val) = self.thrown {
-                            err_val.get_property("Message").to_ps_string().into_bytes()
-                        } else if let Some(ref msg) = self.last_error_msg {
-                            msg.clone().into_bytes()
-                        } else if let Some(top_err) = self.error_stack.first() {
-                            top_err.get_property("Message").to_ps_string().into_bytes()
-                        } else {
-                            Vec::new()
-                        };
-                        let res = BuiltinResult {
-                            values: vals,
-                            stderr,
-                            success: ok,
-                        };
-                        let applied = apply_common(self, res, common_params);
-                        if ea_silent && self.thrown.is_none() {
-                            self.terminated = false;
-                        }
-                        return Ok(applied);
-                    }
-
-                    let overlapped = CoreutilsBridge::is_overlapped_alias(&cmd_name);
-                    let eval_raw_flags: Vec<Option<String>> =
-                        builtin_args.iter().map(|a| a.as_str()).collect();
-                    let prefer_cu =
-                        overlapped && CoreutilsBridge::prefer_coreutils(&self.env_map);
-                    let preflight_res = if prefer_cu {
-                        Err("PS_PREFER_COREUTILS=1".into())
-                    } else {
-                        preflight_builtin(builtin, &cmd_name, &eval_raw_flags)
-                    };
-
-                    match preflight_res {
-                        Ok(()) => {
-                            // Split borrow cleanly via temporary take of cwd / dir_stack
-                            let mut cwd = std::mem::take(&mut self.cwd);
-                            let mut dir_stack = std::mem::take(&mut self.dir_stack);
-                            let mut ctx = BuiltinContext {
-                                cwd: &mut cwd,
-                                dir_stack: &mut dir_stack,
-                                input,
-                            };
-                            let res =
-                                run_builtin(builtin, &cmd_name, &builtin_args, &mut ctx, self);
-                            self.cwd = cwd;
-                            self.dir_stack = dir_stack;
-
-                            let res = res?;
-                            return Ok(apply_common(self, res, common_params));
-                        }
-                        Err(err) => {
-                            if overlapped {
-                                routed_coreutils =
-                                    self.coreutils.resolve(&cmd_name, &self.cwd, &self.env_map);
-                                if routed_coreutils.is_none() {
-                                    return Err(err);
-                                }
-                            } else {
-                                return Err(err);
-                            }
-                        }
-                    }
-                }
-
-                // Native external executable or coreutils applet (with PS 7.5 unquoted `~` expansion
-                // and `$PSNativeCommandArgumentPassing` Standard / Windows / Legacy dispatch)
-                let home = self.home_dir();
-                let mut native_args: Vec<NativeArg> = Vec::new();
-                for (eval_arg, origin) in eval_args_flagged {
-                    match eval_arg {
-                        EvalArg::Value(v) => {
-                            let s = v.to_ps_string();
-                            match origin {
-                                ArgOrigin::UnquotedWord => native_args.push(NativeArg {
-                                    text: expand_tilde_with_home(&s, home.as_deref()),
-                                    verbatim: false,
-                                }),
-                                ArgOrigin::Verbatim => native_args.push(NativeArg {
-                                    text: s,
-                                    verbatim: true,
-                                }),
-                                ArgOrigin::Normal => native_args.push(NativeArg {
-                                    text: s,
-                                    verbatim: false,
-                                }),
-                            }
-                        }
-                        EvalArg::List(vals) => {
-                            let joined = vals
-                                .iter()
-                                .map(|v| v.to_ps_string())
-                                .collect::<Vec<_>>()
-                                .join(",");
-                            native_args.push(NativeArg {
-                                text: joined,
-                                verbatim: false,
-                            });
-                        }
-                        EvalArg::ScriptBlock(_) => {
-                            return Err("script block passed to external executable".into());
-                        }
-                    }
-                }
-
-                let (exe_path, prefix_args) = if let Some(m) = routed_coreutils {
-                    (m.binary, m.prefix_args)
-                } else if let Some(p) =
-                    platform::resolve_executable(&cmd_name, &self.cwd, self.path_env())
-                {
-                    (p, Vec::new())
-                } else if let Some(m) = self.coreutils.resolve(&cmd_name, &self.cwd, &self.env_map)
-                {
-                    (m.binary, m.prefix_args)
+                let builtin = if skip_builtin_alias && builtin_core::builtin_alias_only(&cmd_name) {
+                    None
                 } else {
-                    return Err(format!("command '{}' not found at runtime", cmd_name));
+                    resolve_builtin(&cmd_name)
                 };
-
-                if platform::is_ps1_script(&exe_path) {
-                    let raw = std::fs::read_to_string(&exe_path).map_err(|e| {
-                        format!("failed reading script '{}': {}", exe_path.display(), e)
-                    })?;
-                    let clean = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
-                    let script_ast = match parse_script(clean) {
-                        ParseOutcome::Ast(s) => s,
-                        ParseOutcome::Fallback(r) => return Err(r),
-                    };
-                    let ps1_eval_args: Vec<EvalArg> = native_args
-                        .into_iter()
-                        .map(|a| EvalArg::Value(Value::String(a.text)))
-                        .collect();
-                    let prev_root = self.get_top_raw("psscriptroot");
-                    let prev_cmd_path = self.get_top_raw("pscommandpath");
-                    self.set_script_path(&exe_path);
-                    let call_res = if cmd.invoke_mode == InvokeMode::DotSource {
-                        self.call_ps1_script_dot_source(&script_ast, &ps1_eval_args, input)
-                    } else {
-                        self.call_ps1_script(&script_ast, &ps1_eval_args, input)
-                    };
-                    self.restore_top_raw("psscriptroot", prev_root);
-                    self.restore_top_raw("pscommandpath", prev_cmd_path);
-                    let vals = call_res?;
-                    let ok = self.thrown.is_none() && !self.terminated;
-                    return Ok((vals, Vec::new(), ok));
+                if let Some(builtin) = builtin {
+                    return self.execute_builtin_or_external(
+                        Some(builtin),
+                        &cmd_name,
+                        cmd.invoke_mode,
+                        eval_args,
+                        eval_args_flagged,
+                        input,
+                        passthrough,
+                    );
                 }
+                self.execute_builtin_or_external(
+                    None,
+                    &cmd_name,
+                    cmd.invoke_mode,
+                    eval_args,
+                    eval_args_flagged,
+                    input,
+                    passthrough,
+                )
+            }
+        }
+    }
 
-                let arg_style = self.native_argument_passing_style();
-                let mut proc_cmd =
-                    native_args::build_command(&exe_path, &prefix_args, &native_args, arg_style);
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn execute_builtin_or_external(
+        &mut self,
+        builtin_opt: Option<BuiltinKind>,
+        cmd_name: &str,
+        invoke_mode: InvokeMode,
+        eval_args: Vec<EvalArg>,
+        eval_args_flagged: Vec<(EvalArg, ArgOrigin)>,
+        input: &[Value],
+        passthrough: bool,
+    ) -> Result<(Vec<Value>, Vec<u8>, bool), String> {
+        let mut routed_coreutils = None;
+        if let Some(builtin) = builtin_opt {
+            let (builtin_args, common_params) = extract_common_eval_args(&eval_args)?;
+            let ea_silent = common_params
+                .error_action
+                .is_some_and(ErrorActionMode::is_silent);
 
-                proc_cmd.current_dir(&self.cwd);
-                proc_cmd.env_clear();
-                for (orig_k, v) in self.env_map.values() {
-                    proc_cmd.env(orig_k, v);
+            let apply_common = |exec: &mut Self,
+                                res: BuiltinResult,
+                                common: CommonParams|
+             -> (Vec<Value>, Vec<u8>, bool) {
+                exec.apply_common_result(res, common, None)
+            };
+
+            if builtin == BuiltinKind::RefreshEnv {
+                let res = builtin_core::run_refresh_env(&builtin_args, &mut self.env_map)?;
+                return Ok(apply_common(self, res, common_params));
+            }
+            if matches!(
+                builtin,
+                BuiltinKind::SetAlias | BuiltinKind::NewAlias | BuiltinKind::RemoveAlias
+            ) {
+                let res = builtin_core::run_alias_mutation(
+                    builtin,
+                    &builtin_args,
+                    &mut self.session_aliases,
+                )?;
+                return Ok(apply_common(self, res, common_params));
+            }
+            if builtin == BuiltinKind::GetAlias {
+                let res = builtin_core::run_get_alias(&builtin_args, &self.session_aliases)?;
+                return Ok(apply_common(self, res, common_params));
+            }
+            if builtin == BuiltinKind::GetCommand {
+                let res = builtin_core::run_get_command(
+                    &builtin_args,
+                    &self.cwd,
+                    &self.env_map,
+                    &mut self.coreutils,
+                )?;
+                return Ok(apply_common(self, res, common_params));
+            }
+            if builtin == BuiltinKind::StartProcess {
+                let eval_raw_flags: Vec<Option<String>> =
+                    builtin_args.iter().map(|a| a.as_str()).collect();
+                preflight_builtin(builtin, &cmd_name, &eval_raw_flags)?;
+                let res =
+                    builtin_system::run_start_process(&builtin_args, &self.cwd, &self.env_map)?;
+                return Ok(apply_common(self, res, common_params));
+            }
+            if matches!(
+                builtin,
+                BuiltinKind::InvokeRestMethod | BuiltinKind::InvokeWebRequest
+            ) {
+                let eval_raw_flags: Vec<Option<String>> =
+                    builtin_args.iter().map(|a| a.as_str()).collect();
+                preflight_builtin(builtin, &cmd_name, &eval_raw_flags)?;
+                let res =
+                    builtin_web::run(builtin, &builtin_args, &self.cwd, &self.env_map, input)?;
+                return Ok(apply_common(self, res, common_params));
+            }
+            if matches!(
+                builtin,
+                BuiltinKind::GetVariable
+                    | BuiltinKind::SetVariable
+                    | BuiltinKind::RemoveVariable
+                    | BuiltinKind::ClearVariable
+                    | BuiltinKind::NewObject
+            ) {
+                let res = builtin_variables::run_var_or_new_object_builtin(
+                    builtin,
+                    &builtin_args,
+                    &mut self.scopes,
+                    &self.cwd,
+                    &self.env_map,
+                )?;
+                if matches!(
+                    builtin,
+                    BuiltinKind::SetVariable
+                        | BuiltinKind::RemoveVariable
+                        | BuiltinKind::ClearVariable
+                ) {
+                    self.clear_utf16_cache();
                 }
-
-                let stdin_bytes = if input.is_empty() {
+                return Ok(apply_common(self, res, common_params));
+            }
+            if matches!(
+                builtin,
+                BuiltinKind::SetItem
+                    | BuiltinKind::SetItemProperty
+                    | BuiltinKind::NewItemProperty
+                    | BuiltinKind::RemoveItemProperty
+            ) {
+                let eval_raw_flags: Vec<Option<String>> =
+                    builtin_args.iter().map(|a| a.as_str()).collect();
+                preflight_builtin(builtin, &cmd_name, &eval_raw_flags)?;
+                let res = if builtin == BuiltinKind::SetItem {
+                    builtin_registry::run_set_item(&builtin_args, &self.cwd, &mut self.env_map)?
+                } else {
+                    builtin_registry::run_item_property_mutation(
+                        builtin,
+                        &builtin_args,
+                        &self.cwd,
+                        &mut self.env_map,
+                    )?
+                };
+                return Ok(apply_common(self, res, common_params));
+            }
+            if matches!(
+                builtin,
+                BuiltinKind::GetChildItem
+                    | BuiltinKind::GetItem
+                    | BuiltinKind::TestPath
+                    | BuiltinKind::RemoveItem
+                    | BuiltinKind::NewItem
+            ) {
+                if let Some(prov_res) = builtin_registry::try_run_provider_fs_builtin(
+                    builtin,
+                    &builtin_args,
+                    &mut self.env_map,
+                ) {
+                    let res = prov_res?;
+                    return Ok(apply_common(self, res, common_params));
+                }
+            }
+            if builtin == BuiltinKind::InvokeExpression {
+                let mut code_str: Option<String> = None;
+                let mut i = 0;
+                while i < builtin_args.len() {
+                    if let Some(s) = builtin_args[i].as_str() {
+                        if s.eq_ignore_ascii_case("-command") && i + 1 < builtin_args.len() {
+                            code_str = builtin_args[i + 1].as_str();
+                            i += 2;
+                            continue;
+                        }
+                    }
+                    if code_str.is_none() {
+                        code_str = builtin_args[i].as_str();
+                    }
+                    i += 1;
+                }
+                let code = code_str.unwrap_or_default();
+                let parsed = match parse_script(&code) {
+                    ParseOutcome::Ast(s) => s,
+                    ParseOutcome::Fallback(r) => return Err(r),
+                };
+                self.preflight_script(&parsed)?;
+                let saved_cap = self.captured_err.replace(Vec::new());
+                let call_res = self.call_ps1_script_dot_source(&parsed, &[], input);
+                let captured_inner_err =
+                    std::mem::replace(&mut self.captured_err, saved_cap).unwrap_or_default();
+                let vals = call_res?;
+                let ok = self.thrown.is_none()
+                    && !self.terminated
+                    && (parsed.statements.is_empty() || self.last_success);
+                let stderr = if !captured_inner_err.is_empty() {
+                    captured_inner_err
+                } else if ok {
                     Vec::new()
+                } else if let Some(ref err_val) = self.thrown {
+                    err_val.get_property("Message").to_ps_string().into_bytes()
+                } else if let Some(ref msg) = self.last_error_msg {
+                    msg.clone().into_bytes()
+                } else if let Some(top_err) = self.error_stack.first() {
+                    top_err.get_property("Message").to_ps_string().into_bytes()
                 } else {
-                    render_values_standalone(input)
+                    Vec::new()
                 };
+                let res = BuiltinResult {
+                    values: vals,
+                    stderr,
+                    success: ok,
+                };
+                let applied = apply_common(self, res, common_params);
+                if ea_silent && self.thrown.is_none() {
+                    self.terminated = false;
+                }
+                return Ok(applied);
+            }
 
-                // Direct pass-through for top-level, unredirected final external commands:
-                // streams stdout/stderr live to the terminal with TTY colors/progress bars intact!
-                if passthrough {
-                    self.flush_top_level_output();
-                    let _ = io::stderr().flush();
+            let overlapped = CoreutilsBridge::is_overlapped_alias(&cmd_name);
+            let eval_raw_flags: Vec<Option<String>> =
+                builtin_args.iter().map(|a| a.as_str()).collect();
+            let prefer_cu = overlapped && CoreutilsBridge::prefer_coreutils(&self.env_map);
+            let preflight_res = if prefer_cu {
+                Err("PS_PREFER_COREUTILS=1".into())
+            } else {
+                preflight_builtin(builtin, &cmd_name, &eval_raw_flags)
+            };
 
-                    proc_cmd.stdout(Stdio::inherit()).stderr(Stdio::inherit());
-                    if stdin_bytes.is_empty() {
-                        proc_cmd.stdin(Stdio::inherit());
-                        let mut child = proc_cmd
-                            .spawn()
-                            .map_err(|e| format!("failed spawning '{}': {}", exe_path.display(), e))?;
-                        let _job = proc_guard::ChildJobGuard::attach(&child);
-                        let status = child
-                            .wait()
-                            .map_err(|e| format!("failed waiting for '{}': {}", exe_path.display(), e))?;
-                        let code = status.code().unwrap_or(1);
-                        self.last_exit_code = Some(code);
-                        if proc_guard::is_interrupted() {
-                            self.terminated = true;
-                            return Ok((Vec::new(), Vec::new(), false));
+            match preflight_res {
+                Ok(()) => {
+                    // Split borrow cleanly via temporary take of cwd / dir_stack
+                    let mut cwd = std::mem::take(&mut self.cwd);
+                    let mut dir_stack = std::mem::take(&mut self.dir_stack);
+                    let mut ctx = BuiltinContext {
+                        cwd: &mut cwd,
+                        dir_stack: &mut dir_stack,
+                        input,
+                    };
+                    let res = run_builtin(builtin, &cmd_name, &builtin_args, &mut ctx, self);
+                    self.cwd = cwd;
+                    self.dir_stack = dir_stack;
+
+                    let res = res?;
+                    return Ok(apply_common(self, res, common_params));
+                }
+                Err(err) => {
+                    if overlapped {
+                        routed_coreutils =
+                            self.coreutils.resolve(&cmd_name, &self.cwd, &self.env_map);
+                        if routed_coreutils.is_none() {
+                            return Err(err);
                         }
-                        if code != 0
-                            && self.native_use_error_action_preference()
-                            && self.error_action_is_stop()
-                        {
-                            self.terminated = true;
-                            let msg = format!("{}\n", i18n::err_native_exit(&cmd_name, code));
-                            return Ok((Vec::new(), msg.into_bytes(), false));
-                        }
-                        return Ok((Vec::new(), Vec::new(), code == 0));
                     } else {
-                        proc_cmd.stdin(Stdio::piped());
-                        let mut child = proc_cmd
-                            .spawn()
-                            .map_err(|e| format!("failed spawning '{}': {}", exe_path.display(), e))?;
-                        let _job = proc_guard::ChildJobGuard::attach(&child);
-                        if let Some(mut child_stdin) = child.stdin.take() {
-                            let _ = child_stdin.write_all(&stdin_bytes);
-                        }
-                        let status = child
-                            .wait()
-                            .map_err(|e| format!("failed waiting for '{}': {}", exe_path.display(), e))?;
-                        let code = status.code().unwrap_or(1);
-                        self.last_exit_code = Some(code);
-                        if proc_guard::is_interrupted() {
-                            self.terminated = true;
-                            return Ok((Vec::new(), Vec::new(), false));
-                        }
-                        if code != 0
-                            && self.native_use_error_action_preference()
-                            && self.error_action_is_stop()
-                        {
-                            self.terminated = true;
-                            let msg = format!("{}\n", i18n::err_native_exit(&cmd_name, code));
-                            return Ok((Vec::new(), msg.into_bytes(), false));
-                        }
-                        return Ok((Vec::new(), Vec::new(), code == 0));
+                        return Err(err);
                     }
                 }
+            }
+        }
 
-                if stdin_bytes.is_empty() {
-                    proc_cmd.stdin(Stdio::null());
-                } else {
-                    proc_cmd.stdin(Stdio::piped());
+        // Native external executable or coreutils applet (with PS 7.5 unquoted `~` expansion
+        // and `$PSNativeCommandArgumentPassing` Standard / Windows / Legacy dispatch)
+        let home = self.home_dir();
+        let mut native_args: Vec<NativeArg> = Vec::new();
+        for (eval_arg, origin) in eval_args_flagged {
+            match eval_arg {
+                EvalArg::Value(v) => {
+                    let s = v.to_ps_string();
+                    match origin {
+                        ArgOrigin::UnquotedWord => native_args.push(NativeArg {
+                            text: expand_tilde_with_home(&s, home.as_deref()),
+                            verbatim: false,
+                        }),
+                        ArgOrigin::Verbatim => native_args.push(NativeArg {
+                            text: s,
+                            verbatim: true,
+                        }),
+                        ArgOrigin::Normal => native_args.push(NativeArg {
+                            text: s,
+                            verbatim: false,
+                        }),
+                    }
                 }
-                proc_cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+                EvalArg::List(vals) => {
+                    let joined = vals
+                        .iter()
+                        .map(|v| v.to_ps_string())
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    native_args.push(NativeArg {
+                        text: joined,
+                        verbatim: false,
+                    });
+                }
+                EvalArg::ScriptBlock(_) => {
+                    return Err("script block passed to external executable".into());
+                }
+            }
+        }
 
+        let (exe_path, prefix_args) = if let Some(m) = routed_coreutils {
+            (m.binary, m.prefix_args)
+        } else if let Some(p) = platform::resolve_executable(&cmd_name, &self.cwd, self.path_env())
+        {
+            (p, Vec::new())
+        } else if let Some(m) = self.coreutils.resolve(&cmd_name, &self.cwd, &self.env_map) {
+            (m.binary, m.prefix_args)
+        } else {
+            return Err(format!("command '{}' not found at runtime", cmd_name));
+        };
+
+        if platform::is_ps1_script(&exe_path) {
+            let raw = std::fs::read_to_string(&exe_path)
+                .map_err(|e| format!("failed reading script '{}': {}", exe_path.display(), e))?;
+            let clean = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+            let script_ast = match parse_script(clean) {
+                ParseOutcome::Ast(s) => s,
+                ParseOutcome::Fallback(r) => return Err(r),
+            };
+            let ps1_eval_args: Vec<EvalArg> = native_args
+                .into_iter()
+                .map(|a| EvalArg::Value(Value::String(a.text)))
+                .collect();
+            let prev_root = self.get_top_raw("psscriptroot");
+            let prev_cmd_path = self.get_top_raw("pscommandpath");
+            self.set_script_path(&exe_path);
+            let call_res = if invoke_mode == InvokeMode::DotSource {
+                self.call_ps1_script_dot_source(&script_ast, &ps1_eval_args, input)
+            } else {
+                self.call_ps1_script(&script_ast, &ps1_eval_args, input)
+            };
+            self.restore_top_raw("psscriptroot", prev_root);
+            self.restore_top_raw("pscommandpath", prev_cmd_path);
+            let vals = call_res?;
+            let ok = self.thrown.is_none() && !self.terminated;
+            return Ok((vals, Vec::new(), ok));
+        }
+
+        let arg_style = self.native_argument_passing_style();
+        let mut proc_cmd =
+            native_args::build_command(&exe_path, &prefix_args, &native_args, arg_style);
+
+        proc_cmd.current_dir(&self.cwd);
+        proc_cmd.env_clear();
+        for (orig_k, v) in self.env_map.values() {
+            proc_cmd.env(orig_k, v);
+        }
+
+        let stdin_bytes = if input.is_empty() {
+            Vec::new()
+        } else {
+            render_values_standalone(input)
+        };
+
+        // Direct pass-through for top-level, unredirected final external commands:
+        // streams stdout/stderr live to the terminal with TTY colors/progress bars intact!
+        if passthrough {
+            self.flush_top_level_output();
+            let _ = io::stderr().flush();
+
+            proc_cmd.stdout(Stdio::inherit()).stderr(Stdio::inherit());
+            if stdin_bytes.is_empty() {
+                proc_cmd.stdin(Stdio::inherit());
                 let mut child = proc_cmd
                     .spawn()
                     .map_err(|e| format!("failed spawning '{}': {}", exe_path.display(), e))?;
                 let _job = proc_guard::ChildJobGuard::attach(&child);
-
-                // Write stdin on a scoped thread while wait_with_output() drains stdout/stderr
-                // concurrently so large bidirectional pipes never deadlock on OS pipe buffers.
-                let output = if !stdin_bytes.is_empty() {
-                    let child_stdin = child.stdin.take();
-                    std::thread::scope(|s| {
-                        let writer = child_stdin.map(|mut stdin_pipe| {
-                            s.spawn(move || {
-                                let _ = stdin_pipe.write_all(&stdin_bytes);
-                            })
-                        });
-                        let out = child.wait_with_output().map_err(|e| {
-                            format!("failed waiting for '{}': {}", exe_path.display(), e)
-                        });
-                        if let Some(handle) = writer {
-                            let _ = handle.join();
-                        }
-                        out
-                    })?
-                } else {
-                    child
-                        .wait_with_output()
-                        .map_err(|e| format!("failed waiting for '{}': {}", exe_path.display(), e))?
-                };
-
-                let code = output.status.code().unwrap_or(1);
+                let status = child
+                    .wait()
+                    .map_err(|e| format!("failed waiting for '{}': {}", exe_path.display(), e))?;
+                let code = status.code().unwrap_or(1);
                 self.last_exit_code = Some(code);
-                let ok = code == 0;
-                let vals = if output.stdout.is_empty() {
-                    Vec::new()
-                } else {
-                    vec![Value::RawBytes(output.stdout)]
-                };
-                let mut stderr_bytes = output.stderr;
-                if !ok
+                if proc_guard::is_interrupted() {
+                    self.terminated = true;
+                    return Ok((Vec::new(), Vec::new(), false));
+                }
+                if code != 0
                     && self.native_use_error_action_preference()
                     && self.error_action_is_stop()
                 {
                     self.terminated = true;
                     let msg = format!("{}\n", i18n::err_native_exit(&cmd_name, code));
-                    stderr_bytes.extend_from_slice(msg.as_bytes());
+                    return Ok((Vec::new(), msg.into_bytes(), false));
                 }
-                Ok((vals, stderr_bytes, ok))
+                return Ok((Vec::new(), Vec::new(), code == 0));
+            } else {
+                proc_cmd.stdin(Stdio::piped());
+                let mut child = proc_cmd
+                    .spawn()
+                    .map_err(|e| format!("failed spawning '{}': {}", exe_path.display(), e))?;
+                let _job = proc_guard::ChildJobGuard::attach(&child);
+                if let Some(mut child_stdin) = child.stdin.take() {
+                    let _ = child_stdin.write_all(&stdin_bytes);
+                }
+                let status = child
+                    .wait()
+                    .map_err(|e| format!("failed waiting for '{}': {}", exe_path.display(), e))?;
+                let code = status.code().unwrap_or(1);
+                self.last_exit_code = Some(code);
+                if proc_guard::is_interrupted() {
+                    self.terminated = true;
+                    return Ok((Vec::new(), Vec::new(), false));
+                }
+                if code != 0
+                    && self.native_use_error_action_preference()
+                    && self.error_action_is_stop()
+                {
+                    self.terminated = true;
+                    let msg = format!("{}\n", i18n::err_native_exit(&cmd_name, code));
+                    return Ok((Vec::new(), msg.into_bytes(), false));
+                }
+                return Ok((Vec::new(), Vec::new(), code == 0));
             }
         }
+
+        if stdin_bytes.is_empty() {
+            proc_cmd.stdin(Stdio::null());
+        } else {
+            proc_cmd.stdin(Stdio::piped());
+        }
+        proc_cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+
+        let mut child = proc_cmd
+            .spawn()
+            .map_err(|e| format!("failed spawning '{}': {}", exe_path.display(), e))?;
+        let _job = proc_guard::ChildJobGuard::attach(&child);
+
+        // Write stdin on a scoped thread while wait_with_output() drains stdout/stderr
+        // concurrently so large bidirectional pipes never deadlock on OS pipe buffers.
+        let output = if !stdin_bytes.is_empty() {
+            let child_stdin = child.stdin.take();
+            std::thread::scope(|s| {
+                let writer = child_stdin.map(|mut stdin_pipe| {
+                    s.spawn(move || {
+                        let _ = stdin_pipe.write_all(&stdin_bytes);
+                    })
+                });
+                let out = child
+                    .wait_with_output()
+                    .map_err(|e| format!("failed waiting for '{}': {}", exe_path.display(), e));
+                if let Some(handle) = writer {
+                    let _ = handle.join();
+                }
+                out
+            })?
+        } else {
+            child
+                .wait_with_output()
+                .map_err(|e| format!("failed waiting for '{}': {}", exe_path.display(), e))?
+        };
+
+        let code = output.status.code().unwrap_or(1);
+        self.last_exit_code = Some(code);
+        let ok = code == 0;
+        let vals = if output.stdout.is_empty() {
+            Vec::new()
+        } else {
+            vec![Value::RawBytes(output.stdout)]
+        };
+        let mut stderr_bytes = output.stderr;
+        if !ok && self.native_use_error_action_preference() && self.error_action_is_stop() {
+            self.terminated = true;
+            let msg = format!("{}\n", i18n::err_native_exit(&cmd_name, code));
+            stderr_bytes.extend_from_slice(msg.as_bytes());
+        }
+        Ok((vals, stderr_bytes, ok))
     }
 
     fn eval_command_args(
@@ -806,7 +881,12 @@ impl Executor {
                     let val = self.resolve_var(var_name);
                     match val {
                         Value::Null => {}
-                        Value::Hashtable(entries) | Value::Object(entries) => {
+                        Value::Hashtable(_) | Value::Object(_) => {
+                            let entries = match val {
+                                Value::Hashtable(ht) => ht.into_entries(),
+                                Value::Object(e) => e,
+                                _ => unreachable!(),
+                            };
                             for (k, v) in entries {
                                 let flag = if k.starts_with('-') {
                                     k
@@ -857,10 +937,7 @@ impl Executor {
                         .map(|(k, (_, v))| (k.to_ascii_uppercase(), v.clone()))
                         .collect();
                     let expanded = platform::expand_percent_vars(raw, &lookup);
-                    out.push((
-                        EvalArg::Value(Value::String(expanded)),
-                        ArgOrigin::Verbatim,
-                    ));
+                    out.push((EvalArg::Value(Value::String(expanded)), ArgOrigin::Verbatim));
                 }
                 other => {
                     let origin = if matches!(
@@ -900,7 +977,6 @@ impl Executor {
             }
         }
     }
-
 
     fn apply_redirections(
         &mut self,
@@ -954,10 +1030,20 @@ impl Executor {
             .append(append)
             .truncate(!append)
             .open(&full)
-            .map_err(|e| format!("failed opening redirection target '{}': {}", full.display(), e))?;
-        f.write_all(bytes)
-            .map_err(|e| format!("failed writing redirection target '{}': {}", full.display(), e))?;
+            .map_err(|e| {
+                format!(
+                    "failed opening redirection target '{}': {}",
+                    full.display(),
+                    e
+                )
+            })?;
+        f.write_all(bytes).map_err(|e| {
+            format!(
+                "failed writing redirection target '{}': {}",
+                full.display(),
+                e
+            )
+        })?;
         Ok(())
     }
-
 }

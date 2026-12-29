@@ -210,7 +210,9 @@ impl Parser {
             Some(SpannedToken {
                 kind: Token::Word(w),
                 ..
-            }) if !w.quoted && w.as_simple_literal().is_some_and(|s| s.eq_ignore_ascii_case("in")) => {}
+            }) if !w.quoted
+                && w.as_simple_literal()
+                    .is_some_and(|s| s.eq_ignore_ascii_case("in")) => {}
             _ => return Err("expected 'in' in foreach".into()),
         }
 
@@ -303,7 +305,11 @@ impl Parser {
             Some(SpannedToken {
                 kind: Token::Word(w),
                 ..
-            }) if !w.quoted => match w.as_simple_literal().map(|s| s.to_ascii_lowercase()).as_deref() {
+            }) if !w.quoted => match w
+                .as_simple_literal()
+                .map(|s| s.to_ascii_lowercase())
+                .as_deref()
+            {
                 Some("while") => false,
                 Some("until") => true,
                 _ => return Err("expected 'while' or 'until' after 'do { ... }'".into()),
@@ -376,12 +382,18 @@ impl Parser {
         let mut clauses = Vec::new();
         while !matches!(self.peek(), Some(Token::RBrace) | None) {
             let pattern = if let Some(Token::Word(w)) = self.peek() {
-                if !w.quoted && w.as_simple_literal().is_some_and(|s| s.eq_ignore_ascii_case("default")) {
+                if !w.quoted
+                    && w.as_simple_literal()
+                        .is_some_and(|s| s.eq_ignore_ascii_case("default"))
+                {
                     self.pos += 1;
                     SwitchPattern::Default
                 } else if !w.quoted && !self.starts_expression() {
                     let word = match self.next() {
-                        Some(SpannedToken { kind: Token::Word(w), .. }) => w,
+                        Some(SpannedToken {
+                            kind: Token::Word(w),
+                            ..
+                        }) => w,
                         _ => unreachable!(),
                     };
                     SwitchPattern::Value(Expr::String(word))
@@ -447,7 +459,10 @@ impl Parser {
 
         self.skip_newlines();
         if let Some(Token::Word(w)) = self.peek() {
-            if !w.quoted && w.as_simple_literal().is_some_and(|s| s.eq_ignore_ascii_case("finally")) {
+            if !w.quoted
+                && w.as_simple_literal()
+                    .is_some_and(|s| s.eq_ignore_ascii_case("finally"))
+            {
                 self.pos += 1;
                 self.skip_newlines();
                 finally_body = Some(self.parse_braced_script()?);
@@ -678,8 +693,10 @@ impl Parser {
                                 self.pos += 1;
                                 self.skip_newlines();
                                 let mut rest_tokens = Vec::new();
-                                while !matches!(self.peek(), Some(Token::Comma | Token::RParen) | None)
-                                {
+                                while !matches!(
+                                    self.peek(),
+                                    Some(Token::Comma | Token::RParen) | None
+                                ) {
                                     if let Some(t) = self.next() {
                                         rest_tokens.push(t.kind);
                                     }
@@ -818,8 +835,7 @@ impl Parser {
                     is_switch = true;
                 } else if ft_short == "allownull" || ft_short == "allownullattribute" {
                     allow_null = true;
-                } else if ft_short == "allowemptystring"
-                    || ft_short == "allowemptystringattribute"
+                } else if ft_short == "allowemptystring" || ft_short == "allowemptystringattribute"
                 {
                     allow_empty_string = true;
                 } else if ft_short == "allowemptycollection"
@@ -942,7 +958,15 @@ impl Parser {
 
     fn parse_named_blocks(
         &mut self,
-    ) -> Result<(Option<Script>, Option<Script>, Option<Script>, Option<Script>), String> {
+    ) -> Result<
+        (
+            Option<Script>,
+            Option<Script>,
+            Option<Script>,
+            Option<Script>,
+        ),
+        String,
+    > {
         let mut begin = None;
         let mut process = None;
         let mut end = None;
@@ -1001,7 +1025,10 @@ impl Parser {
             params = self.parse_param_block()?;
             self.skip_separators();
         } else if let Some(Token::Word(w)) = self.peek() {
-            if !w.quoted && w.as_simple_literal().is_some_and(|s| s.eq_ignore_ascii_case("param")) {
+            if !w.quoted
+                && w.as_simple_literal()
+                    .is_some_and(|s| s.eq_ignore_ascii_case("param"))
+            {
                 params = self.parse_param_block()?;
                 self.skip_separators();
             }
@@ -1071,7 +1098,10 @@ impl Parser {
                 }
             }
         } else if let Some(Token::Word(w)) = self.peek() {
-            if !w.quoted && w.as_simple_literal().is_some_and(|s| s.eq_ignore_ascii_case("param")) {
+            if !w.quoted
+                && w.as_simple_literal()
+                    .is_some_and(|s| s.eq_ignore_ascii_case("param"))
+            {
                 match self.parse_param_block() {
                     Ok(params) => {
                         statements.push(Statement::Param(params));
@@ -1147,7 +1177,10 @@ impl Parser {
     fn parse_element(&mut self) -> Result<PipelineElement, String> {
         // `exit [expr]`
         if let Some(Token::Word(w)) = self.peek() {
-            if !w.quoted && w.as_simple_literal().is_some_and(|s| s.eq_ignore_ascii_case("exit")) {
+            if !w.quoted
+                && w.as_simple_literal()
+                    .is_some_and(|s| s.eq_ignore_ascii_case("exit"))
+            {
                 self.pos += 1;
                 let code = if self.at_element_end() {
                     None
@@ -1222,13 +1255,18 @@ impl Parser {
                 CommandTarget::Expr(self.parse_postfix()?)
             }
             _ => match self.next() {
-                Some(SpannedToken { kind: Token::Word(w), .. }) => CommandTarget::Word(w),
-                Some(SpannedToken { kind: Token::Question, .. }) => {
-                    CommandTarget::Word(Word::literal("?"))
-                }
-                Some(SpannedToken { kind: Token::Percent, .. }) => {
-                    CommandTarget::Word(Word::literal("%"))
-                }
+                Some(SpannedToken {
+                    kind: Token::Word(w),
+                    ..
+                }) => CommandTarget::Word(w),
+                Some(SpannedToken {
+                    kind: Token::Question,
+                    ..
+                }) => CommandTarget::Word(Word::literal("?")),
+                Some(SpannedToken {
+                    kind: Token::Percent,
+                    ..
+                }) => CommandTarget::Word(Word::literal("%")),
                 Some(tok) => return Err(format!("unexpected command token {:?}", tok.kind)),
                 None => return Err("unexpected end of script".into()),
             },
@@ -1343,6 +1381,16 @@ impl Parser {
                 Ok(CommandArg::Expr(expr?))
             }
             Some(Token::Word(_)) => {
+                // Argument mode keeps `List[string]` / `foo[$x]` / `Int32[]` as one expandable
+                // argument. Only a variable or quoted string (`$x[0]`, `"abc"[0]`) is an index.
+                let bare_bracket_arg = self.peek().is_some_and(|t| match t {
+                    Token::Word(w) => !word_is_index_target(w),
+                    _ => false,
+                }) && matches!(self.peek_n(1), Some(Token::LBracket))
+                    && self.tokens.get(self.pos + 1).is_some_and(|t| !t.spaced);
+                if bare_bracket_arg {
+                    return self.parse_attached_bracket_argument();
+                }
                 // If it's a variable/quoted string followed immediately by `.`, `?.`, `[`, `?[`, or `::`, parse as Expr!
                 if matches!(
                     self.peek_n(1),
@@ -1420,6 +1468,58 @@ impl Parser {
         }
     }
 
+    /// `New-Object System.Collections.Generic.List[string]` is one argument, not an index.
+    /// `$x` inside the brackets still expands (`foo[$x]` → `foo[1]`).
+    fn parse_attached_bracket_argument(&mut self) -> Result<CommandArg, String> {
+        let Some(SpannedToken {
+            kind: Token::Word(w),
+            ..
+        }) = self.next()
+        else {
+            return Err("expected command argument".into());
+        };
+        let mut parts = w.parts;
+        loop {
+            let Some(sp) = self.peek_spanned() else {
+                break;
+            };
+            if sp.spaced {
+                break;
+            }
+            match sp.kind.clone() {
+                Token::LBracket => push_arg_lit(&mut parts, "["),
+                Token::RBracket => push_arg_lit(&mut parts, "]"),
+                Token::Dot => push_arg_lit(&mut parts, "."),
+                Token::DotDot => push_arg_lit(&mut parts, ".."),
+                Token::QuestionDot => push_arg_lit(&mut parts, "?."),
+                Token::QuestionLBracket => push_arg_lit(&mut parts, "?["),
+                Token::Plus => push_arg_lit(&mut parts, "+"),
+                Token::Star => push_arg_lit(&mut parts, "*"),
+                Token::Slash => push_arg_lit(&mut parts, "/"),
+                Token::Percent => push_arg_lit(&mut parts, "%"),
+                Token::Bang => push_arg_lit(&mut parts, "!"),
+                Token::Question => push_arg_lit(&mut parts, "?"),
+                Token::QuestionQuestion => push_arg_lit(&mut parts, "??"),
+                Token::Colon => push_arg_lit(&mut parts, ":"),
+                Token::ColonColon => push_arg_lit(&mut parts, "::"),
+                Token::PlusPlus => push_arg_lit(&mut parts, "++"),
+                Token::MinusMinus => push_arg_lit(&mut parts, "--"),
+                Token::Word(next) => {
+                    append_arg_parts(&mut parts, &next.parts);
+                    self.pos += 1;
+                    continue;
+                }
+                _ => break,
+            }
+            self.pos += 1;
+        }
+        Ok(CommandArg::Word(Word {
+            parts,
+            quoted: false,
+            single_quoted: false,
+        }))
+    }
+
     fn starts_expression(&self) -> bool {
         match self.peek() {
             Some(
@@ -1471,7 +1571,6 @@ impl Parser {
     }
 
     // --- Recursive Descent Expression Parser (PowerShell precedence) ---
-
 
     fn peek_word_op<F>(&self, f: F) -> Option<BinaryOp>
     where
@@ -1661,10 +1760,7 @@ fn format_spanned_tokens(tokens: &[SpannedToken]) -> String {
     out.trim().to_string()
 }
 
-fn parse_cmdlet_binding_attr_tokens(
-    tokens: &[Token],
-    default_parameter_set: &mut Option<String>,
-) {
+fn parse_cmdlet_binding_attr_tokens(tokens: &[Token], default_parameter_set: &mut Option<String>) {
     for raw_item in split_attr_args(tokens) {
         let item = trim_attr_newlines(raw_item);
         if item.len() < 3 || !matches!(item.get(1), Some(Token::Assign)) {
@@ -1741,6 +1837,40 @@ fn parse_parameter_attr_tokens(
                 }
             }
             _ => {}
+        }
+    }
+}
+
+fn word_is_index_target(w: &Word) -> bool {
+    if w.quoted {
+        return true;
+    }
+    w.parts.len() == 1
+        && matches!(
+            w.parts.first(),
+            Some(
+                WordPart::Var(_)
+                    | WordPart::ScopedVar(_, _)
+                    | WordPart::EnvVar(_)
+                    | WordPart::UsingVar(_)
+                    | WordPart::SubExpr(_)
+            )
+        )
+}
+
+fn push_arg_lit(parts: &mut Vec<WordPart>, text: &str) {
+    if let Some(WordPart::Literal(buf)) = parts.last_mut() {
+        buf.push_str(text);
+    } else {
+        parts.push(WordPart::Literal(text.to_string()));
+    }
+}
+
+fn append_arg_parts(parts: &mut Vec<WordPart>, extra: &[WordPart]) {
+    for part in extra {
+        match part {
+            WordPart::Literal(s) => push_arg_lit(parts, s),
+            other => parts.push(other.clone()),
         }
     }
 }

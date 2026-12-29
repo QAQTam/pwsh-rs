@@ -71,7 +71,10 @@ fn psboundparameters_colon_switch_deferred_casts_and_uncalled_fn() {
     );
     assert_eq!(code, 0, "stderr: {stderr}");
     let lines: Vec<&str> = stdout.lines().collect();
-    assert_eq!(lines, vec!["True|False|True|True", "False|False|True|False", "65535|7"]);
+    assert_eq!(
+        lines,
+        vec!["True|False|True|True", "False|False|True|False", "65535|7"]
+    );
 }
 
 #[cfg(windows)]

@@ -129,7 +129,10 @@ impl CoreutilsBridge {
 
     pub fn is_enabled(env_map: &HashMap<String, (String, String)>) -> bool {
         match env_map.get("PS_COREUTILS") {
-            Some((_, v)) => !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off"),
+            Some((_, v)) => !matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "0" | "false" | "off"
+            ),
             None => true,
         }
     }

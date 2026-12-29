@@ -10,8 +10,8 @@ use crate::platform;
 use crate::value::Value;
 
 use crate::builtins::{
-    BuiltinContext, BuiltinResult, EvalArg, eol, is_param, normalize_pipeline_input,
-    resolve_path, wildcard_match,
+    BuiltinContext, BuiltinResult, EvalArg, eol, is_param, normalize_pipeline_input, resolve_path,
+    wildcard_match,
 };
 
 use super::ErrorAction;
@@ -63,8 +63,218 @@ fn process_name_matches(pattern: &str, proc_name: &str) -> bool {
     wildcard_match(pattern, proc_name) || wildcard_match(&trimmed, proc_name)
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, target_pointer_width = "64"))]
 pub(super) fn enumerate_processes() -> Result<Vec<ProcessRecord>, String> {
+    match enumerate_processes_nt() {
+        Ok(list) if !list.is_empty() => Ok(list),
+        _ => enumerate_processes_toolhelp(),
+    }
+}
+
+#[cfg(all(windows, not(target_pointer_width = "64")))]
+pub(super) fn enumerate_processes() -> Result<Vec<ProcessRecord>, String> {
+    enumerate_processes_toolhelp()
+}
+
+#[cfg(windows)]
+pub(super) fn ensure_image_path(rec: &mut ProcessRecord) {
+    if rec.path.is_empty() && rec.pid != 0 {
+        rec.path = query_image_path(rec.pid);
+    }
+}
+
+#[cfg(windows)]
+fn query_image_path(pid: u32) -> String {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+    };
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() {
+            return String::new();
+        }
+        let mut path_buf = [0u16; 1024];
+        let mut path_len = path_buf.len() as u32;
+        let path = if QueryFullProcessImageNameW(h, 0, path_buf.as_mut_ptr(), &mut path_len) != 0 {
+            String::from_utf16_lossy(&path_buf[..path_len as usize])
+        } else {
+            String::new()
+        };
+        CloseHandle(h);
+        path
+    }
+}
+
+#[cfg(all(windows, target_pointer_width = "64"))]
+fn enumerate_processes_nt() -> Result<Vec<ProcessRecord>, String> {
+    #[repr(C)]
+    struct UnicodeString {
+        length: u16,
+        maximum_length: u16,
+        buffer: *const u16,
+    }
+
+    #[repr(C)]
+    struct SystemProcessInformation {
+        next_entry_offset: u32,
+        number_of_threads: u32,
+        working_set_private_size: i64,
+        hard_fault_count: u32,
+        number_of_threads_high_watermark: u32,
+        cycle_time: u64,
+        create_time: i64,
+        user_time: i64,
+        kernel_time: i64,
+        image_name: UnicodeString,
+        base_priority: i32,
+        unique_process_id: usize,
+        inherited_from_unique_process_id: usize,
+        handle_count: u32,
+        session_id: u32,
+        unique_process_key: usize,
+        peak_virtual_size: usize,
+        virtual_size: usize,
+        page_fault_count: u32,
+        peak_working_set_size: usize,
+        working_set_size: usize,
+        quota_peak_paged_pool_usage: usize,
+        quota_paged_pool_usage: usize,
+        quota_peak_non_paged_pool_usage: usize,
+        quota_non_paged_pool_usage: usize,
+        pagefile_usage: usize,
+        peak_pagefile_usage: usize,
+        private_page_count: usize,
+        read_operation_count: i64,
+        write_operation_count: i64,
+        other_operation_count: i64,
+        read_transfer_count: i64,
+        write_transfer_count: i64,
+        other_transfer_count: i64,
+    }
+
+    const _: () = {
+        assert!(std::mem::offset_of!(SystemProcessInformation, user_time) == 0x28);
+        assert!(std::mem::offset_of!(SystemProcessInformation, kernel_time) == 0x30);
+        assert!(std::mem::offset_of!(SystemProcessInformation, image_name) == 0x38);
+        assert!(std::mem::offset_of!(SystemProcessInformation, unique_process_id) == 0x50);
+        assert!(std::mem::offset_of!(SystemProcessInformation, working_set_size) == 0x90);
+        assert!(std::mem::offset_of!(SystemProcessInformation, pagefile_usage) == 0xB8);
+    };
+
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn NtQuerySystemInformation(
+            system_information_class: u32,
+            system_information: *mut core::ffi::c_void,
+            system_information_length: u32,
+            return_length: *mut u32,
+        ) -> i32;
+    }
+
+    const SYSTEM_PROCESS_INFORMATION: u32 = 5;
+    const STATUS_INFO_LENGTH_MISMATCH: i32 = 0xC0000004u32 as i32;
+
+    let mut cap = 1024 * 1024usize;
+    let buf = loop {
+        let mut buf = vec![0u8; cap];
+        let mut ret_len = 0u32;
+        let status = unsafe {
+            NtQuerySystemInformation(
+                SYSTEM_PROCESS_INFORMATION,
+                buf.as_mut_ptr().cast(),
+                cap as u32,
+                &mut ret_len,
+            )
+        };
+        if status == STATUS_INFO_LENGTH_MISMATCH {
+            let need = (ret_len as usize).saturating_add(64 * 1024);
+            cap = need.max(cap.saturating_mul(2));
+            if cap > 64 * 1024 * 1024 {
+                return Err("NtQuerySystemInformation buffer grew too large".into());
+            }
+            continue;
+        }
+        if status < 0 {
+            return Err(format!("NtQuerySystemInformation failed: {status:#x}"));
+        }
+        break buf;
+    };
+
+    let mut list = Vec::with_capacity(256);
+    let mut offset = 0usize;
+    loop {
+        if offset
+            .checked_add(std::mem::size_of::<SystemProcessInformation>())
+            .is_none_or(|end| end > buf.len())
+        {
+            break;
+        }
+        let spi = unsafe { &*buf.as_ptr().add(offset).cast::<SystemProcessInformation>() };
+        let pid = spi.unique_process_id as u32;
+        let raw_name = {
+            let name = &spi.image_name;
+            if name.buffer.is_null() || name.length < 2 {
+                String::new()
+            } else {
+                let nchars = ((name.length as usize) / 2).min(1024);
+                let slice = unsafe { std::slice::from_raw_parts(name.buffer, nchars) };
+                String::from_utf16_lossy(slice)
+            }
+        };
+        let name = if raw_name.is_empty() {
+            if pid == 0 {
+                "Idle".to_string()
+            } else {
+                "System".to_string()
+            }
+        } else {
+            strip_exe_suffix(&raw_name)
+        };
+        let cpu_ticks = (spi.kernel_time as u64).saturating_add(spi.user_time as u64);
+        let total_secs = cpu_ticks as f64 / 10_000_000.0;
+        list.push(ProcessRecord {
+            pid,
+            parent_pid: spi.inherited_from_unique_process_id as u32,
+            threads: spi.number_of_threads,
+            name,
+            ws: spi.working_set_size as u64,
+            pm: spi.pagefile_usage as u64,
+            cpu_secs: (total_secs * 100.0).round() / 100.0,
+            path: String::new(),
+        });
+
+        let next = spi.next_entry_offset as usize;
+        if next == 0 {
+            break;
+        }
+        let Some(next_offset) = offset.checked_add(next) else {
+            break;
+        };
+        if next_offset <= offset || next_offset >= buf.len() {
+            break;
+        }
+        offset = next_offset;
+    }
+
+    sort_process_records(&mut list);
+    Ok(list)
+}
+
+#[cfg(windows)]
+fn sort_process_records(list: &mut [ProcessRecord]) {
+    list.sort_by(|a, b| cmp_ignore_ascii(&a.name, &b.name).then_with(|| a.pid.cmp(&b.pid)));
+}
+
+#[cfg(windows)]
+fn cmp_ignore_ascii(a: &str, b: &str) -> std::cmp::Ordering {
+    a.bytes()
+        .map(|c| c.to_ascii_lowercase())
+        .cmp(b.bytes().map(|c| c.to_ascii_lowercase()))
+}
+
+#[cfg(windows)]
+fn enumerate_processes_toolhelp() -> Result<Vec<ProcessRecord>, String> {
     use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
@@ -74,8 +284,7 @@ pub(super) fn enumerate_processes() -> Result<Vec<ProcessRecord>, String> {
         K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
     };
     use windows_sys::Win32::System::Threading::{
-        GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
-        QueryFullProcessImageNameW,
+        GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
     };
 
     unsafe {
@@ -121,7 +330,8 @@ pub(super) fn enumerate_processes() -> Result<Vec<ProcessRecord>, String> {
                     let mut kernel: FILETIME = std::mem::zeroed();
                     let mut user: FILETIME = std::mem::zeroed();
                     if GetProcessTimes(h, &mut creation, &mut exit, &mut kernel, &mut user) != 0 {
-                        let k = ((kernel.dwHighDateTime as u64) << 32) | (kernel.dwLowDateTime as u64);
+                        let k =
+                            ((kernel.dwHighDateTime as u64) << 32) | (kernel.dwLowDateTime as u64);
                         let u = ((user.dwHighDateTime as u64) << 32) | (user.dwLowDateTime as u64);
                         let total_secs = (k + u) as f64 / 10_000_000.0;
                         cpu_secs = (total_secs * 100.0).round() / 100.0;
@@ -153,12 +363,7 @@ pub(super) fn enumerate_processes() -> Result<Vec<ProcessRecord>, String> {
 
         CloseHandle(snap);
 
-        list.sort_by(|a, b| {
-            a.name
-                .to_ascii_lowercase()
-                .cmp(&b.name.to_ascii_lowercase())
-                .then_with(|| a.pid.cmp(&b.pid))
-        });
+        sort_process_records(&mut list);
 
         Ok(list)
     }
@@ -272,12 +477,14 @@ pub(super) fn run_get_process(args: &[EvalArg]) -> Result<BuiltinResult, String>
         i += 1;
     }
 
-    let procs = enumerate_processes()?;
+    let mut procs = enumerate_processes()?;
     let mut out = Vec::new();
     let mut errors = String::new();
     let mut all_ok = true;
 
     if id_filters.is_empty() && name_filters.is_empty() {
+        // Full enumeration stays on the system snapshot. Image paths are resolved
+        // only for filtered queries; opening every process is the slow path.
         out = procs.into_iter().map(|p| p.to_value()).collect();
         return Ok(BuiltinResult::values(out));
     }
@@ -285,8 +492,10 @@ pub(super) fn run_get_process(args: &[EvalArg]) -> Result<BuiltinResult, String>
     let mut seen_pids = HashSet::new();
 
     for pid in &id_filters {
-        if let Some(p) = procs.iter().find(|p| p.pid == *pid) {
+        if let Some(p) = procs.iter_mut().find(|p| p.pid == *pid) {
             if seen_pids.insert(p.pid) {
+                #[cfg(windows)]
+                ensure_image_path(p);
                 out.push(p.to_value());
             }
         } else {
@@ -302,10 +511,12 @@ pub(super) fn run_get_process(args: &[EvalArg]) -> Result<BuiltinResult, String>
 
     for pat in &name_filters {
         let mut matched_any = false;
-        for p in &procs {
+        for p in &mut procs {
             if process_name_matches(pat, &p.name) {
                 matched_any = true;
                 if seen_pids.insert(p.pid) {
+                    #[cfg(windows)]
+                    ensure_image_path(p);
                     out.push(p.to_value());
                 }
             }
@@ -329,7 +540,10 @@ pub(super) fn run_get_process(args: &[EvalArg]) -> Result<BuiltinResult, String>
     })
 }
 
-pub(super) fn run_stop_process(args: &[EvalArg], ctx: &mut BuiltinContext<'_>) -> Result<BuiltinResult, String> {
+pub(super) fn run_stop_process(
+    args: &[EvalArg],
+    ctx: &mut BuiltinContext<'_>,
+) -> Result<BuiltinResult, String> {
     let eol = eol();
     let mut id_targets: Vec<u32> = Vec::new();
     let mut name_targets: Vec<String> = Vec::new();
@@ -533,7 +747,6 @@ fn err_process_name_not_found(name: &str) -> String {
         i18n::Lang::En => format!("Cannot find a process with the name \"{}\".", name),
     }
 }
-
 
 // =============================================================================
 // Start-Process (start / saps)
@@ -946,8 +1159,8 @@ impl crate::dotnet::DotNetObject for LiveProcessObj {
             }
             "waitforexit" => {
                 if let Some(timeout_ms) = args.first().and_then(|v| v.to_i64()) {
-                    let deadline = std::time::Instant::now()
-                        + Duration::from_millis(timeout_ms.max(0) as u64);
+                    let deadline =
+                        std::time::Instant::now() + Duration::from_millis(timeout_ms.max(0) as u64);
                     loop {
                         let (exited, _) = self.poll_exit();
                         if exited {
@@ -1051,3 +1264,107 @@ fn parse_start_args(arg: &EvalArg) -> StartArgs {
     }
 }
 
+pub(super) fn run_wait_process(
+    args: &[EvalArg],
+    ctx: &BuiltinContext<'_>,
+) -> Result<BuiltinResult, String> {
+    use std::time::Instant;
+
+    let eol = eol();
+    let mut ids: Vec<u32> = Vec::new();
+    let mut names: Vec<String> = Vec::new();
+    let mut timeout: Option<Duration> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        if let Some(s) = args[i].as_str() {
+            if is_param(&s, &["-id"]) && i + 1 < args.len() {
+                ids.extend(parse_u32_list(&args[i + 1], "Id")?);
+                i += 2;
+                continue;
+            }
+            if is_param(&s, &["-name"]) && i + 1 < args.len() {
+                if let Some(list) = args[i + 1].as_str_list() {
+                    names.extend(list);
+                }
+                i += 2;
+                continue;
+            }
+            if is_param(&s, &["-timeout"]) && i + 1 < args.len() {
+                let secs = args[i + 1]
+                    .as_str()
+                    .and_then(|v| v.trim().parse::<f64>().ok())
+                    .ok_or_else(|| "Wait-Process: invalid -Timeout value".to_string())?;
+                if secs < 0.0 {
+                    return Ok(BuiltinResult::error(format!(
+                        "Wait-Process: Timeout cannot be negative.{eol}"
+                    )));
+                }
+                timeout = Some(Duration::from_secs_f64(secs));
+                i += 2;
+                continue;
+            }
+            if s.starts_with('-') {
+                return Err(format!("Wait-Process unsupported arg '{s}'"));
+            }
+            if let Ok(id) = s.trim().parse::<u32>() {
+                ids.push(id);
+            }
+        } else if let EvalArg::Value(v) = &args[i] {
+            if let Some(id) = v.get_property("Id").to_i64() {
+                ids.push(id as u32);
+            }
+        }
+        i += 1;
+    }
+    for val in ctx.input {
+        if let Some(id) = val.get_property("Id").to_i64() {
+            ids.push(id as u32);
+        }
+    }
+    if !names.is_empty() {
+        let procs = enumerate_processes()?;
+        for name in &names {
+            let mut matched = false;
+            for proc in &procs {
+                if process_name_matches(name, &proc.name) {
+                    ids.push(proc.pid);
+                    matched = true;
+                }
+            }
+            if !matched {
+                return Ok(BuiltinResult::error(format!(
+                    "Wait-Process: Cannot find a process with the name '{name}'.{eol}"
+                )));
+            }
+        }
+    }
+    if ids.is_empty() {
+        return Ok(BuiltinResult::error(format!(
+            "Wait-Process: Missing process Id or Name.{eol}"
+        )));
+    }
+
+    let started = Instant::now();
+    for id in ids {
+        if !crate::proc_guard::is_pid_alive(id) {
+            return Ok(BuiltinResult::error(format!(
+                "Wait-Process: Cannot find a process with the process identifier {id}.{eol}"
+            )));
+        }
+        loop {
+            if !crate::proc_guard::is_pid_alive(id) {
+                break;
+            }
+            if let Some(limit) = timeout
+                && started.elapsed() >= limit
+            {
+                return Ok(BuiltinResult::error(format!(
+                    "Wait-Process: The wait timed out before process {id} exited.{eol}"
+                )));
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+    Ok(BuiltinResult::empty(true))
+}

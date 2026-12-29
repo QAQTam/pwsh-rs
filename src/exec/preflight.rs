@@ -7,6 +7,13 @@ use crate::platform;
 
 use super::Executor;
 
+fn arg_literal(arg: &CommandArg) -> Option<String> {
+    match arg {
+        CommandArg::Word(w) => w.as_simple_literal().map(str::to_string),
+        _ => None,
+    }
+}
+
 impl Executor {
     // --- Recursive static preflight check (zero side effects before fallback) ---
 
@@ -218,7 +225,10 @@ impl Executor {
                             // Allow `& $scriptBlock` or `. $scriptBlock`
                             if cmd.invoke_mode != InvokeMode::Normal
                                 && !w.quoted
-                                && matches!(w.parts.as_slice(), [WordPart::Var(_) | WordPart::ScopedVar(_, _)])
+                                && matches!(
+                                    w.parts.as_slice(),
+                                    [WordPart::Var(_) | WordPart::ScopedVar(_, _)]
+                                )
                             {
                                 continue;
                             }
@@ -236,16 +246,38 @@ impl Executor {
                         return Err("dynamic command name".into());
                     }
 
-                    let lower_cmd = cmd_name.to_ascii_lowercase();
+                    let expanded = self.expand_alias(&cmd_name, true);
+                    let effective = match &expanded {
+                        super::AliasExpand::Redirect(target) if !target.is_empty() => {
+                            target.clone()
+                        }
+                        _ => cmd_name.clone(),
+                    };
+                    self.note_alias_mutation(&effective, &cmd.args);
+                    if matches!(expanded, super::AliasExpand::Unchecked) {
+                        continue;
+                    }
+
+                    let mut skip_builtin_alias = matches!(expanded, super::AliasExpand::Hidden);
+                    let resolved_name = match self.expand_alias(&cmd_name, true) {
+                        super::AliasExpand::Redirect(target) if !target.is_empty() => target,
+                        super::AliasExpand::Unchecked => continue,
+                        super::AliasExpand::Hidden => {
+                            skip_builtin_alias = true;
+                            cmd_name.clone()
+                        }
+                        _ => cmd_name.clone(),
+                    };
+                    let lower_cmd = resolved_name.to_ascii_lowercase();
                     if self.functions.contains_key(&lower_cmd)
                         || self.preflight_fns.contains(&lower_cmd)
                     {
                         // User-defined PowerShell function!
-                    } else if let Some(builtin) = resolve_builtin(&cmd_name) {
-                        let has_splat = cmd
-                            .args
-                            .iter()
-                            .any(|a| matches!(a, CommandArg::Splat(_)));
+                    } else if let Some(builtin) = resolve_builtin(&resolved_name).filter(|_| {
+                        !(skip_builtin_alias
+                            && crate::builtins::core::builtin_alias_only(&resolved_name))
+                    }) {
+                        let has_splat = cmd.args.iter().any(|a| matches!(a, CommandArg::Splat(_)));
                         let raw_flags: Vec<Option<String>> = cmd
                             .args
                             .iter()
@@ -254,22 +286,24 @@ impl Executor {
                                 _ => None,
                             })
                             .collect();
-                        let overlapped = CoreutilsBridge::is_overlapped_alias(&cmd_name);
+                        let overlapped = CoreutilsBridge::is_overlapped_alias(&resolved_name);
                         if has_splat {
                             // Runtime splatting `@params` expands dynamically before runtime preflight.
                         } else if overlapped
                             && CoreutilsBridge::prefer_coreutils(&self.env_map)
                             && self
                                 .coreutils
-                                .resolve(&cmd_name, &self.cwd, &self.env_map)
+                                .resolve(&resolved_name, &self.cwd, &self.env_map)
                                 .is_some()
                         {
                             // Explicit GNU-first mode (`PS_PREFER_COREUTILS=1`).
-                        } else if let Err(err) = preflight_builtin(builtin, &cmd_name, &raw_flags) {
+                        } else if let Err(err) =
+                            preflight_builtin(builtin, &resolved_name, &raw_flags)
+                        {
                             if overlapped
                                 && self
                                     .coreutils
-                                    .resolve(&cmd_name, &self.cwd, &self.env_map)
+                                    .resolve(&resolved_name, &self.cwd, &self.env_map)
                                     .is_some()
                             {
                                 // Smart bilingual routing for GNU flags (e.g. `ls -la`, `rm -rf`, `cat -n`).
@@ -278,12 +312,12 @@ impl Executor {
                             }
                         }
                     } else if let Some(_exe_path) =
-                        platform::resolve_executable(&cmd_name, &self.cwd, self.path_env())
+                        platform::resolve_executable(&resolved_name, &self.cwd, self.path_env())
                     {
                         // External executable OR native `.ps1` script!
                     } else if self
                         .coreutils
-                        .resolve(&cmd_name, &self.cwd, &self.env_map)
+                        .resolve(&resolved_name, &self.cwd, &self.env_map)
                         .is_some()
                     {
                         // Handled natively via microsoft/coreutils multi-call binary (including `la`/`ll`)!
@@ -297,6 +331,75 @@ impl Executor {
             }
         }
         Ok(())
+    }
+
+    fn note_alias_mutation(&mut self, cmd_name: &str, args: &[CommandArg]) {
+        use crate::builtins::core::SessionAlias;
+
+        let lower = cmd_name.to_ascii_lowercase();
+        let creating = matches!(lower.as_str(), "set-alias" | "sal" | "new-alias" | "nal");
+        let removing = lower == "remove-alias";
+        if !creating && !removing {
+            return;
+        }
+        let mut name: Option<String> = None;
+        let mut value: Option<String> = None;
+        let mut i = 0;
+        while i < args.len() {
+            let Some(lit) = arg_literal(&args[i]) else {
+                i += 1;
+                continue;
+            };
+            let flag = lit.to_ascii_lowercase();
+            if matches!(
+                flag.as_str(),
+                "-name" | "-value" | "-scope" | "-option" | "-description"
+            ) {
+                let next = args.get(i + 1).and_then(arg_literal);
+                match flag.as_str() {
+                    "-name" => name = next,
+                    "-value" => value = next.or(Some(String::new())),
+                    _ => {}
+                }
+                i += 2;
+                continue;
+            }
+            if matches!(flag.as_str(), "-force" | "-passthru") {
+                i += 1;
+                continue;
+            }
+            if lit.starts_with('-') {
+                i += 1;
+                continue;
+            }
+            if name.is_none() {
+                name = Some(lit);
+            } else if value.is_none() && creating {
+                value = Some(lit);
+            }
+            i += 1;
+        }
+        let Some(name) = name else {
+            return;
+        };
+        let key = name.to_ascii_lowercase();
+        if removing {
+            self.preflight_aliases.insert(
+                key,
+                SessionAlias {
+                    name,
+                    definition: None,
+                },
+            );
+        } else {
+            self.preflight_aliases.insert(
+                key,
+                SessionAlias {
+                    name,
+                    definition: Some(value.unwrap_or_default()),
+                },
+            );
+        }
     }
 
     fn preflight_command_arg(&mut self, arg: &CommandArg) -> Result<(), String> {
@@ -442,5 +545,4 @@ impl Executor {
             Expr::PostfixStep { .. } | Expr::PrefixStep { .. } | Expr::MemberStep { .. } => Ok(()),
         }
     }
-
 }

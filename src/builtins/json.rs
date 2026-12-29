@@ -130,11 +130,7 @@ pub fn run(
             }
 
             let target_val = if let Some(v) = input_arg {
-                if as_array {
-                    Value::Array(vec![v])
-                } else {
-                    v
-                }
+                if as_array { Value::Array(vec![v]) } else { v }
             } else {
                 let items = normalize_pipeline_input(ctx.input);
                 if as_array {

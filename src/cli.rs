@@ -82,7 +82,10 @@ pub fn parse_args(args: &[String]) -> Result<ParsedCli, String> {
     }
 
     // Handle `pwsh-rs --stats [--failures] [--reset] [--export-toml] [--limit N] [--log PATH]`
-    if args.first().is_some_and(|a| a.eq_ignore_ascii_case("--stats")) {
+    if args
+        .first()
+        .is_some_and(|a| a.eq_ignore_ascii_case("--stats"))
+    {
         let mut opts = StatsOptions {
             log_path: None,
             limit: 15,
@@ -468,7 +471,10 @@ mod tests {
         let missing: Vec<String> = vec!["-InputFormat"].into_iter().map(String::from).collect();
         assert!(parse_args(&missing).is_err());
 
-        let missing_out: Vec<String> = vec!["-OutputFormat"].into_iter().map(String::from).collect();
+        let missing_out: Vec<String> = vec!["-OutputFormat"]
+            .into_iter()
+            .map(String::from)
+            .collect();
         assert!(parse_args(&missing_out).is_err());
     }
 

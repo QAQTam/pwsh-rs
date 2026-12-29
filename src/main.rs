@@ -42,7 +42,10 @@ fn main() -> ExitCode {
     if let Some(ref wd) = parsed_cli.working_directory {
         if let Err(e) = env::set_current_dir(wd) {
             let msg = i18n::err_workdir(wd, &e);
-            eprintln!("{}", style::paint(&msg, style::ERROR, style::stderr_color_enabled()));
+            eprintln!(
+                "{}",
+                style::paint(&msg, style::ERROR, style::stderr_color_enabled())
+            );
             return ExitCode::from(1);
         }
     }
@@ -58,7 +61,8 @@ fn main() -> ExitCode {
             let raw = match std::fs::read_to_string(&path) {
                 Ok(s) => s.strip_prefix('\u{feff}').unwrap_or(&s).to_string(),
                 Err(e) => {
-                    let msg = i18n::err_cannot_read_file("pwsh-rs", std::path::Path::new(&path), &e);
+                    let msg =
+                        i18n::err_cannot_read_file("pwsh-rs", std::path::Path::new(&path), &e);
                     eprintln!(
                         "{}",
                         style::paint(&msg, style::ERROR, style::stderr_color_enabled())
@@ -201,7 +205,10 @@ fn handle_unsupported(
         let ms = start.elapsed().as_secs_f64() * 1000.0;
         record_event(gap_outcome, Some(reason), command_text, 1, ms);
         let msg = i18n::format_unsupported(reason);
-        eprintln!("{}", style::paint(&msg, style::ERROR, style::stderr_color_enabled()));
+        eprintln!(
+            "{}",
+            style::paint(&msg, style::ERROR, style::stderr_color_enabled())
+        );
         return ExitCode::from(1);
     }
 
@@ -225,7 +232,11 @@ fn handle_unsupported(
             record_event(EventOutcome::FallbackErr, Some(&msg), command_text, 1, ms);
             eprintln!(
                 "{}",
-                style::paint(&i18n::err_fallback_failed(&e), style::ERROR, style::stderr_color_enabled())
+                style::paint(
+                    &i18n::err_fallback_failed(&e),
+                    style::ERROR,
+                    style::stderr_color_enabled()
+                )
             );
             ExitCode::from(1)
         }

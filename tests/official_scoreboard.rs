@@ -482,7 +482,12 @@ fn classify_stderr(stderr: &str) -> (CaseStatus, String) {
             stderr.lines().next().unwrap_or("assert fail").to_string(),
         );
     }
-    let first_line = stderr.lines().next().unwrap_or("unknown").trim().to_string();
+    let first_line = stderr
+        .lines()
+        .next()
+        .unwrap_or("unknown")
+        .trim()
+        .to_string();
     if first_line.starts_with("pwsh-rs:")
         || first_line.starts_with("NotSupportedException:")
         || first_line.starts_with("ParserError:")
@@ -550,68 +555,77 @@ fn official_ps7_language_scoreboard() {
 
         std::thread::scope(|s| {
             for _ in 0..workers {
-                s.spawn(|| loop {
-                    let idx = {
-                        let mut g = next_idx.lock().unwrap();
-                        let cur = *g;
-                        if cur >= runnable.len() {
-                            break;
-                        }
-                        *g += 1;
-                        cur
-                    };
-
-                    let it = &runnable[idx];
-                    let script = format!(
-                        "{}\n$TestDrive = '{}'\n{}\n{}\n{}\n",
-                        PESTER_SHIM,
-                        sandbox.path().display(),
-                        it.before_all,
-                        it.before_each,
-                        it.body
-                    );
-
-                    let script_file = sandbox
-                        .path()
-                        .join(format!("it_{}_{}.ps1", rel.replace(['/', '\\', '.'], "_"), idx));
-                    let _ = fs::write(&script_file, &script);
-
-                    let output = Command::new(&bin)
-                        .args(["-NoProfile", "-NonInteractive", "-File"])
-                        .arg(&script_file)
-                        .current_dir(sandbox.path())
-                        .env("PS_FALLBACK", "0")
-                        .env("PS_LOG", "0")
-                        .env("PS_LANG", "en")
-                        .output()
-                        .unwrap();
-
-                    let _ = fs::remove_file(&script_file);
-
-                    if output.status.code() == Some(0) {
-                        *pass.lock().unwrap() += 1;
-                    } else {
-                        let stderr = String::from_utf8_lossy(&output.stderr);
-                        let (status, reason) = classify_stderr(&stderr);
-                        if let Ok(filter) = std::env::var("SCOREBOARD_DUMP") {
-                            if filter.is_empty()
-                                || reason.contains(&filter)
-                                || filter.split('|').any(|f| !f.is_empty() && reason.contains(f))
-                            {
-                                eprintln!("DUMP [{:?}] [{}] {} => {}", status, rel, it.name, reason);
+                s.spawn(|| {
+                    loop {
+                        let idx = {
+                            let mut g = next_idx.lock().unwrap();
+                            let cur = *g;
+                            if cur >= runnable.len() {
+                                break;
                             }
-                        }
-                        match status {
-                            CaseStatus::Fail => {
-                                *fail.lock().unwrap() += 1;
-                                let mut sf = sample_fails.lock().unwrap();
-                                if sf.len() < 15 {
-                                    sf.push(format!("[{}] {} => {}", rel, it.name, reason));
+                            *g += 1;
+                            cur
+                        };
+
+                        let it = &runnable[idx];
+                        let script = format!(
+                            "{}\n$TestDrive = '{}'\n{}\n{}\n{}\n",
+                            PESTER_SHIM,
+                            sandbox.path().display(),
+                            it.before_all,
+                            it.before_each,
+                            it.body
+                        );
+
+                        let script_file = sandbox.path().join(format!(
+                            "it_{}_{}.ps1",
+                            rel.replace(['/', '\\', '.'], "_"),
+                            idx
+                        ));
+                        let _ = fs::write(&script_file, &script);
+
+                        let output = Command::new(&bin)
+                            .args(["-NoProfile", "-NonInteractive", "-File"])
+                            .arg(&script_file)
+                            .current_dir(sandbox.path())
+                            .env("PS_FALLBACK", "0")
+                            .env("PS_LOG", "0")
+                            .env("PS_LANG", "en")
+                            .output()
+                            .unwrap();
+
+                        let _ = fs::remove_file(&script_file);
+
+                        if output.status.code() == Some(0) {
+                            *pass.lock().unwrap() += 1;
+                        } else {
+                            let stderr = String::from_utf8_lossy(&output.stderr);
+                            let (status, reason) = classify_stderr(&stderr);
+                            if let Ok(filter) = std::env::var("SCOREBOARD_DUMP") {
+                                if filter.is_empty()
+                                    || reason.contains(&filter)
+                                    || filter
+                                        .split('|')
+                                        .any(|f| !f.is_empty() && reason.contains(f))
+                                {
+                                    eprintln!(
+                                        "DUMP [{:?}] [{}] {} => {}",
+                                        status, rel, it.name, reason
+                                    );
                                 }
                             }
-                            CaseStatus::Unsupported => {
-                                *unsup.lock().unwrap() += 1;
-                                *unsup_buckets.lock().unwrap().entry(reason).or_insert(0) += 1;
+                            match status {
+                                CaseStatus::Fail => {
+                                    *fail.lock().unwrap() += 1;
+                                    let mut sf = sample_fails.lock().unwrap();
+                                    if sf.len() < 15 {
+                                        sf.push(format!("[{}] {} => {}", rel, it.name, reason));
+                                    }
+                                }
+                                CaseStatus::Unsupported => {
+                                    *unsup.lock().unwrap() += 1;
+                                    *unsup_buckets.lock().unwrap().entry(reason).or_insert(0) += 1;
+                                }
                             }
                         }
                     }
@@ -634,14 +648,22 @@ fn official_ps7_language_scoreboard() {
     let mut tot_fail = 0usize;
     let mut tot_unsup = 0usize;
 
-    eprintln!("\n============================================================================================");
-    eprintln!("  Official PowerShell 7.7 Language Scoreboard (pwsh-rs strict native, PS_FALLBACK=0)");
-    eprintln!("============================================================================================");
+    eprintln!(
+        "\n============================================================================================"
+    );
+    eprintln!(
+        "  Official PowerShell 7.7 Language Scoreboard (pwsh-rs strict native, PS_FALLBACK=0)"
+    );
+    eprintln!(
+        "============================================================================================"
+    );
     eprintln!(
         "  {:<54} {:>5} {:>5} {:>5} {:>6} {:>8}",
         "Official Suite", "Total", "Pass", "Fail", "Unsup", "Rate"
     );
-    eprintln!("  ----------------------------------------------------------------------------------------");
+    eprintln!(
+        "  ----------------------------------------------------------------------------------------"
+    );
 
     for st in &suite_stats {
         tot_cases += st.total;
@@ -669,7 +691,9 @@ fn official_ps7_language_scoreboard() {
     } else {
         0.0
     };
-    eprintln!("  ----------------------------------------------------------------------------------------");
+    eprintln!(
+        "  ----------------------------------------------------------------------------------------"
+    );
     eprintln!(
         "  {:<54} {:>5} {:>5} {:>5} {:>6} {:>7.1}%",
         format!("TOTAL ({} official files)", suite_stats.len()),
@@ -679,9 +703,12 @@ fn official_ps7_language_scoreboard() {
         tot_unsup,
         tot_pct
     );
-    eprintln!("============================================================================================");
+    eprintln!(
+        "============================================================================================"
+    );
 
-    let mut buckets: Vec<(String, usize)> = unsup_buckets.into_inner().unwrap().into_iter().collect();
+    let mut buckets: Vec<(String, usize)> =
+        unsup_buckets.into_inner().unwrap().into_iter().collect();
     buckets.sort_by(|a, b| b.1.cmp(&a.1));
 
     // Estimate CLR/legacy-only cases (:: static .NET, Add-Type/BNot enums, Parser AST ForeachParallel, Get-CimClass)
@@ -698,9 +725,7 @@ fn official_ps7_language_scoreboard() {
         .sum();
     let clr_suite_fails: usize = suite_stats
         .iter()
-        .filter(|st| {
-            st.rel.contains("BNotOperator") || st.rel.contains("ForeachParallel")
-        })
+        .filter(|st| st.rel.contains("BNotOperator") || st.rel.contains("ForeachParallel"))
         .map(|st| st.fail + st.unsup)
         .sum();
     let non_clr_total = tot_cases.saturating_sub(clr_static_unsup + clr_suite_fails);
@@ -716,7 +741,9 @@ fn official_ps7_language_scoreboard() {
         non_clr_pct,
         clr_static_unsup + clr_suite_fails
     );
-    eprintln!("============================================================================================");
+    eprintln!(
+        "============================================================================================"
+    );
 
     eprintln!("\nTop 25 Unsupported Reasons (highest ROI next targets):");
     for (idx, (reason, count)) in buckets.into_iter().take(25).enumerate() {

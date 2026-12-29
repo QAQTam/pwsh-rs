@@ -352,7 +352,7 @@ dependencies = [
 
 [[package]]
 name = "pwsh-rs"
-version = "0.1.30"
+version = "0.1.40"
 dependencies = [
  "base64",
  "csv",

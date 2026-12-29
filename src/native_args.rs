@@ -137,8 +137,8 @@ pub fn build_command(
             return c;
         }
 
-        let use_legacy =
-            style == ArgumentStyle::Legacy || (style == ArgumentStyle::Windows && is_legacy_target(exe_path));
+        let use_legacy = style == ArgumentStyle::Legacy
+            || (style == ArgumentStyle::Windows && is_legacy_target(exe_path));
         let mut c = Command::new(exe_path);
         if use_legacy {
             let mut line = String::new();

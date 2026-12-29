@@ -192,7 +192,12 @@ if (Test-Path $PSScriptRoot) {
     .unwrap();
 
     let out = Command::new(pwsh_rs_bin())
-        .args(["-NoProfile", "-File", script_path.to_str().unwrap(), "-Flag"])
+        .args([
+            "-NoProfile",
+            "-File",
+            script_path.to_str().unwrap(),
+            "-Flag",
+        ])
         .env("PS_FALLBACK", "0")
         .env("PS_LOG", "0")
         .output()

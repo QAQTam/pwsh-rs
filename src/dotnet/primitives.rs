@@ -37,6 +37,77 @@ pub fn make_version_value(major: i64, minor: i64, patch: i64, revision: Option<i
     })
 }
 
+/// Construct a `[System.Char]` value from a UTF-16 code unit.
+/// BMP code units stay as single-character `Value::String` (zero overhead);
+/// unpaired UTF-16 surrogates (`0xD800..=0xDFFF`) use `CharObj` so `[int]$c`
+/// returns the exact code unit and `$c -eq ''` is `False`, matching PowerShell 7.
+pub fn make_char_from_utf16(code: u16) -> Value {
+    match char::from_u32(code as u32) {
+        Some(c) => Value::String(c.to_string()),
+        None => wrap_obj(CharObj { code }),
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct CharObj {
+    code: u16,
+}
+
+impl DotNetObject for CharObj {
+    fn type_name(&self) -> &'static str {
+        "System.Char"
+    }
+
+    fn short_name(&self) -> &'static str {
+        "Char"
+    }
+
+    fn to_ps_string(&self) -> String {
+        char::from_u32(self.code as u32)
+            .unwrap_or('\u{FFFD}')
+            .to_string()
+    }
+
+    fn is_truthy(&self) -> bool {
+        self.code != 0
+    }
+
+    fn as_char_code(&self) -> Option<u16> {
+        Some(self.code)
+    }
+
+    fn get_prop(&self, prop: &str) -> Value {
+        match prop.to_ascii_lowercase().as_str() {
+            "length" | "count" => Value::Int(1),
+            _ => Value::Null,
+        }
+    }
+
+    fn ps_equals(&self, other: &Value, _case_sensitive: bool) -> bool {
+        match other {
+            Value::DotNetObj(o) => o
+                .try_lock()
+                .ok()
+                .and_then(|g| g.as_char_code())
+                .is_some_and(|c| c == self.code),
+            Value::Int(n) => (self.code as i64) == *n,
+            _ => false,
+        }
+    }
+
+    fn ps_compare(&self, other: &Value) -> Option<std::cmp::Ordering> {
+        match other {
+            Value::DotNetObj(o) => o
+                .try_lock()
+                .ok()
+                .and_then(|g| g.as_char_code())
+                .map(|c| self.code.cmp(&c)),
+            Value::Int(n) => Some((self.code as i64).cmp(n)),
+            _ => None,
+        }
+    }
+}
+
 // --- [string] / [System.String] ---
 
 struct StringType;
@@ -141,8 +212,8 @@ impl DotNetType for StringType {
                 } else {
                     Vec::new()
                 };
-                let s = methods::format_ps_string(&template, &fmt_args)
-                    .map_err(DotNetError::format)?;
+                let s =
+                    methods::format_ps_string(&template, &fmt_args).map_err(DotNetError::format)?;
                 Ok(Value::String(s))
             }
             "compare" => {
@@ -238,7 +309,10 @@ macro_rules! impl_int_type {
                         if n < $min || n > $max {
                             return Err(DotNetError::runtime(
                                 "System.OverflowException",
-                                format!("Value '{}' was either too large or too small for {}.", s, $full),
+                                format!(
+                                    "Value '{}' was either too large or too small for {}.",
+                                    s, $full
+                                ),
                             ));
                         }
                         Ok(Value::Int(n))
@@ -253,13 +327,49 @@ macro_rules! impl_int_type {
     };
 }
 
-impl_int_type!(Int32Type, "System.Int32", &["int", "int32"], i32::MIN as i64, i32::MAX as i64);
-impl_int_type!(Int64Type, "System.Int64", &["long", "int64"], i64::MIN, i64::MAX);
-impl_int_type!(Int16Type, "System.Int16", &["short", "int16"], i16::MIN as i64, i16::MAX as i64);
-impl_int_type!(SByteType, "System.SByte", &["sbyte"], i8::MIN as i64, i8::MAX as i64);
+impl_int_type!(
+    Int32Type,
+    "System.Int32",
+    &["int", "int32"],
+    i32::MIN as i64,
+    i32::MAX as i64
+);
+impl_int_type!(
+    Int64Type,
+    "System.Int64",
+    &["long", "int64"],
+    i64::MIN,
+    i64::MAX
+);
+impl_int_type!(
+    Int16Type,
+    "System.Int16",
+    &["short", "int16"],
+    i16::MIN as i64,
+    i16::MAX as i64
+);
+impl_int_type!(
+    SByteType,
+    "System.SByte",
+    &["sbyte"],
+    i8::MIN as i64,
+    i8::MAX as i64
+);
 impl_int_type!(ByteType, "System.Byte", &["byte"], 0, u8::MAX as i64);
-impl_int_type!(UInt16Type, "System.UInt16", &["uint16", "ushort"], 0, u16::MAX as i64);
-impl_int_type!(UInt32Type, "System.UInt32", &["uint32", "uint"], 0, u32::MAX as i64);
+impl_int_type!(
+    UInt16Type,
+    "System.UInt16",
+    &["uint16", "ushort"],
+    0,
+    u16::MAX as i64
+);
+impl_int_type!(
+    UInt32Type,
+    "System.UInt32",
+    &["uint32", "uint"],
+    0,
+    u32::MAX as i64
+);
 
 struct UInt64Type;
 impl DotNetType for UInt64Type {
@@ -311,7 +421,9 @@ impl DotNetType for DoubleType {
     ) -> Result<Value, DotNetError> {
         match method.to_ascii_lowercase().as_str() {
             "isnan" => Ok(Value::Bool(
-                args.first().and_then(|v| v.to_f64()).is_some_and(f64::is_nan),
+                args.first()
+                    .and_then(|v| v.to_f64())
+                    .is_some_and(f64::is_nan),
             )),
             "isinfinity" => Ok(Value::Bool(
                 args.first()
@@ -427,12 +539,8 @@ impl DotNetType for CharType {
             "iswhitespace" => Ok(Value::Bool(ch.is_whitespace())),
             "isupper" => Ok(Value::Bool(ch.is_uppercase())),
             "islower" => Ok(Value::Bool(ch.is_lowercase())),
-            "toupper" | "toupperinvariant" => {
-                Ok(Value::String(ch.to_uppercase().collect()))
-            }
-            "tolower" | "tolowerinvariant" => {
-                Ok(Value::String(ch.to_lowercase().collect()))
-            }
+            "toupper" | "toupperinvariant" => Ok(Value::String(ch.to_uppercase().collect())),
+            "tolower" | "tolowerinvariant" => Ok(Value::String(ch.to_lowercase().collect())),
             _ => Err(DotNetError::UnknownMember {
                 type_name: self.full_name().into(),
                 member: format!("{}()", method),
@@ -631,7 +739,9 @@ struct CultureInfoObj {
 
 impl fmt::Debug for CultureInfoObj {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("CultureInfo").field("name", &self.name).finish()
+        f.debug_struct("CultureInfo")
+            .field("name", &self.name)
+            .finish()
     }
 }
 
@@ -659,12 +769,18 @@ impl DotNetObject for CultureInfoObj {
     fn get_prop(&self, prop: &str) -> Value {
         match prop.to_ascii_lowercase().as_str() {
             "name" => Value::String(self.name.clone()),
-            "displayname" | "englishname" | "nativename" => Value::String(self.display_name.clone()),
+            "displayname" | "englishname" | "nativename" => {
+                Value::String(self.display_name.clone())
+            }
             "twoletterisolanguagename" => {
                 let two = if self.name.is_empty() {
                     "iv".to_string()
                 } else {
-                    self.name.split('-').next().unwrap_or(&self.name).to_string()
+                    self.name
+                        .split('-')
+                        .next()
+                        .unwrap_or(&self.name)
+                        .to_string()
                 };
                 Value::String(two)
             }
@@ -772,7 +888,13 @@ impl VersionObj {
 
     fn display_str(&self) -> String {
         if let Some(rev) = self.revision {
-            format!("{}.{}.{}.{}", self.major, self.minor, self.build.max(0), rev)
+            format!(
+                "{}.{}.{}.{}",
+                self.major,
+                self.minor,
+                self.build.max(0),
+                rev
+            )
         } else if self.build >= 0 {
             format!("{}.{}.{}", self.major, self.minor, self.build)
         } else {
@@ -812,7 +934,9 @@ impl DotNetObject for VersionObj {
 
     fn invoke(&mut self, method: &str, args: &[Value]) -> Result<super::InvokeResult, DotNetError> {
         match method.to_ascii_lowercase().as_str() {
-            "tostring" => Ok(super::InvokeResult::Value(Value::String(self.display_str()))),
+            "tostring" => Ok(super::InvokeResult::Value(Value::String(
+                self.display_str(),
+            ))),
             "compareto" => {
                 let other_str = args.first().map(|v| v.to_ps_string()).unwrap_or_default();
                 let other = VersionObj::parse(&other_str)?;
@@ -859,7 +983,11 @@ impl DotNetType for VersionType {
     }
 
     fn aliases(&self) -> &'static [&'static str] {
-        &["version", "semver", "system.management.automation.semanticversion"]
+        &[
+            "version",
+            "semver",
+            "system.management.automation.semanticversion",
+        ]
     }
 
     fn invoke_static(
@@ -887,21 +1015,37 @@ impl DotNetType for VersionType {
             })),
             1 => Ok(wrap_obj(VersionObj::parse(&args[0].to_ps_string())?)),
             2 => Ok(wrap_obj(VersionObj {
-                major: args[0].to_i64().ok_or_else(|| DotNetError::arg("invalid major"))?,
-                minor: args[1].to_i64().ok_or_else(|| DotNetError::arg("invalid minor"))?,
+                major: args[0]
+                    .to_i64()
+                    .ok_or_else(|| DotNetError::arg("invalid major"))?,
+                minor: args[1]
+                    .to_i64()
+                    .ok_or_else(|| DotNetError::arg("invalid minor"))?,
                 build: -1,
                 revision: None,
             })),
             3 => Ok(wrap_obj(VersionObj {
-                major: args[0].to_i64().ok_or_else(|| DotNetError::arg("invalid major"))?,
-                minor: args[1].to_i64().ok_or_else(|| DotNetError::arg("invalid minor"))?,
-                build: args[2].to_i64().ok_or_else(|| DotNetError::arg("invalid build"))?,
+                major: args[0]
+                    .to_i64()
+                    .ok_or_else(|| DotNetError::arg("invalid major"))?,
+                minor: args[1]
+                    .to_i64()
+                    .ok_or_else(|| DotNetError::arg("invalid minor"))?,
+                build: args[2]
+                    .to_i64()
+                    .ok_or_else(|| DotNetError::arg("invalid build"))?,
                 revision: None,
             })),
             _ => Ok(wrap_obj(VersionObj {
-                major: args[0].to_i64().ok_or_else(|| DotNetError::arg("invalid major"))?,
-                minor: args[1].to_i64().ok_or_else(|| DotNetError::arg("invalid minor"))?,
-                build: args[2].to_i64().ok_or_else(|| DotNetError::arg("invalid build"))?,
+                major: args[0]
+                    .to_i64()
+                    .ok_or_else(|| DotNetError::arg("invalid major"))?,
+                minor: args[1]
+                    .to_i64()
+                    .ok_or_else(|| DotNetError::arg("invalid minor"))?,
+                build: args[2]
+                    .to_i64()
+                    .ok_or_else(|| DotNetError::arg("invalid build"))?,
                 revision: Some(
                     args[3]
                         .to_i64()

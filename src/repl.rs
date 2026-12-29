@@ -10,12 +10,7 @@ use crate::proc_guard;
 use crate::style;
 use crate::telemetry::{EventOutcome, StatsOptions, record_event, run_stats};
 
-pub fn run_repl(
-    mut executor: Executor,
-    no_logo: bool,
-    trace: bool,
-    fallback_enabled: bool,
-) -> i32 {
+pub fn run_repl(mut executor: Executor, no_logo: bool, trace: bool, fallback_enabled: bool) -> i32 {
     proc_guard::install_ctrl_handler(true);
     let color_out = style::stdout_color_enabled();
     let color_err = style::stderr_color_enabled();
@@ -53,12 +48,9 @@ pub fn run_repl(
                 if !pending.trim().is_empty() {
                     let trimmed = pending.trim().to_string();
                     editor.add_history(&trimmed);
-                    if let Some(code) = eval_repl_input(
-                        &mut executor,
-                        &trimmed,
-                        trace,
-                        fallback_enabled,
-                    ) {
+                    if let Some(code) =
+                        eval_repl_input(&mut executor, &trimmed, trace, fallback_enabled)
+                    {
                         return code;
                     }
                 }
@@ -184,7 +176,10 @@ fn handle_repl_unsupported(
         let ms = start.elapsed().as_secs_f64() * 1000.0;
         record_event(gap_outcome, Some(reason), input, 1, ms);
         let msg = i18n::format_unsupported(reason);
-        eprintln!("{}", style::paint(&msg, style::ERROR, style::stderr_color_enabled()));
+        eprintln!(
+            "{}",
+            style::paint(&msg, style::ERROR, style::stderr_color_enabled())
+        );
         return;
     }
 
@@ -214,7 +209,11 @@ fn handle_repl_unsupported(
             record_event(EventOutcome::FallbackErr, Some(&msg), input, 1, ms);
             eprintln!(
                 "{}",
-                style::paint(&i18n::err_fallback_failed(&e), style::ERROR, style::stderr_color_enabled())
+                style::paint(
+                    &i18n::err_fallback_failed(&e),
+                    style::ERROR,
+                    style::stderr_color_enabled()
+                )
             );
         }
     }

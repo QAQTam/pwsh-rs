@@ -41,7 +41,10 @@ fn global_common_parameters_work_across_cmdlets() {
     let (code, stdout, stderr) = run_pwsh(&script);
     assert_eq!(code, 0, "stderr: {stderr}");
     assert_eq!(stdout.trim(), "SURVIVED");
-    assert!(stderr.trim().is_empty(), "expected empty stderr, got: {stderr}");
+    assert!(
+        stderr.trim().is_empty(),
+        "expected empty stderr, got: {stderr}"
+    );
 
     // 2. -ea:Stop triggers try/catch on any builtin cmdlet
     let script_stop = format!(
@@ -141,8 +144,17 @@ fn select_string_context_and_multi_path() {
     );
     let (code, stdout, stderr) = run_pwsh(&script2);
     assert_eq!(code, 0, "stderr: {stderr}");
-    assert!(stdout.contains("> ") && stdout.contains("HIT_ONE") && stdout.contains("HIT_TWO"), "stdout:\n{stdout}");
-    assert!(stdout.contains("L2") && stdout.contains("L4") && stdout.contains("X1") && stdout.contains("X3"), "stdout:\n{stdout}");
+    assert!(
+        stdout.contains("> ") && stdout.contains("HIT_ONE") && stdout.contains("HIT_TWO"),
+        "stdout:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("L2")
+            && stdout.contains("L4")
+            && stdout.contains("X1")
+            && stdout.contains("X3"),
+        "stdout:\n{stdout}"
+    );
 }
 
 #[test]

@@ -35,14 +35,7 @@ fn text_format_flags_work_with_command() {
     assert_eq!(code, 0, "stderr: {stderr}");
     assert_eq!(stdout.trim(), "HARNESS_OK");
 
-    let (code, stdout, stderr) = run_raw(&[
-        "-if",
-        "text",
-        "-of",
-        "TEXT",
-        "-c",
-        "1 + 2",
-    ]);
+    let (code, stdout, stderr) = run_raw(&["-if", "text", "-of", "TEXT", "-c", "1 + 2"]);
     assert_eq!(code, 0, "stderr: {stderr}");
     assert_eq!(stdout.trim(), "3");
 }
@@ -91,12 +84,8 @@ fn command_with_args_passes_literal_and_named_args() {
     assert_eq!(code, 0, "stderr: {stderr}");
     assert_eq!(stdout.trim(), "hello world|-flag|$literal|中文参数");
 
-    let (code, stdout, stderr) = run_raw(&[
-        "-cwa",
-        r#"param($a, [int]$b) "$a=$($b+1)""#,
-        "foo",
-        "41",
-    ]);
+    let (code, stdout, stderr) =
+        run_raw(&["-cwa", r#"param($a, [int]$b) "$a=$($b+1)""#, "foo", "41"]);
     assert_eq!(code, 0, "stderr: {stderr}");
     assert_eq!(stdout.trim(), "foo=42");
 
@@ -110,7 +99,15 @@ fn command_with_args_dash_reads_stdin() {
     let mut child = Command::new(bin())
         .env("PWSH_RS_NO_FALLBACK", "1")
         .env("PS_LOG", "0")
-        .args(["-NoProfile", "-InputFormat", "Text", "-OutputFormat", "Text", "-cwa", "-"])
+        .args([
+            "-NoProfile",
+            "-InputFormat",
+            "Text",
+            "-OutputFormat",
+            "Text",
+            "-cwa",
+            "-",
+        ])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
