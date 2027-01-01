@@ -34,6 +34,7 @@ pub fn is_supported_method(method: &str) -> bool {
             | "gettype"
             | "where"
             | "foreach"
+            | "invoke"
     )
 }
 

@@ -134,8 +134,14 @@ pub(super) fn token_to_assign_op(t: &Token) -> Option<AssignOp> {
 
 pub(super) fn is_assignable_expr(expr: &Expr) -> bool {
     match expr {
-        Expr::Var(_) | Expr::ScopedVar(_, _) | Expr::EnvVar(_) | Expr::StaticMember { .. } => true,
-        Expr::Cast { expr, .. } => matches!(expr.as_ref(), Expr::Var(_) | Expr::ScopedVar(_, _)),
+        Expr::Var(_)
+        | Expr::ScopedVar(_, _)
+        | Expr::EnvVar(_)
+        | Expr::StaticMember { .. }
+        | Expr::Null => true,
+        Expr::Cast { expr, .. } | Expr::DynamicCast { expr, .. } => {
+            matches!(expr.as_ref(), Expr::Var(_) | Expr::ScopedVar(_, _))
+        }
         Expr::Member { target, .. } | Expr::Index { target, .. } => {
             matches!(target.as_ref(), Expr::Var(_) | Expr::ScopedVar(_, _))
         }
@@ -149,6 +155,20 @@ pub(super) fn expr_to_assign_target(expr: Expr) -> Option<AssignTarget> {
         Expr::Var(name) => Some(AssignTarget::Var(name)),
         Expr::ScopedVar(scope, name) => Some(AssignTarget::ScopedVar { scope, name }),
         Expr::EnvVar(name) => Some(AssignTarget::Env(name)),
+        Expr::Null => Some(AssignTarget::Discard),
+        Expr::DynamicCast { type_name, expr } => match *expr {
+            Expr::Var(name) => Some(AssignTarget::DynamicTypedVar {
+                type_name,
+                scope: VarScope::Unqualified,
+                name,
+            }),
+            Expr::ScopedVar(scope, name) => Some(AssignTarget::DynamicTypedVar {
+                type_name,
+                scope,
+                name,
+            }),
+            _ => None,
+        },
         Expr::Cast { type_name, expr } => match *expr {
             Expr::Var(name) => Some(AssignTarget::TypedVar {
                 cast: type_name,

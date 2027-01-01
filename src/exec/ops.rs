@@ -250,8 +250,115 @@ pub(super) fn make_regex_match_object(full_text: &str, caps: &regex::Captures<'_
     ])
 }
 
-pub(super) fn ps_is_type(val: &Value, type_val: &Value) -> bool {
-    let raw = type_val.to_ps_string().to_ascii_lowercase();
+pub(super) enum IsTypeError {
+    /// RHS cannot be converted to `[type]` (a string that is not a type name, a number, ...).
+    Convert { shown: String, from_type: String },
+    /// RHS is a type literal whose name does not resolve.
+    TypeNotFound { name: String },
+    /// RHS is `$null`.
+    RequiresType,
+}
+
+pub(super) fn ps_is_type(val: &Value, type_val: &Value) -> Result<bool, IsTypeError> {
+    let name = type_operand_name(type_val)?;
+    Ok(value_is_named_type(val, &name))
+}
+
+fn type_operand_name(type_val: &Value) -> Result<String, IsTypeError> {
+    match type_val {
+        Value::Null => Err(IsTypeError::RequiresType),
+        Value::Type(name) => {
+            if is_known_type_name(name) {
+                Ok(name.clone())
+            } else {
+                Err(IsTypeError::TypeNotFound { name: name.clone() })
+            }
+        }
+        Value::String(s) => {
+            if is_known_type_name(s) {
+                Ok(s.clone())
+            } else {
+                Err(IsTypeError::Convert {
+                    shown: s.clone(),
+                    from_type: "System.String".into(),
+                })
+            }
+        }
+        other => Err(IsTypeError::Convert {
+            shown: other.to_ps_string(),
+            from_type: other.ps_type_info().1.into(),
+        }),
+    }
+}
+
+/// Language types plus anything the .NET registry can construct.
+/// A single unknown identifier (`foo`) is not a type. Dotted names we do not
+/// host (`System.Widget`) are not either. `System.Diagnostics.Process` is
+/// recognized because `Get-Process` already surfaces that type name.
+fn is_known_type_name(name: &str) -> bool {
+    let raw = name.trim();
+    if raw.is_empty() {
+        return false;
+    }
+    if let Some(elem) = raw.strip_suffix("[]") {
+        if !elem.is_empty() && is_known_type_name(elem) {
+            return true;
+        }
+    }
+    if crate::dotnet::registry().resolve(raw).is_some() {
+        return true;
+    }
+    let lower = raw.to_ascii_lowercase();
+    let short = lower.rsplit('.').next().unwrap_or(&lower);
+    is_language_type_name(short)
+}
+
+fn is_language_type_name(short: &str) -> bool {
+    matches!(
+        short,
+        "object"
+            | "int"
+            | "int32"
+            | "int64"
+            | "long"
+            | "byte"
+            | "sbyte"
+            | "int16"
+            | "uint32"
+            | "uint64"
+            | "double"
+            | "float"
+            | "single"
+            | "decimal"
+            | "string"
+            | "char"
+            | "bool"
+            | "boolean"
+            | "array"
+            | "object[]"
+            | "int[]"
+            | "int32[]"
+            | "string[]"
+            | "byte[]"
+            | "hashtable"
+            | "idictionary"
+            | "ordereddictionary"
+            | "pscustomobject"
+            | "psobject"
+            | "scriptblock"
+            | "type"
+            | "runtimetype"
+            | "fileinfo"
+            | "directoryinfo"
+            | "filesysteminfo"
+            | "pathinfo"
+            | "matchinfo"
+            | "process"
+    )
+}
+
+fn value_is_named_type(val: &Value, type_name: &str) -> bool {
+    let raw = type_name.trim().to_ascii_lowercase();
     let short = raw.rsplit('.').next().unwrap_or(&raw);
     if let Value::DotNetObj(obj) = val {
         if let Ok(guard) = obj.lock() {
@@ -286,6 +393,56 @@ pub(super) fn ps_is_type(val: &Value, type_val: &Value) -> bool {
             s.eq_ignore_ascii_case(short) || f.eq_ignore_ascii_case(&raw)
         }
     }
+}
+
+pub(super) fn is_type_error_record(err: IsTypeError) -> Value {
+    let (fqid, msg) = match err {
+        IsTypeError::RequiresType => (
+            "IsOperatorRequiresType",
+            "The right operand of '-is' must be a type.".to_string(),
+        ),
+        IsTypeError::TypeNotFound { name } => {
+            ("TypeNotFound", format!("Unable to find type [{name}]."))
+        }
+        IsTypeError::Convert { shown, from_type } => (
+            "RuntimeException",
+            format!(
+                "Cannot convert the \"{shown}\" value of type \"{from_type}\" to type \"System.Type\"."
+            ),
+        ),
+    };
+    let mut obj = make_typed_error_object("System.Management.Automation.RuntimeException", msg);
+    if let Value::Object(entries) = &mut obj {
+        if let Some((_, slot)) = entries
+            .iter_mut()
+            .find(|(k, _)| k == "FullyQualifiedErrorId")
+        {
+            *slot = Value::String(fqid.to_string());
+        }
+    }
+    obj
+}
+
+/// PowerShell appends `,CommandName` to a terminating error's id when a cmdlet
+/// surfaces it. `Invoke-Expression` is what the `-is` type tests observe.
+pub(super) fn qualify_command_error_id(err: &mut Value, command: &str) {
+    let Value::Object(entries) = err else {
+        return;
+    };
+    let Some((_, slot)) = entries
+        .iter_mut()
+        .find(|(k, _)| k == "FullyQualifiedErrorId")
+    else {
+        return;
+    };
+    let Value::String(id) = slot else {
+        return;
+    };
+    if id.is_empty() || id.contains(',') {
+        return;
+    }
+    id.push(',');
+    id.push_str(command);
 }
 
 pub(super) fn collapse_values(mut vals: Vec<Value>) -> Value {

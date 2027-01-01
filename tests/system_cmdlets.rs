@@ -50,6 +50,15 @@ fn get_process_by_id_name_wildcard_aliases_and_error_action() {
     let path = v["Path"].as_str().unwrap().to_ascii_lowercase();
     assert!(path.ends_with("pwsh-rs.exe"), "unexpected Path: {path}");
 
+    // ToString matches System.Diagnostics.Process, using our own process name.
+    // Official pwsh prints `(pwsh)` because that is the host image name.
+    let (code, stdout, stderr) = run_pwsh("(Get-Process -Id $PID).ToString()");
+    assert_eq!(code, 0, "stderr: {stderr}");
+    assert_eq!(stdout.trim(), "System.Diagnostics.Process (pwsh-rs)");
+    let (code, stdout, stderr) = run_pwsh("'!3!' -replace '3', (Get-Process -Id $PID)");
+    assert_eq!(code, 0, "stderr: {stderr}");
+    assert_eq!(stdout.trim(), "!System.Diagnostics.Process (pwsh-rs)!");
+
     // Aliases ps / gps and .exe suffix tolerance + wildcard
     let (code, stdout, stderr) =
         run_pwsh("((ps pwsh-rs.exe).Count -ge 1) -and ((gps 'pwsh-*').Count -ge 1)");

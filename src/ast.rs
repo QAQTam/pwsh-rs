@@ -193,6 +193,14 @@ pub enum AssignTarget {
         target: Expr,
         property: String,
     },
+    /// `[SomeType] $var = ...` where `SomeType` is not a built-in `CastType`.
+    DynamicTypedVar {
+        type_name: String,
+        scope: VarScope,
+        name: String,
+    },
+    /// `$null = ...` evaluates the right-hand side and discards it.
+    Discard,
     Multi(Vec<AssignTarget>),
 }
 

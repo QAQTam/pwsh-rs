@@ -158,6 +158,8 @@ impl Executor {
             | AssignTarget::Var(_)
             | AssignTarget::ScopedVar { .. }
             | AssignTarget::TypedVar { .. }
+            | AssignTarget::DynamicTypedVar { .. }
+            | AssignTarget::Discard
             | AssignTarget::Member { .. } => Ok(()),
             AssignTarget::Index { index, .. } => self.preflight_expr(index),
             AssignTarget::StaticMember { target, property } => {

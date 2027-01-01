@@ -725,7 +725,8 @@ fn is_operand_in_expr_opener_pos(tokens: &[SpannedToken]) -> bool {
 
 fn is_member_target_prev(tokens: &[SpannedToken]) -> bool {
     match tokens.last().map(|t| &t.kind) {
-        Some(Token::RParen | Token::RBracket) => true,
+        // `}` so `{ ... }.Method()` / `{ ... }.Invoke()` is member access, not a command.
+        Some(Token::RParen | Token::RBracket | Token::RBrace) => true,
         Some(Token::Word(w)) => {
             if w.quoted
                 || matches!(

@@ -669,7 +669,7 @@ pub fn normalize_pipeline_input(input: &[Value]) -> Vec<Value> {
     out
 }
 
-/// Case-insensitive wildcard matcher supporting `*` and `?` (Windows / PowerShell semantics).
+/// Case-insensitive wildcard matcher (`*` / `?`, backtick escapes the next character).
 pub fn wildcard_match(pattern: &str, text: &str) -> bool {
     wildcard_match_case(pattern, text, false)
 }
@@ -679,6 +679,50 @@ pub fn wildcard_match_case(pattern: &str, text: &str, case_sensitive: bool) -> b
         return wildcard_match_bytes(pattern.as_bytes(), text.as_bytes(), case_sensitive);
     }
     wildcard_match_unicode(pattern, text, case_sensitive)
+}
+
+enum WildAtom<T> {
+    Lit(T),
+    Any,
+    Star,
+}
+
+/// PowerShell wildcard atom. A backtick escapes the next character, including `*`, `?`, and `` ` ``.
+/// A trailing backtick is a literal backtick.
+fn byte_atom(pattern: &[u8], pi: usize) -> Option<(WildAtom<u8>, usize)> {
+    if pi >= pattern.len() {
+        return None;
+    }
+    if pattern[pi] == b'`' {
+        return if pi + 1 < pattern.len() {
+            Some((WildAtom::Lit(pattern[pi + 1]), pi + 2))
+        } else {
+            Some((WildAtom::Lit(b'`'), pi + 1))
+        };
+    }
+    match pattern[pi] {
+        b'*' => Some((WildAtom::Star, pi + 1)),
+        b'?' => Some((WildAtom::Any, pi + 1)),
+        c => Some((WildAtom::Lit(c), pi + 1)),
+    }
+}
+
+fn char_atom(pattern: &[char], pi: usize) -> Option<(WildAtom<char>, usize)> {
+    if pi >= pattern.len() {
+        return None;
+    }
+    if pattern[pi] == '`' {
+        return if pi + 1 < pattern.len() {
+            Some((WildAtom::Lit(pattern[pi + 1]), pi + 2))
+        } else {
+            Some((WildAtom::Lit('`'), pi + 1))
+        };
+    }
+    match pattern[pi] {
+        '*' => Some((WildAtom::Star, pi + 1)),
+        '?' => Some((WildAtom::Any, pi + 1)),
+        c => Some((WildAtom::Lit(c), pi + 1)),
+    }
 }
 
 fn wildcard_match_bytes(pattern: &[u8], text: &[u8], case_sensitive: bool) -> bool {
@@ -694,15 +738,33 @@ fn wildcard_match_bytes(pattern: &[u8], text: &[u8], case_sensitive: bool) -> bo
     let mut match_idx: usize = 0;
 
     while ti < text.len() {
-        if pi < pattern.len() && (pattern[pi] == b'?' || eq(pattern[pi], text[ti])) {
-            pi += 1;
-            ti += 1;
-        } else if pi < pattern.len() && pattern[pi] == b'*' {
-            star_idx = Some(pi);
-            match_idx = ti;
-            pi += 1;
-        } else if let Some(s) = star_idx {
-            pi = s + 1;
+        let mut matched = false;
+        if let Some((atom, next)) = byte_atom(pattern, pi) {
+            match atom {
+                WildAtom::Any => {
+                    pi = next;
+                    ti += 1;
+                    matched = true;
+                }
+                WildAtom::Lit(c) if eq(c, text[ti]) => {
+                    pi = next;
+                    ti += 1;
+                    matched = true;
+                }
+                WildAtom::Star => {
+                    star_idx = Some(next);
+                    match_idx = ti;
+                    pi = next;
+                    matched = true;
+                }
+                WildAtom::Lit(_) => {}
+            }
+        }
+        if matched {
+            continue;
+        }
+        if let Some(s) = star_idx {
+            pi = s;
             match_idx += 1;
             ti = match_idx;
         } else {
@@ -710,11 +772,11 @@ fn wildcard_match_bytes(pattern: &[u8], text: &[u8], case_sensitive: bool) -> bo
         }
     }
 
-    while pi < pattern.len() && pattern[pi] == b'*' {
-        pi += 1;
+    while let Some((WildAtom::Star, next)) = byte_atom(pattern, pi) {
+        pi = next;
     }
 
-    pi == pattern.len()
+    pi >= pattern.len()
 }
 
 fn wildcard_match_unicode(pattern: &str, text: &str, case_sensitive: bool) -> bool {
@@ -733,15 +795,33 @@ fn wildcard_match_unicode(pattern: &str, text: &str, case_sensitive: bool) -> bo
     let mut match_idx: usize = 0;
 
     while ti < t.len() {
-        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
-            pi += 1;
-            ti += 1;
-        } else if pi < p.len() && p[pi] == '*' {
-            star_idx = Some(pi);
-            match_idx = ti;
-            pi += 1;
-        } else if let Some(s) = star_idx {
-            pi = s + 1;
+        let mut matched = false;
+        if let Some((atom, next)) = char_atom(&p, pi) {
+            match atom {
+                WildAtom::Any => {
+                    pi = next;
+                    ti += 1;
+                    matched = true;
+                }
+                WildAtom::Lit(c) if c == t[ti] => {
+                    pi = next;
+                    ti += 1;
+                    matched = true;
+                }
+                WildAtom::Star => {
+                    star_idx = Some(next);
+                    match_idx = ti;
+                    pi = next;
+                    matched = true;
+                }
+                WildAtom::Lit(_) => {}
+            }
+        }
+        if matched {
+            continue;
+        }
+        if let Some(s) = star_idx {
+            pi = s;
             match_idx += 1;
             ti = match_idx;
         } else {
@@ -749,11 +829,11 @@ fn wildcard_match_unicode(pattern: &str, text: &str, case_sensitive: bool) -> bo
         }
     }
 
-    while pi < p.len() && p[pi] == '*' {
-        pi += 1;
+    while let Some((WildAtom::Star, next)) = char_atom(&p, pi) {
+        pi = next;
     }
 
-    pi == p.len()
+    pi >= p.len()
 }
 
 pub fn is_param(arg: &str, names: &[&str]) -> bool {
@@ -805,4 +885,40 @@ pub fn flatten_eval_strings(args: &[EvalArg]) -> Result<Vec<String>, String> {
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod wildcard_tests {
+    use super::{wildcard_match, wildcard_match_case};
+
+    #[test]
+    fn backtick_escapes_like_powershell() {
+        assert!(!wildcard_match("abc`def", "abc`def"));
+        assert!(wildcard_match("abc``def", "abc`def"));
+        assert!(wildcard_match("abc`def", "abcdef"));
+        assert!(wildcard_match("abc````def", "abc``def"));
+        assert!(wildcard_match("a`*b", "a*b"));
+        assert!(!wildcard_match("a`*b", "axb"));
+        assert!(wildcard_match("a`?b", "a?b"));
+        assert!(!wildcard_match("a`?b", "axb"));
+        assert!(wildcard_match("abc`", "abc`"));
+        assert!(wildcard_match("`*", "*"));
+        assert!(!wildcard_match("`*", "x"));
+        assert!(wildcard_match("a`[b", "a[b"));
+        assert!(wildcard_match("file``name.txt", "file`name.txt"));
+        assert!(wildcard_match("a*", "abc"));
+        assert!(wildcard_match("a?c", "abc"));
+        assert!(wildcard_match("*a*", "xxayy"));
+        assert!(wildcard_match("", ""));
+        assert!(wildcard_match("*", ""));
+        assert!(!wildcard_match("?", ""));
+        assert!(wildcard_match("a*c", "abbc"));
+        assert!(wildcard_match("a*`*c", "ab*c"));
+        assert!(!wildcard_match("a*`*c", "abxc"));
+        assert!(wildcard_match("abc", "ABC"));
+        assert!(!wildcard_match_case("abc", "ABC", true));
+        assert!(wildcard_match("测`*试", "测*试"));
+        assert!(!wildcard_match("测`*试", "测x试"));
+        assert!(wildcard_match("é*", "école"));
+    }
 }

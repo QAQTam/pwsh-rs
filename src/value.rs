@@ -439,6 +439,13 @@ impl Value {
                         return msg.to_ps_string();
                     }
                 }
+                // Get-Process / Stop-Process -PassThru project this exact property
+                // set. System.Diagnostics.Process.ToString() is the type plus the
+                // process name, not the property bag. Table view still uses the
+                // properties themselves.
+                if let Some(rendered) = diagnostics_process_display(entries) {
+                    return rendered;
+                }
                 let inner = entries
                     .iter()
                     .map(|(k, v)| format!("{}={}", k, v.to_ps_string()))
@@ -1004,6 +1011,60 @@ pub fn flatten_into_stream(val: Value, stream: &mut Vec<Value>) {
             stream.push(val);
         }
         other => stream.push(other),
+    }
+}
+
+/// `System.Diagnostics.Process.ToString()`: `System.Diagnostics.Process (name)`.
+pub(crate) fn diagnostics_process_string(name: &str) -> String {
+    format!("System.Diagnostics.Process ({name})")
+}
+
+/// The Get-Process snapshot is a fixed 9-property bag (see `ProcessRecord::to_value`).
+/// Anything else, including a `Select-Object` projection, stays a normal object string.
+fn diagnostics_process_display(entries: &[(String, Value)]) -> Option<String> {
+    if entries.len() != 9 {
+        return None;
+    }
+    let mut seen_id = false;
+    let mut seen_name = false;
+    let mut seen_parent = false;
+    let mut seen_threads = false;
+    let mut seen_ws = false;
+    let mut seen_pm = false;
+    let mut seen_cpu = false;
+    let mut seen_path = false;
+    let mut process_name: Option<&str> = None;
+    for (k, v) in entries {
+        match k.to_ascii_lowercase().as_str() {
+            "id" => seen_id = true,
+            "processname" => {
+                let Value::String(name) = v else {
+                    return None;
+                };
+                process_name = Some(name.as_str());
+            }
+            "name" => seen_name = true,
+            "parentid" => seen_parent = true,
+            "threads" => seen_threads = true,
+            "ws" => seen_ws = true,
+            "pm" => seen_pm = true,
+            "cpu" => seen_cpu = true,
+            "path" => seen_path = true,
+            _ => return None,
+        }
+    }
+    if seen_id
+        && seen_name
+        && seen_parent
+        && seen_threads
+        && seen_ws
+        && seen_pm
+        && seen_cpu
+        && seen_path
+    {
+        Some(diagnostics_process_string(process_name.unwrap_or("")))
+    } else {
+        None
     }
 }
 

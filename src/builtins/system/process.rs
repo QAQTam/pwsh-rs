@@ -33,6 +33,10 @@ pub(super) struct ProcessRecord {
 }
 
 impl ProcessRecord {
+    /// Snapshot returned by `Get-Process` and `Stop-Process -PassThru`.
+    /// These nine keys are the contract `Value::to_ps_string` uses to render
+    /// `System.Diagnostics.Process (ProcessName)`. Adding a key drops that
+    /// string form back to `@{...}` and also misses the default table view.
     fn to_value(&self) -> Value {
         Value::Object(vec![
             ("Id".into(), Value::Int(self.pid as i64)),
@@ -1112,7 +1116,7 @@ impl crate::dotnet::DotNetObject for LiveProcessObj {
     }
 
     fn to_ps_string(&self) -> String {
-        format!("System.Diagnostics.Process ({})", self.name)
+        crate::value::diagnostics_process_string(&self.name)
     }
 
     fn get_prop(&self, prop: &str) -> Value {

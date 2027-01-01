@@ -19,7 +19,7 @@ use crate::platform;
 use crate::proc_guard;
 use crate::value::{Value, flatten_into_stream};
 
-use super::ops::make_typed_error_object;
+use super::ops::{make_typed_error_object, qualify_command_error_id};
 use super::{ArgOrigin, Executor};
 
 impl Executor {
@@ -62,6 +62,9 @@ impl Executor {
         pipeline: &Pipeline,
         top_level: bool,
     ) -> Result<Vec<Value>, String> {
+        if let Some(vals) = self.try_execute_streaming_pipeline(pipeline, top_level)? {
+            return Ok(vals);
+        }
         let mut pipe_vals: Vec<Value> = Vec::new();
         let last_idx = pipeline.elements.len().saturating_sub(1);
         let mut pipeline_ok = true;
@@ -592,16 +595,25 @@ impl Executor {
                 let call_res = self.call_ps1_script_dot_source(&parsed, &[], input);
                 let captured_inner_err =
                     std::mem::replace(&mut self.captured_err, saved_cap).unwrap_or_default();
+                if let Some(err) = self.thrown.as_mut() {
+                    qualify_command_error_id(
+                        err,
+                        "Microsoft.PowerShell.Commands.InvokeExpressionCommand",
+                    );
+                }
                 let vals = call_res?;
                 let ok = self.thrown.is_none()
                     && !self.terminated
                     && (parsed.statements.is_empty() || self.last_success);
-                let stderr = if !captured_inner_err.is_empty() {
+                // A terminating error stays on `thrown` so `try/catch` can see it.
+                // Copying the message into the command's error stream would also
+                // print it when the caller catches the exception.
+                let stderr = if self.thrown.is_some() {
+                    Vec::new()
+                } else if !captured_inner_err.is_empty() {
                     captured_inner_err
                 } else if ok {
                     Vec::new()
-                } else if let Some(ref err_val) = self.thrown {
-                    err_val.get_property("Message").to_ps_string().into_bytes()
                 } else if let Some(ref msg) = self.last_error_msg {
                     msg.clone().into_bytes()
                 } else if let Some(top_err) = self.error_stack.first() {
@@ -1045,5 +1057,561 @@ impl Executor {
             )
         })?;
         Ok(())
+    }
+}
+
+/// A command whose `begin` / `process` / `end` / `clean` blocks run as part of a
+/// real pipeline: every `begin` runs before any `process`, output streams one
+/// object at a time, and `clean` still runs after a throw or `Select-Object -First`.
+struct LiveNamed {
+    frame: super::scope::ScopeFrame,
+    invocation: Option<super::InvocationFrame>,
+    args: Vec<CommandArg>,
+    params: Vec<ParamDef>,
+    cmdlet_binding: bool,
+    default_parameter_set: Option<String>,
+    begin: Option<Script>,
+    process: Option<Script>,
+    end: Option<Script>,
+    clean: Option<Script>,
+    begin_out: Vec<Value>,
+    bound_keys: Vec<String>,
+    started: bool,
+    /// `Select-Object -First` stopped this upstream command; skip `end`.
+    halted: bool,
+    depth_held: bool,
+}
+
+enum NamedPhase {
+    /// Head command with nothing piped in: `process` runs once, `$_` is `$null`.
+    ProcessNull,
+    ProcessItem(Value),
+    End,
+}
+
+enum StreamStage {
+    Named(LiveNamed),
+    /// `Select-Object -First N` with no other projection.
+    SelectFirst {
+        limit: usize,
+        taken: usize,
+    },
+    /// `Out-Null`.
+    Drop,
+}
+
+impl Executor {
+    /// `None` means this pipeline is not a named-block pipeline and the caller
+    /// should keep the eager "run each command to completion" path.
+    fn try_execute_streaming_pipeline(
+        &mut self,
+        pipeline: &Pipeline,
+        top_level: bool,
+    ) -> Result<Option<Vec<Value>>, String> {
+        if pipeline.elements.len() < 2
+            || pipeline.elements.iter().any(|e| !e.redirections.is_empty())
+        {
+            return Ok(None);
+        }
+        let source_expr = if let ElementKind::Expr(expr) = &pipeline.elements[0].kind {
+            Some(expr)
+        } else {
+            None
+        };
+        let stage_elems: &[PipelineElement] = if source_expr.is_some() {
+            &pipeline.elements[1..]
+        } else {
+            &pipeline.elements[..]
+        };
+        if stage_elems.is_empty() {
+            return Ok(None);
+        }
+        let mut stages: Vec<StreamStage> = Vec::with_capacity(stage_elems.len());
+        for elem in stage_elems {
+            match self.classify_stream_stage(elem)? {
+                Some(stage) => stages.push(stage),
+                None => return Ok(None),
+            }
+        }
+        let mut source: Option<Vec<Value>> = None;
+        if let Some(expr) = source_expr {
+            let val = self.eval_expr(expr)?;
+            if self.thrown.is_some() {
+                return Ok(Some(Vec::new()));
+            }
+            let mut items = Vec::new();
+            crate::value::flatten_into_stream(val, &mut items);
+            source = Some(items);
+        }
+
+        let head_is_command = source.is_none();
+        for stage in &mut stages {
+            if let StreamStage::Named(live) = stage {
+                self.open_named(live)?;
+                if self.thrown.is_some() || self.terminated || self.explicit_exit.is_some() {
+                    break;
+                }
+            }
+        }
+
+        let mut output = Vec::new();
+        if self.thrown.is_none() && self.explicit_exit.is_none() && !self.terminated {
+            // Begin output is flushed downstream-to-upstream so a later begin's
+            // own output is emitted before an earlier begin's output is processed.
+            for i in (0..stages.len()).rev() {
+                let queued = match &mut stages[i] {
+                    StreamStage::Named(live) => std::mem::take(&mut live.begin_out),
+                    _ => Vec::new(),
+                };
+                if queued.is_empty() {
+                    continue;
+                }
+                let stop = self.feed_items(&mut stages, i + 1, queued, &mut output)?;
+                if stop || self.thrown.is_some() || self.terminated || self.explicit_exit.is_some()
+                {
+                    break;
+                }
+            }
+        }
+
+        if self.thrown.is_none() && self.explicit_exit.is_none() && !self.terminated {
+            if let Some(items) = source {
+                self.feed_items(&mut stages, 0, items, &mut output)?;
+            } else if head_is_command {
+                let produced = if let Some(StreamStage::Named(live)) = stages.first_mut() {
+                    if !live.halted && live.process.is_some() {
+                        Some(self.run_named_block(live, NamedPhase::ProcessNull)?)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some(produced) = produced {
+                    if self.thrown.is_none() && self.explicit_exit.is_none() && !self.terminated {
+                        self.feed_items(&mut stages, 1, produced, &mut output)?;
+                    }
+                }
+            }
+        }
+
+        if self.thrown.is_none() && self.explicit_exit.is_none() && !self.terminated {
+            let end_count = stages.len();
+            for i in 0..end_count {
+                let run_end = match &stages[i] {
+                    StreamStage::Named(live) => !live.halted && live.end.is_some(),
+                    _ => false,
+                };
+                if !run_end {
+                    continue;
+                }
+                let produced = {
+                    let StreamStage::Named(live) = &mut stages[i] else {
+                        continue;
+                    };
+                    self.run_named_block(live, NamedPhase::End)?
+                };
+                if self.thrown.is_some() || self.terminated || self.explicit_exit.is_some() {
+                    break;
+                }
+                let stop = self.feed_items(&mut stages, i + 1, produced, &mut output)?;
+                if stop || self.thrown.is_some() {
+                    break;
+                }
+            }
+        }
+
+        for stage in &mut stages {
+            if let StreamStage::Named(live) = stage {
+                if live.started {
+                    self.run_named_clean(live);
+                }
+                if live.depth_held {
+                    self.call_depth = self.call_depth.saturating_sub(1);
+                    live.depth_held = false;
+                }
+            }
+        }
+
+        if self.thrown.is_some() || self.terminated {
+            self.last_success = false;
+        }
+        if top_level {
+            if self.thrown.is_none() && !output.is_empty() {
+                self.out_formatter
+                    .push_values(&output, &mut self.out_buffer);
+            }
+            Ok(Some(Vec::new()))
+        } else {
+            Ok(Some(output))
+        }
+    }
+
+    fn classify_stream_stage(&self, elem: &PipelineElement) -> Result<Option<StreamStage>, String> {
+        let ElementKind::Command(cmd) = &elem.kind else {
+            return Ok(None);
+        };
+        if cmd.invoke_mode == InvokeMode::DotSource {
+            return Ok(None);
+        }
+        if let CommandTarget::ScriptBlock(script) = &cmd.target {
+            return Ok(named_script_stage(cmd, script));
+        }
+        let Some(name) = simple_command_name(cmd) else {
+            return Ok(None);
+        };
+        let lower = name.to_ascii_lowercase();
+        if let Some(func) = self.functions.get(&lower) {
+            if func.body.is_some()
+                || (func.begin.is_none()
+                    && func.process.is_none()
+                    && func.end.is_none()
+                    && func.clean.is_none())
+            {
+                return Ok(None);
+            }
+            return Ok(Some(StreamStage::Named(new_live_named(
+                Some(super::InvocationFrame {
+                    name: func.name.clone(),
+                    invocation_name: func.name.clone(),
+                    command_type: "Function",
+                }),
+                cmd.args.clone(),
+                func.params.clone(),
+                func.cmdlet_binding,
+                func.default_parameter_set_name.clone(),
+                func.begin.clone(),
+                func.process.clone(),
+                func.end.clone(),
+                func.clean.clone(),
+            ))));
+        }
+        if lower == "out-null" {
+            return Ok(Some(StreamStage::Drop));
+        }
+        if lower == "select-object" || lower == "select" {
+            return Ok(select_first_stage(cmd));
+        }
+        Ok(None)
+    }
+
+    fn open_named(&mut self, live: &mut LiveNamed) -> Result<(), String> {
+        if self.call_depth >= super::MAX_CALL_DEPTH {
+            self.thrown = Some(make_typed_error_object(
+                "System.Management.Automation.ScriptCallDepthException",
+                "The script failed due to call depth overflow.".into(),
+            ));
+            self.last_success = false;
+            return Ok(());
+        }
+        let args = live.args.clone();
+        let evaled = self.eval_command_args(&args)?;
+        let eval_args: Vec<EvalArg> = evaled.into_iter().map(|(arg, _)| arg).collect();
+        let (fn_args, _) = extract_common_eval_args(&eval_args)?;
+        self.call_depth += 1;
+        live.depth_held = true;
+        live.frame = super::scope::ScopeFrame::new_local();
+        let begin = live.begin.clone();
+        let params = live.params.clone();
+        let has_process = live.process.is_some();
+        let cmdlet_binding = live.cmdlet_binding;
+        let set_name = live.default_parameter_set.clone();
+        self.enter_named(live);
+        let bind_res = self.bind_params(
+            &params,
+            &fn_args,
+            &[],
+            has_process,
+            cmdlet_binding,
+            set_name.as_deref(),
+        );
+        if bind_res.is_ok() && self.thrown.is_none() {
+            live.bound_keys = match self
+                .scopes
+                .last()
+                .and_then(|frame| frame.vars.get("psboundparameters"))
+            {
+                Some(Value::Hashtable(ht)) => {
+                    ht.iter().map(|(k, _)| k.to_ascii_lowercase()).collect()
+                }
+                _ => Vec::new(),
+            };
+            if let Some(begin) = begin {
+                live.started = true;
+                let mut out = Vec::new();
+                let exec_res = self.exec_statements(&begin.statements, Some(&mut out), false);
+                live.begin_out = out;
+                self.return_signal = false;
+                self.leave_named(live);
+                return exec_res;
+            }
+        }
+        self.leave_named(live);
+        bind_res
+    }
+
+    fn run_named_block(
+        &mut self,
+        live: &mut LiveNamed,
+        phase: NamedPhase,
+    ) -> Result<Vec<Value>, String> {
+        let script = match &phase {
+            NamedPhase::ProcessNull | NamedPhase::ProcessItem(_) => live.process.clone(),
+            NamedPhase::End => live.end.clone(),
+        };
+        let Some(script) = script else {
+            return Ok(Vec::new());
+        };
+        live.started = true;
+        let params = live.params.clone();
+        let bound_keys = live.bound_keys.clone();
+        self.enter_named(live);
+        if let NamedPhase::ProcessItem(ref item) = phase {
+            self.assign_pipeline_params(&params, &bound_keys, item);
+            if self.thrown.is_none() {
+                self.insert_top_raw("_", item.clone());
+            }
+        } else if matches!(phase, NamedPhase::ProcessNull) {
+            self.insert_top_raw("_", Value::Null);
+        }
+        let mut out = Vec::new();
+        let exec_res = if self.thrown.is_none() {
+            self.exec_statements(&script.statements, Some(&mut out), false)
+        } else {
+            Ok(())
+        };
+        self.return_signal = false;
+        self.leave_named(live);
+        exec_res?;
+        Ok(out)
+    }
+
+    fn run_named_clean(&mut self, live: &mut LiveNamed) {
+        let Some(clean) = live.clean.clone() else {
+            return;
+        };
+        let saved_thrown = self.thrown.take();
+        let saved_terminated = std::mem::replace(&mut self.terminated, false);
+        let saved_ret = std::mem::replace(&mut self.return_signal, false);
+        self.enter_named(live);
+        let mut discarded = Vec::new();
+        let _ = self.exec_statements(&clean.statements, Some(&mut discarded), false);
+        self.leave_named(live);
+        if self.thrown.is_none() {
+            self.thrown = saved_thrown;
+        }
+        if !self.terminated {
+            self.terminated = saved_terminated;
+        }
+        self.return_signal = saved_ret;
+    }
+
+    fn enter_named(&mut self, live: &mut LiveNamed) {
+        self.scopes.push(std::mem::replace(
+            &mut live.frame,
+            super::scope::ScopeFrame::new_local(),
+        ));
+        if let Some(inv) = live.invocation.clone() {
+            self.invocation_stack.push(inv);
+        }
+    }
+
+    fn leave_named(&mut self, live: &mut LiveNamed) {
+        if live.invocation.is_some() {
+            self.invocation_stack.pop();
+        }
+        if let Some(frame) = self.scopes.pop() {
+            live.frame = frame;
+        }
+    }
+
+    /// Returns whether the upstream producer should stop (`Select-Object -First`).
+    fn feed_items(
+        &mut self,
+        stages: &mut [StreamStage],
+        idx: usize,
+        items: Vec<Value>,
+        out: &mut Vec<Value>,
+    ) -> Result<bool, String> {
+        for item in items {
+            if self.thrown.is_some() || self.terminated || self.explicit_exit.is_some() {
+                return Ok(true);
+            }
+            if self.feed_one(stages, idx, item, out)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn feed_one(
+        &mut self,
+        stages: &mut [StreamStage],
+        idx: usize,
+        item: Value,
+        out: &mut Vec<Value>,
+    ) -> Result<bool, String> {
+        if idx >= stages.len() {
+            out.push(item);
+            return Ok(false);
+        }
+        let step = match &mut stages[idx] {
+            StreamStage::Drop => FeedStep::Done,
+            StreamStage::SelectFirst { limit, taken } => {
+                if *taken >= *limit {
+                    FeedStep::Stop
+                } else {
+                    *taken += 1;
+                    if *taken >= *limit {
+                        FeedStep::StopAfter(item)
+                    } else {
+                        FeedStep::Forward(item)
+                    }
+                }
+            }
+            StreamStage::Named(live) => {
+                if live.halted || live.process.is_none() {
+                    FeedStep::Done
+                } else {
+                    let produced = self.run_named_block(live, NamedPhase::ProcessItem(item))?;
+                    FeedStep::ForwardMany(produced)
+                }
+            }
+        };
+        match step {
+            FeedStep::Done => Ok(false),
+            FeedStep::Stop => {
+                halt_upstream(stages, idx);
+                Ok(true)
+            }
+            FeedStep::Forward(next) => self.feed_one(stages, idx + 1, next, out),
+            FeedStep::StopAfter(next) => {
+                let _ = self.feed_one(stages, idx + 1, next, out)?;
+                halt_upstream(stages, idx);
+                Ok(true)
+            }
+            FeedStep::ForwardMany(produced) => {
+                for next in produced {
+                    if self.thrown.is_some() || self.terminated || self.explicit_exit.is_some() {
+                        return Ok(true);
+                    }
+                    if self.feed_one(stages, idx + 1, next, out)? {
+                        return Ok(true);
+                    }
+                }
+                Ok(self.thrown.is_some())
+            }
+        }
+    }
+}
+
+enum FeedStep {
+    Done,
+    Stop,
+    Forward(Value),
+    StopAfter(Value),
+    ForwardMany(Vec<Value>),
+}
+
+fn halt_upstream(stages: &mut [StreamStage], select_idx: usize) {
+    for stage in stages.iter_mut().take(select_idx) {
+        if let StreamStage::Named(live) = stage {
+            live.halted = true;
+        }
+    }
+}
+
+fn simple_command_name(cmd: &CommandNode) -> Option<String> {
+    let CommandTarget::Word(word) = &cmd.target else {
+        return None;
+    };
+    word.as_simple_literal().map(str::to_string)
+}
+
+fn select_first_stage(cmd: &CommandNode) -> Option<StreamStage> {
+    let mut limit = None;
+    let mut i = 0;
+    while i < cmd.args.len() {
+        let CommandArg::Word(word) = &cmd.args[i] else {
+            return None;
+        };
+        let lit = word.as_simple_literal()?.to_ascii_lowercase();
+        if lit == "-first" {
+            let CommandArg::Word(number) = cmd.args.get(i + 1)? else {
+                return None;
+            };
+            let parsed = number.as_simple_literal()?.parse::<usize>().ok()?;
+            if limit.is_some() {
+                return None;
+            }
+            limit = Some(parsed);
+            i += 2;
+            continue;
+        }
+        return None;
+    }
+    limit.map(|limit| StreamStage::SelectFirst { limit, taken: 0 })
+}
+
+fn named_script_stage(cmd: &CommandNode, script: &Script) -> Option<StreamStage> {
+    let has_param = matches!(script.statements.first(), Some(Statement::Param(_)));
+    let start = if has_param { 1 } else { 0 };
+    let Statement::NamedBlocks {
+        begin,
+        process,
+        end,
+        clean,
+    } = script.statements.get(start)?
+    else {
+        return None;
+    };
+    if script.statements.len() != start + 1 {
+        return None;
+    }
+    let params = if let Some(Statement::Param(params)) = script.statements.first() {
+        params.clone()
+    } else {
+        Vec::new()
+    };
+    Some(StreamStage::Named(new_live_named(
+        None,
+        cmd.args.clone(),
+        params,
+        false,
+        None,
+        begin.clone(),
+        process.clone(),
+        end.clone(),
+        clean.clone(),
+    )))
+}
+
+fn new_live_named(
+    invocation: Option<super::InvocationFrame>,
+    args: Vec<CommandArg>,
+    params: Vec<ParamDef>,
+    cmdlet_binding: bool,
+    default_parameter_set: Option<String>,
+    begin: Option<Script>,
+    process: Option<Script>,
+    end: Option<Script>,
+    clean: Option<Script>,
+) -> LiveNamed {
+    LiveNamed {
+        frame: super::scope::ScopeFrame::new_local(),
+        invocation,
+        args,
+        params,
+        cmdlet_binding,
+        default_parameter_set,
+        begin,
+        process,
+        end,
+        clean,
+        begin_out: Vec::new(),
+        bound_keys: Vec::new(),
+        started: false,
+        halted: false,
+        depth_held: false,
     }
 }

@@ -682,6 +682,24 @@ impl Executor {
         ])
     }
 
+    pub(super) fn cast_dynamic_type(&self, type_name: &str, val: Value) -> Result<Value, String> {
+        let lower = type_name.to_ascii_lowercase();
+        match lower.as_str() {
+            "intptr" | "uintptr" | "system.intptr" | "system.uintptr" => val
+                .to_i64()
+                .map(Value::Int)
+                .ok_or_else(|| format!("cannot cast {:?} to [{}]", val, type_name)),
+            "ref" | "psreference" | "system.management.automation.psreference" => Ok(val),
+            _ if (lower.starts_with("system.collections.generic.list[")
+                || lower.starts_with("list["))
+                && val.is_null() =>
+            {
+                Ok(Value::Null)
+            }
+            _ => Err(format!("unsupported type cast '[{}]'", type_name)),
+        }
+    }
+
     pub(super) fn cast_value(&self, cast: CastType, val: Value) -> Result<Value, String> {
         match cast {
             CastType::Int => val
@@ -809,7 +827,8 @@ impl Executor {
                     .cloned()
                     .unwrap_or(Value::Null),
                 AssignTarget::ScopedVar { scope, name }
-                | AssignTarget::TypedVar { scope, name, .. } => self
+                | AssignTarget::TypedVar { scope, name, .. }
+                | AssignTarget::DynamicTypedVar { scope, name, .. } => self
                     .resolve_raw_var(*scope, &name.to_ascii_lowercase())
                     .cloned()
                     .unwrap_or(Value::Null),
@@ -843,7 +862,7 @@ impl Executor {
                         Value::Null
                     }
                 }
-                AssignTarget::Multi(_) => Value::Null,
+                AssignTarget::Multi(_) | AssignTarget::Discard => Value::Null,
             };
             if !cur_val.is_null() {
                 return Ok(cur_val);
@@ -1054,6 +1073,39 @@ impl Executor {
                     Err(e) => self.handle_dotnet_error(e),
                 }
             }
+            AssignTarget::DynamicTypedVar {
+                type_name,
+                scope,
+                name,
+            } => {
+                let key = name.to_ascii_lowercase();
+                let lookup_scope = if *scope == VarScope::Unqualified {
+                    VarScope::Local
+                } else {
+                    *scope
+                };
+                let raw_val = match op {
+                    AssignOp::Set | AssignOp::NullCoalesceSet => rhs_val,
+                    AssignOp::AddSet => {
+                        let cur = self
+                            .resolve_raw_var(lookup_scope, &key)
+                            .cloned()
+                            .unwrap_or(Value::Null);
+                        eval_add(&cur, &rhs_val)?
+                    }
+                    AssignOp::SubSet => {
+                        let cur = self
+                            .resolve_raw_var(lookup_scope, &key)
+                            .cloned()
+                            .unwrap_or(Value::Null);
+                        eval_sub(&cur, &rhs_val)?
+                    }
+                };
+                let new_val = self.cast_dynamic_type(type_name, raw_val)?;
+                self.set_var_scoped(*scope, name, new_val.clone());
+                Ok(new_val)
+            }
+            AssignTarget::Discard => Ok(Value::Null),
             AssignTarget::Multi(targets) => {
                 let items = match &rhs_val {
                     Value::Array(arr) => arr.clone(),
@@ -1250,6 +1302,58 @@ impl Executor {
         self.return_signal = saved_return;
         res?;
         Ok(out)
+    }
+
+    /// Bind `ValueFromPipeline` / `ValueFromPipelineByPropertyName` for one object.
+    /// Explicitly bound parameters are left alone. A validation failure sets `thrown`.
+    pub(super) fn assign_pipeline_params(
+        &mut self,
+        params: &[ParamDef],
+        bound_keys: &[String],
+        item: &Value,
+    ) {
+        for param in params {
+            if bound_keys.contains(&param.name.to_ascii_lowercase()) {
+                continue;
+            }
+            let candidate = if param.value_from_pipeline {
+                Some(item.clone())
+            } else if param.value_from_pipeline_by_property_name {
+                let prop_val = item.get_property(&param.name);
+                if prop_val.is_null() {
+                    None
+                } else {
+                    Some(prop_val)
+                }
+            } else {
+                None
+            };
+            let Some(cand_val) = candidate else {
+                continue;
+            };
+            let val = if let Some(cast) = param.cast {
+                match self.cast_value(cast, cand_val) {
+                    Ok(v) => v,
+                    Err(msg) => {
+                        self.record_error(make_typed_error_object(
+                            "System.Management.Automation.ParameterBindingArgumentTransformationException",
+                            msg,
+                        ));
+                        continue;
+                    }
+                }
+            } else {
+                cand_val
+            };
+            if let Err(msg) = self.validate_param_value(param, &val) {
+                self.throw_binding_error(
+                    "System.Management.Automation.ValidationMetadataException",
+                    msg,
+                );
+                return;
+            }
+            self.set_var_scoped(VarScope::Local, &param.name, val);
+        }
     }
 
     fn throw_binding_error(&mut self, type_name: &str, msg: String) {
@@ -1796,46 +1900,9 @@ impl Executor {
                     *ran_any_block = true;
                     let items = crate::builtins::normalize_pipeline_input(input);
                     for item in items {
-                        for param in params {
-                            if bound_keys.contains(&param.name.to_ascii_lowercase()) {
-                                continue;
-                            }
-                            let candidate = if param.value_from_pipeline {
-                                Some(item.clone())
-                            } else if param.value_from_pipeline_by_property_name {
-                                let prop_val = item.get_property(&param.name);
-                                if prop_val.is_null() {
-                                    None
-                                } else {
-                                    Some(prop_val)
-                                }
-                            } else {
-                                None
-                            };
-                            if let Some(cand_val) = candidate {
-                                let val = if let Some(cast) = param.cast {
-                                    match self.cast_value(cast, cand_val) {
-                                        Ok(v) => v,
-                                        Err(msg) => {
-                                            self.record_error(make_typed_error_object(
-                                                "System.Management.Automation.ParameterBindingArgumentTransformationException",
-                                                msg,
-                                            ));
-                                            continue;
-                                        }
-                                    }
-                                } else {
-                                    cand_val
-                                };
-                                if let Err(msg) = self.validate_param_value(param, &val) {
-                                    self.throw_binding_error(
-                                        "System.Management.Automation.ValidationMetadataException",
-                                        msg,
-                                    );
-                                    return Ok(());
-                                }
-                                self.set_var_scoped(VarScope::Local, &param.name, val);
-                            }
+                        self.assign_pipeline_params(params, &bound_keys, &item);
+                        if self.thrown.is_some() {
+                            return Ok(());
                         }
                         self.insert_top_raw("_", item);
                         self.exec_statements(&p.statements, Some(out), false)?;

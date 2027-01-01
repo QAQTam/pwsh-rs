@@ -6,9 +6,9 @@ use crate::value::{Value, ps_equals};
 
 use super::Executor;
 use super::ops::{
-    collapse_values, eval_add, eval_comparison_op, eval_mul, eval_sub, make_error_object,
-    make_regex_match_object, make_typed_error_object, ps_is_type, ps_regex_split,
-    set_object_property,
+    collapse_values, eval_add, eval_comparison_op, eval_mul, eval_sub, is_type_error_record,
+    make_error_object, make_regex_match_object, make_typed_error_object, ps_is_type,
+    ps_regex_split, set_object_property,
 };
 
 impl Executor {
@@ -121,21 +121,7 @@ impl Executor {
             }
             Expr::DynamicCast { type_name, expr } => {
                 let val = self.eval_expr(expr)?;
-                let lower = type_name.to_ascii_lowercase();
-                match lower.as_str() {
-                    "intptr" | "uintptr" | "system.intptr" | "system.uintptr" => val
-                        .to_i64()
-                        .map(Value::Int)
-                        .ok_or_else(|| format!("cannot cast {:?} to [{}]", val, type_name)),
-                    "ref" | "psreference" | "system.management.automation.psreference" => Ok(val),
-                    _ if (lower.starts_with("system.collections.generic.list[")
-                        || lower.starts_with("list["))
-                        && val.is_null() =>
-                    {
-                        Ok(Value::Null)
-                    }
-                    _ => Err(format!("unsupported type cast '[{}]'", type_name)),
-                }
+                self.cast_dynamic_type(type_name, val)
             }
             Expr::Unary { op, expr } => {
                 let val = self.eval_expr(expr)?;
@@ -437,9 +423,11 @@ impl Executor {
         }
         // Borrow fast-path for non-mutating built-in methods on plain variables
         // (avoids cloning large String/Array/Hashtable values on `$h.ContainsKey(...)`, `$s.EndsWith(...)`).
+        // ScriptBlock.Invoke must not take this path: it needs the executor to run the block.
         if !methods::is_mutating_hashtable_method(method)
             && !method.eq_ignore_ascii_case("where")
             && !method.eq_ignore_ascii_case("foreach")
+            && !method.eq_ignore_ascii_case("invoke")
         {
             if let Some(val) = self.try_borrow_var(target) {
                 if null_conditional && val.is_null() {
@@ -498,6 +486,21 @@ impl Executor {
                     }
                 }
                 return Ok(Value::Array(kept));
+            }
+        }
+        if let Value::ScriptBlock(sb) = &t {
+            if method.eq_ignore_ascii_case("invoke") {
+                let args: Vec<crate::builtins::EvalArg> = evaled_args
+                    .iter()
+                    .cloned()
+                    .map(crate::builtins::EvalArg::Value)
+                    .collect();
+                let vals = self.call_script_block(sb, &args, &[])?;
+                return Ok(match vals.len() {
+                    0 => Value::Null,
+                    1 => vals.into_iter().next().unwrap_or(Value::Null),
+                    _ => Value::Array(vals),
+                });
             }
         }
         if method.eq_ignore_ascii_case("foreach") {
@@ -971,8 +974,22 @@ impl Executor {
                     )),
                 }
             }
-            BinaryOp::Is => Ok(Value::Bool(ps_is_type(&lhs, &rhs))),
-            BinaryOp::IsNot => Ok(Value::Bool(!ps_is_type(&lhs, &rhs))),
+            BinaryOp::Is => match ps_is_type(&lhs, &rhs) {
+                Ok(hit) => Ok(Value::Bool(hit)),
+                Err(err) => {
+                    self.thrown = Some(is_type_error_record(err));
+                    self.last_success = false;
+                    Ok(Value::Null)
+                }
+            },
+            BinaryOp::IsNot => match ps_is_type(&lhs, &rhs) {
+                Ok(hit) => Ok(Value::Bool(!hit)),
+                Err(err) => {
+                    self.thrown = Some(is_type_error_record(err));
+                    self.last_success = false;
+                    Ok(Value::Null)
+                }
+            },
             BinaryOp::As => Ok(self.ps_as_type(&lhs, &rhs)),
             BinaryOp::Match(cs) | BinaryOp::NotMatch(cs) if !matches!(lhs, Value::Array(_)) => {
                 let pat = rhs.to_ps_string();
